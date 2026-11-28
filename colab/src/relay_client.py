@@ -187,8 +187,9 @@ async def _relay_loop(manager: JobManager) -> None:
                     elif typ == "confirm":
                         job = manager.get(job_id)
                         if job:
-                            if msg.get("action") == "update_options":
-                                payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+                            act_str = str(msg.get("action") or "")
+                            payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+                            if act_str == "update_options":
                                 opts = (
                                     msg.get("options")
                                     if isinstance(msg.get("options"), dict)
@@ -203,17 +204,31 @@ async def _relay_loop(manager: JobManager) -> None:
                                     "environment": ENV_NAME,
                                 }))
                                 continue
-                            if msg.get("action") == "retry_upload":
+                            if act_str in {"preview_approve", "preview_approve_one", "preview_regenerate", "preview_skip"}:
+                                inc_opts = (
+                                    msg.get("options")
+                                    if isinstance(msg.get("options"), dict)
+                                    else (payload_obj.get("options") if isinstance(payload_obj.get("options"), dict) else None)
+                                )
+                                if isinstance(inc_opts, dict) and inc_opts:
+                                    job.update_options(inc_opts)
+                                job.preview_action = act_str
+                                job.preview_event.set()
+                                continue
+                            if act_str == "retry_upload":
                                 inc_target = (
                                     msg.get("target")
                                     if isinstance(msg.get("target"), dict)
-                                    else ((msg.get("payload") or {}).get("target") if isinstance(msg.get("payload"), dict) else {})
+                                    else (payload_obj.get("target") if isinstance(payload_obj, dict) else {})
                                 )
                                 if isinstance(inc_target, dict) and inc_target.get("credentials"):
                                     from .jobs.transfer_job import apply_retry_target_update
                                     apply_retry_target_update(job, inc_target)
                                     job.log(f"Retry upload with target account: {inc_target.get('accountId') or inc_target.get('account_id') or '-'}")
-                            job.confirm_action = msg.get("action")
+                            if act_str == "cancel":
+                                job.preview_action = "cancel"
+                                job.preview_event.set()
+                            job.confirm_action = act_str
                             job.confirm_event.set()
                     elif typ == "ai_request":
                         asyncio.create_task(_handle_ws_ai_request(ws, msg))
@@ -476,6 +491,38 @@ async def _handle_ws_ai_request(ws, msg: dict) -> None:
                 text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
                 await ws.send(json.dumps({"type": "ai_stream_chunk", "requestId": req_id, "sse": text}))
             await ws.send(json.dumps({"type": "ai_stream_done", "requestId": req_id}))
+        elif action == "preview_download":
+            import base64
+            from .server import resolve_safe_preview_file
+            fpath = resolve_safe_preview_file(
+                str(payload.get("jobId") or payload.get("job_id") or ""),
+                str(payload.get("packId") or payload.get("pack_id") or ""),
+                str(payload.get("filename") or ""),
+            )
+            chunk_size = 320 * 1024  # ~427 KB base64 JSON frame (safe under 1 MiB Cloudflare WS frame cap)
+            total_sent = 0
+            chunk_idx = 0
+            with fpath.open("rb") as fh:
+                while True:
+                    buf = fh.read(chunk_size)
+                    if not buf:
+                        break
+                    b64 = base64.b64encode(buf).decode("ascii")
+                    await ws.send(json.dumps({
+                        "type": "ai_stream_chunk",
+                        "requestId": req_id,
+                        "index": chunk_idx,
+                        "b64": b64,
+                    }))
+                    total_sent += len(buf)
+                    chunk_idx += 1
+                    await asyncio.sleep(0)
+            await ws.send(json.dumps({
+                "type": "ai_stream_done",
+                "requestId": req_id,
+                "size": total_sent,
+                "chunks": chunk_idx,
+            }))
     except Exception as exc:
         try:
             await ws.send(json.dumps({"type": "ai_error", "requestId": req_id, "message": str(exc)}))

@@ -993,10 +993,15 @@ async def run_transfer(job: JobState) -> None:
             except Exception as exc:
                 job.log(f"[Thumbnail] Warning during video thumbnailing: {exc}")
         job.set(step="uploading")
+        eff_target = target
+        eff_dst = dst
+        if options.get("optimize_image") and items and isinstance(items[0], dict):
+            await _ensure_item_parent_resolved(job, source, target, _live_options(job, options), src, items[0])
+            eff_target, eff_dst = _item_upload_target(source, target, dst, items[0], _live_options(job, options))
         preserve_tree = bool(options.get("preserveFolderStructure") or has_folder_source)
         if len(outputs) == 1 and outputs[0].is_file() and not preserve_tree:
             job.files_to_upload = 1
-            result = await _upload_one_with_retry(job, target, options, dst, outputs[0])
+            result = await _upload_one_with_retry(job, eff_target, options, eff_dst, outputs[0])
         else:
             upload_root = out_root
             if options.get("optimize_image") and has_folder_source:
@@ -1005,13 +1010,14 @@ async def run_transfer(job: JobState) -> None:
                     upload_root = folder_root
             if out_root == dirs["input"] and len(outputs) == 1 and not preserve_tree:
                 job.files_to_upload = 1
-                result = await _upload_one_with_retry(job, target, options, dst, outputs[0])
+                result = await _upload_one_with_retry(job, eff_target, options, eff_dst, outputs[0])
             else:
                 if not any(p.is_file() for p in upload_root.rglob("*")):
                     raise ProviderFailure("UPLOAD_FAILED", "No files staged for upload", {"root": str(upload_root)})
                 if options.get("optimize_image"):
-                    upload_item = {"_replace_refs": _optimized_replace_refs(job, job.optimized_files, out_root, upload_root, opt_input)}
-                    result = await _upload_outputs_with_retry(job, target, options, dst, upload_root, upload_item)
+                    first_src_dict = items[0] if (items and isinstance(items[0], dict)) else {}
+                    upload_item = {**first_src_dict, "_replace_refs": _optimized_replace_refs(job, job.optimized_files, out_root, upload_root, opt_input)}
+                    result = await _upload_outputs_with_retry(job, eff_target, options, eff_dst, upload_root, upload_item)
                 else:
                     while True:
                         attempt_gen = await wait_for_retry_gate(job)
@@ -1137,6 +1143,9 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                         ch_enriched.setdefault("provider", f_prov)
                         ch_enriched.setdefault("credentials", f_creds)
                         ch_enriched["_upscale_expanded_folder_name"] = f_clean_name
+                        exp_root_id = str(item.get("id") or item.get("path") or "").strip()
+                        if exp_root_id:
+                            ch_enriched["_upscale_expanded_folder_root_id"] = exp_root_id
                         candidates.append(ch_enriched)
                         kept_children += 1
                     expanded_parent_folders.append(item)
@@ -1227,6 +1236,23 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
         job.set(status="completed", step="completed")
         return
 
+    live_opts_pre = _live_options(job, options)
+    parent_sem = asyncio.Semaphore(6)
+
+    async def _resolve_cand_parent(cand_it: dict[str, Any]) -> None:
+        async with parent_sem:
+            await _ensure_item_parent_resolved(job, source, target, live_opts_pre, src, cand_it)
+
+    await asyncio.gather(*(_resolve_cand_parent(c) for c in candidates))
+
+    def _cand_group_scope(cand_it: dict[str, Any]) -> tuple[str, str, str]:
+        prov_k, acc_k = _item_scope(source, cand_it)
+        if _should_use_source_item_folder(source, target, live_opts_pre, cand_it):
+            t_fold = _item_target_folder(target.get("folder") or {}, cand_it)
+            fold_k = str(t_fold.get("id") or t_fold.get("path") or "")
+            return (prov_k, acc_k, fold_k)
+        return (prov_k, acc_k, "")
+
     if options.get("upscale"):
         # Videos, archives, and folders ALWAYS execute 1 item per batch (file-by-file) so completed videos
         # are uploaded immediately. Images NEVER split into parts; they run full-file (1-by-1 up to 10 images,
@@ -1239,7 +1265,7 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
         img_chunk_cap = 1 if total_img_cands <= 10 else 8
         groups: list[list[dict[str, Any]]] = []
         cur_img_group: list[dict[str, Any]] = []
-        cur_img_scope: tuple[str, str] | None = None
+        cur_img_scope: tuple[str, str, str] | None = None
         for cand in candidates:
             is_solo = (
                 _item_type(cand) == "folder"
@@ -1254,7 +1280,7 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                     cur_img_scope = None
                 groups.append([cand])
             else:
-                sc = _item_scope(source, cand)
+                sc = _cand_group_scope(cand)
                 if cur_img_group and (sc != cur_img_scope or len(cur_img_group) >= img_chunk_cap):
                     groups.append(cur_img_group)
                     cur_img_group = []
@@ -1263,7 +1289,7 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
         if cur_img_group:
             groups.append(cur_img_group)
     else:
-        groupable = not any((_item_type(item) == "folder") for item in candidates) and len({_item_scope(source, item) for item in candidates}) <= 1
+        groupable = not any((_item_type(item) == "folder") for item in candidates) and len({_cand_group_scope(item) for item in candidates}) <= 1
         groups = _download_batches(candidates, dirs["input"], options, job) if groupable else [[item] for item in candidates]
 
     for index, batch_items in enumerate(groups):
@@ -1320,6 +1346,12 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                 src_resume_creds = r_creds
                 src_resume_fid = r_fid
                 item_type = "file"
+                if not _extract_known_item_parent(item) and isinstance(orig_src_item, dict):
+                    orig_pid = _extract_known_item_parent(orig_src_item)
+                    if orig_pid:
+                        item["parent_id"] = orig_pid
+                        item["parentId"] = orig_pid
+                await _ensure_item_parent_resolved(job, source, target, _live_options(job, options), r_src, item)
             elif manifest_in and isinstance(orig_src_item, dict) and (orig_src_item.get("id") or orig_src_item.get("path")):
                 job.log(
                     f"[UPSCALE-RESUME] Đọc manifest từ '{_item_name(item)}' -> Tải file gốc '{orig_src_item.get('name')}' để chạy tiếp các part còn thiếu..."
@@ -1328,6 +1360,12 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                 src_resume_creds = r_creds
                 src_resume_fid = r_fid
                 restored_src = {**orig_src_item, "credentials": r_creds}
+                if not _extract_known_item_parent(restored_src):
+                    resume_dir_pid = _extract_known_item_parent(item)
+                    if resume_dir_pid:
+                        restored_src["parent_id"] = resume_dir_pid
+                        restored_src["parentId"] = resume_dir_pid
+                await _ensure_item_parent_resolved(job, source, target, _live_options(job, options), r_src, restored_src)
                 batch_items = [restored_src]
                 item = restored_src
                 item_type = "file"
@@ -1400,7 +1438,7 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
 
             opt_extra_kw: dict[str, Any] = {}
             if options.get("upscale") and "part_resume_factory" in inspect.signature(optimize_directory).parameters:
-                item_target_pre, item_dst_pre = _item_upload_target(source, target, dst, item)
+                item_target_pre, item_dst_pre = _item_upload_target(source, target, dst, item, _live_options(job, options))
 
                 def _make_part_resume_hooks(
                     v_path: Path,
@@ -1417,6 +1455,12 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                     rel_parent = rel_path.parent.as_posix()
                     if rel_parent == ".":
                         rel_parent = ""
+                    exp_fname = str(_item.get("_upscale_expanded_folder_name") or "").strip("/")
+                    if exp_fname and _item.get("_upscale_expanded_folder_root_id"):
+                        if rel_parent == exp_fname:
+                            rel_parent = ""
+                        elif rel_parent.startswith(f"{exp_fname}/"):
+                            rel_parent = rel_parent[len(exp_fname) + 1 :]
                     ctrl = UpscalePartResumeController(
                         loop=running_loop,
                         job=job,
@@ -1499,7 +1543,7 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
             if folder_root:
                 upload_root = folder_root
         job.set(status="running", step="uploading")
-        item_target, item_dst = _item_upload_target(source, target, dst, item)
+        item_target, item_dst = _item_upload_target(source, target, dst, item, _live_options(job, options))
         upload_item = {**item, "_replace_refs": _optimized_replace_refs(job, batch_results, batch_output, upload_root, optimize_input)}
         await _upload_outputs_with_retry(job, item_target, options, item_dst, upload_root, upload_item)
 
@@ -2660,15 +2704,116 @@ def _record_optimized_skip(job: JobState, item: dict[str, Any], status: str) -> 
         "quality": "-",
     })
 
-def _item_upload_target(source: dict[str, Any], target: dict[str, Any], dst: Any, item: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+def _should_use_source_item_folder(
+    source: dict[str, Any],
+    target: dict[str, Any],
+    options: dict[str, Any] | None,
+    item: dict[str, Any],
+) -> bool:
+    opts = options or {}
+    dest_mode = str(opts.get("destination_mode") or opts.get("destinationMode") or "").strip().lower()
+    if dest_mode == "custom" or opts.get("custom_destination_path"):
+        return False
+
     provider, account = _item_scope(source, item)
     source_provider, source_account = _item_scope({}, source)
     target_provider = str(target.get("provider") or "").lower()
     target_account = str(target.get("accountId") or target.get("account_id") or "")
-    mixed_source_scope = len({_item_scope(source, it) for it in source.get("items") or []}) > 1
+    relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
+    relay_orig_prov = str(relay.get("provider") or "").lower() if relay.get("used") else ""
+
+    if dest_mode == "source" and provider == "links" and relay_orig_prov and relay_orig_prov == target_provider:
+        return True
+
+    mixed_source_scope = len({_item_scope(source, it) for it in (source.get("items") or []) if isinstance(it, dict)}) > 1
+    if target_provider != source_provider or target_account != source_account:
+        return False
+    if mixed_source_scope or dest_mode == "source":
+        return True
+    if opts.get("optimize_image"):
+        t_folder = target.get("folder") if isinstance(target.get("folder"), dict) else {}
+        raw_tf = str(t_folder.get("id") or t_folder.get("path") or "").strip()
+        if raw_tf in {"", "/", "root", "id:root"}:
+            return True
+    return False
+
+
+async def _ensure_item_parent_resolved(
+    job: JobState,
+    source: dict[str, Any],
+    target: dict[str, Any],
+    options: dict[str, Any] | None,
+    src: Any,
+    item: dict[str, Any],
+) -> None:
+    if not isinstance(item, dict):
+        return
+    if not _should_use_source_item_folder(source, target, options, item):
+        return
+    if item.get("_upscale_expanded_folder_root_id"):
+        return
+    item_type = item.get("type") or ("folder" if item.get("is_folder") else "file")
+    item_name_str = _item_name(item)
+    if item_type == "folder" and not item_name_str.lower().endswith("__upscale_resume"):
+        return
+    if _extract_known_item_parent(item):
+        return
+
+    provider, _ = _item_scope(source, item)
+    relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
+    lookup_prov = provider
+    lookup_creds = item.get("credentials") or source.get("credentials") or {}
+    lookup_item = item
+    if provider == "links" and relay.get("used") and relay.get("provider") and relay.get("sourceId"):
+        lookup_prov = str(relay.get("provider") or "").lower()
+        if lookup_prov == str(target.get("provider") or "").lower():
+            lookup_creds = target.get("credentials") or lookup_creds
+        lookup_item = {**item, "id": relay.get("sourceId")}
+    elif not lookup_creds and provider == str(target.get("provider") or "").lower():
+        lookup_creds = target.get("credentials") or {}
+
+    prov_impl = PROVIDERS.get(lookup_prov, src)
+    if not hasattr(prov_impl, "resolve_item_parent_id"):
+        return
+    try:
+        resolved_pid = await prov_impl.resolve_item_parent_id(lookup_creds, lookup_item)
+    except Exception:
+        resolved_pid = None
+    if resolved_pid:
+        item["parent_id"] = resolved_pid
+        item["parentId"] = resolved_pid
+        if isinstance(item.get("meta"), dict):
+            item["meta"]["parent_id"] = resolved_pid
+            item["meta"]["parentId"] = resolved_pid
+        src_refs = getattr(job, "_source_refs", None)
+        if isinstance(src_refs, dict):
+            target_id = str(item.get("id") or "")
+            for s_ref in src_refs.values():
+                if isinstance(s_ref, dict) and target_id and str(s_ref.get("id") or "") == target_id:
+                    s_ref["parent_id"] = resolved_pid
+                    s_ref["parentId"] = resolved_pid
+        job.log(f"[Source-Folder] Đã xác định thư mục chứa '{item_name_str}': {resolved_pid}")
+
+
+def _item_upload_target(
+    source: dict[str, Any],
+    target: dict[str, Any],
+    dst: Any,
+    item: dict[str, Any],
+    options: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], Any]:
+    provider, account = _item_scope(source, item)
+    source_provider, source_account = _item_scope({}, source)
+    target_provider = str(target.get("provider") or "").lower()
+    target_account = str(target.get("accountId") or target.get("account_id") or "")
+    use_item_folder = _should_use_source_item_folder(source, target, options, item)
+    relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
+    relay_orig_prov = str(relay.get("provider") or "").lower() if relay.get("used") else ""
+    if use_item_folder and provider == "links" and relay_orig_prov and relay_orig_prov == target_provider:
+        return {**target, "folder": _item_target_folder(target.get("folder") or {}, item)}, dst
     if target_provider != source_provider or target_account != source_account:
         return target, dst
-    if mixed_source_scope and provider == target_provider and account == target_account:
+    if use_item_folder and provider == target_provider and account == target_account:
         return {**target, "folder": _item_target_folder(target.get("folder") or {}, item)}, dst
     if provider == target_provider and account == target_account:
         return target, dst
@@ -3465,16 +3610,54 @@ def _replacement_source_ref(item: dict[str, Any], path: Path, rel: str) -> dict[
     item_type = item.get("type") or ("folder" if item.get("is_folder") else "file")
     return {**item, "name": path.name} if item_type != "folder" else None
 
+def _extract_known_item_parent(item: dict[str, Any]) -> str:
+    if not isinstance(item, dict):
+        return ""
+    relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    parents = item.get("parents")
+    first_parent = ""
+    if isinstance(parents, list) and parents:
+        p0 = parents[0]
+        first_parent = str(p0.get("id") if isinstance(p0, dict) else p0 or "").strip()
+    explicit = str(
+        relay.get("parent_id")
+        or item.get("real_parent_id")
+        or item.get("parent_id")
+        or item.get("parentId")
+        or first_parent
+        or meta.get("real_parent_id")
+        or meta.get("parent_id")
+        or meta.get("parentId")
+        or ""
+    ).strip()
+    if explicit.startswith("id:"):
+        explicit = explicit[3:].strip()
+    if explicit and explicit not in {"*", "/"}:
+        return explicit
+
+    raw = str(relay.get("sourcePath") or relay.get("sourceId") or item.get("path") or item.get("id") or "").replace("\\", "/").strip()
+    if raw and "/" in raw and not raw.startswith(("http://", "https://")):
+        parent = str(PurePosixPath(raw).parent)
+        if parent and parent != ".":
+            return parent
+    return ""
+
+
 def _item_target_folder(folder: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    exp_root = str(item.get("_upscale_expanded_folder_root_id") or "").strip()
+    if exp_root:
+        return {**folder, "id": exp_root, "path": exp_root}
     item_type = item.get("type") or ("folder" if item.get("is_folder") else "file")
     relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
     raw = str(relay.get("sourcePath") or relay.get("sourceId") or item.get("path") or item.get("id") or "")
-    if item_type == "folder" and raw:
+    raw_name = str(item.get("name") or raw).replace("\\", "/").rstrip("/")
+    is_resume_dir = raw_name.lower().endswith("__upscale_resume")
+    if item_type == "folder" and not is_resume_dir and raw:
         return {**folder, "id": raw, "path": raw}
-    if raw:
-        parent = str(PurePosixPath(raw).parent)
-        if parent and parent != ".":
-            return {**folder, "id": parent, "path": parent}
+    known_parent = _extract_known_item_parent(item)
+    if known_parent:
+        return {**folder, "id": known_parent, "path": known_parent}
     return folder
 
 def _item_name(item: dict[str, Any]) -> str:
@@ -3496,6 +3679,10 @@ def _queue_item_ref(source: dict[str, Any], item: dict[str, Any]) -> dict[str, A
     if account:
         ref["accountId"] = account
         ref["account_id"] = account
+    explicit_pid = str(item.get("parent_id") or item.get("real_parent_id") or item.get("parentId") or "").strip()
+    if explicit_pid and explicit_pid not in {"*", "/"}:
+        ref["parent_id"] = explicit_pid
+        ref["parentId"] = explicit_pid
     return ref
 
 def _queue_item_key(source: dict[str, Any], item: dict[str, Any]) -> str:

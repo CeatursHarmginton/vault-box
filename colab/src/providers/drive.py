@@ -1163,16 +1163,90 @@ class DriveProvider(BaseProvider):
                         raise ProviderFailure("UPLOAD_FAILED", f"Network error during upload: {net_err}")
         raise ProviderFailure("UPLOAD_FAILED", "Drive web resumable upload ended early")
 
+    async def resolve_item_parent_id(self, credentials: dict[str, Any], item: dict[str, Any]) -> str | None:
+        if not isinstance(item, dict):
+            return None
+        meta_obj = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        raw_parents = item.get("parents")
+        first_p = ""
+        if isinstance(raw_parents, list) and raw_parents:
+            p0 = raw_parents[0]
+            first_p = str(p0.get("id") if isinstance(p0, dict) else p0 or "").strip()
+        known = _clean_id(
+            item.get("real_parent_id")
+            or item.get("parent_id")
+            or item.get("parentId")
+            or first_p
+            or meta_obj.get("real_parent_id")
+            or meta_obj.get("parent_id")
+            or meta_obj.get("parentId")
+            or ""
+        )
+        if known and known not in {"/", "*"}:
+            return known
+
+        if self._use_mount(credentials) and self._mount_ref(item):
+            try:
+                p = self._mount_path(item)
+                rel_p = p.parent.relative_to(DRIVE_MOUNT.resolve()).as_posix()
+                return "/" if rel_p in {"", "."} else f"/{rel_p}"
+            except Exception:
+                return None
+
+        fid = _clean_id(item.get("real_file_id") or item.get("id") or item.get("path") or "")
+        if not fid or "/" in fid or fid in {"root", "*"}:
+            return None
+
+        cache = self._folder_cache(credentials)
+        cache_key = ("item_parent", fid)
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+
+        try:
+            if self._web_session(credentials):
+                resp = await self._web_request(
+                    credentials,
+                    "GET",
+                    f"{DRIVE_WEB_FILES_API}/files/{fid}",
+                    params={"fields": "parents(id,isRoot)", "supportsTeamDrives": "true"},
+                )
+                body = _parse_resp_json(resp)
+                parents = (body.get("parents") if isinstance(body, dict) else None) or []
+                if parents:
+                    p0 = parents[0]
+                    if isinstance(p0, dict):
+                        pid = "root" if (p0.get("isRoot") and not p0.get("id")) else _clean_id(p0.get("id") or "")
+                    else:
+                        pid = _clean_id(p0)
+                    if pid:
+                        cache[cache_key] = pid
+                        return pid
+                return None
+
+            resp = await self._request(
+                credentials,
+                "GET",
+                f"{DRIVE_API}/files/{fid}",
+                params={"fields": "parents", "supportsAllDrives": "true"},
+            )
+            body = resp.json()
+            parents = (body.get("parents") if isinstance(body, dict) else None) or []
+            if parents:
+                pid = _clean_id(parents[0])
+                if pid:
+                    cache[cache_key] = pid
+                    return pid
+        except Exception:
+            return None
+        return None
+
     async def _web_replace_file(self, credentials: dict[str, Any], local_path: Path, fid: str, name: str, mime: str, progress: JobState, source_ref: dict[str, Any] | None = None) -> dict[str, Any]:
         parent = ""
         if source_ref:
-            parent = str(source_ref.get("parent_id") or source_ref.get("parent") or (source_ref.get("parents") or [""])[0] or "")
+            parent = await self.resolve_item_parent_id(credentials, source_ref) or ""
         if not parent:
-            try:
-                meta = (await self._web_request(credentials, "GET", f"{DRIVE_WEB_FILES_API}/files/{fid}", params={"fields": "parents(id)", "supportsTeamDrives": "true"})).json()
-                parent = str(((meta.get("parents") or [{}])[0]).get("id") or "root")
-            except Exception:
-                parent = "root"
+            parent = await self.resolve_item_parent_id(credentials, {"id": fid}) or "root"
 
         upload_target = {"id": parent, "name": name, "relative_path": name}
         res = await self._web_upload_file(credentials, local_path, upload_target, progress)

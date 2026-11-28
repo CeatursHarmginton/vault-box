@@ -561,6 +561,36 @@ class PikPakProvider(BaseProvider):
             finally:
                 s.captcha = ""
 
+    async def resolve_item_parent_id(self, credentials: dict[str, Any], item: dict[str, Any]) -> str | None:
+        if not isinstance(item, dict):
+            return None
+        meta_obj = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        known = str(
+            item.get("real_parent_id")
+            or item.get("parent_id")
+            or item.get("parentId")
+            or meta_obj.get("real_parent_id")
+            or meta_obj.get("parent_id")
+            or meta_obj.get("parentId")
+            or ""
+        ).strip()
+        if known.startswith("id:"):
+            known = known[3:].strip()
+        if known and known not in {"/", "*"}:
+            return known
+        fid = str(item.get("real_file_id") or item.get("id") or "").strip()
+        if fid.startswith("id:"):
+            fid = fid[3:].strip()
+        if not fid or "/" in fid or fid.startswith(("http://", "https://")):
+            return None
+        try:
+            s = PikPakSession(credentials)
+            info = await self._file_info(s, fid)
+            pid = str(info.get("parent_id") or "").strip()
+            return pid if pid and pid != "*" else None
+        except Exception:
+            return None
+
     async def _batch(self, s: PikPakSession, op: str, ids: list[str], body: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = {"ids": ids, **(body or {})}
         last: Exception | None = None

@@ -310,6 +310,7 @@ class UpscalePartResumeController:
         self.options = options
         self.initial_dst_prov_name = str(target.get("provider") or "").lower()
         self.dst_provider = dst_provider
+        self._init_payload_sig = self._payload_target_sig()
         self.work_root = work_root
         self.rel_dir_posix = str(rel_dir_posix or "").replace("\\", "/").strip("/")
         if self.rel_dir_posix == ".":
@@ -345,53 +346,92 @@ class UpscalePartResumeController:
     def _run_sync(self, coro: Any) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
 
-    def _live_target_creds(self) -> dict[str, Any]:
-        live_t = (
-            (self.job.payload.get("target") if isinstance(getattr(self.job, "payload", None), dict) else None)
-            or self.target
-            or {}
-        )
-        creds = live_t.get("credentials")
-        return creds if isinstance(creds, dict) else (self.target.get("credentials") or {})
+    @staticmethod
+    def _extract_acc_from_target(t: dict[str, Any] | None) -> str:
+        if not isinstance(t, dict):
+            return ""
+        creds = t.get("credentials") if isinstance(t.get("credentials"), dict) else {}
+        return str(
+            t.get("accountId")
+            or t.get("account_id")
+            or creds.get("account_id")
+            or creds.get("accountId")
+            or ""
+        ).strip()
 
-    def _live_target_folder(self) -> str:
-        live_t = (
-            (self.job.payload.get("target") if isinstance(getattr(self.job, "payload", None), dict) else None)
-            or self.target
-            or {}
-        )
-        folder = live_t.get("folder") or self.target.get("folder") or {}
-        raw_f = str(folder.get("id") or folder.get("path") or "/").strip()
+    @staticmethod
+    def _extract_folder_from_target(t: dict[str, Any] | None) -> str:
+        if not isinstance(t, dict):
+            return ""
+        folder = t.get("folder") if isinstance(t.get("folder"), dict) else {}
+        raw_f = str(folder.get("id") or folder.get("path") or "").strip()
         if raw_f.startswith("id:"):
             raw_f = raw_f[3:].strip()
+        return raw_f
+
+    def _payload_target_dict(self) -> dict[str, Any]:
+        if isinstance(getattr(self.job, "payload", None), dict):
+            pt = self.job.payload.get("target")
+            if isinstance(pt, dict):
+                return pt
+        return {}
+
+    def _payload_target_sig(self) -> tuple[str, str, str]:
+        pt = self._payload_target_dict()
+        return (
+            str(pt.get("provider") or "").lower(),
+            self._extract_acc_from_target(pt),
+            self._extract_folder_from_target(pt),
+        )
+
+    def _payload_target_switched(self) -> bool:
+        pt = self._payload_target_dict()
+        if not pt:
+            return False
+        return self._payload_target_sig() != self._init_payload_sig
+
+    def _live_target_creds(self) -> dict[str, Any]:
+        pt = self._payload_target_dict()
+        if self._payload_target_switched():
+            creds = pt.get("credentials")
+            return creds if isinstance(creds, dict) else (self.target.get("credentials") or {})
+        pt_prov = str(pt.get("provider") or "").lower()
+        my_prov = str(self.target.get("provider") or "").lower()
+        pt_acc = self._extract_acc_from_target(pt)
+        my_acc = self._extract_acc_from_target(self.target)
+        if pt_prov == my_prov and (not my_acc or not pt_acc or pt_acc == my_acc):
+            pt_creds = pt.get("credentials")
+            if isinstance(pt_creds, dict) and pt_creds:
+                return pt_creds
+        t_creds = self.target.get("credentials")
+        if isinstance(t_creds, dict) and t_creds:
+            return t_creds
+        pt_creds = pt.get("credentials")
+        return pt_creds if isinstance(pt_creds, dict) else {}
+
+    def _live_target_folder(self) -> str:
+        pt = self._payload_target_dict()
+        if self._payload_target_switched():
+            raw_f = self._extract_folder_from_target(pt) or self._extract_folder_from_target(self.target)
+        else:
+            raw_f = self._extract_folder_from_target(self.target) or self._extract_folder_from_target(pt)
         return raw_f or "/"
 
     def _live_dst_provider(self) -> Any:
-        live_t = (
-            (self.job.payload.get("target") if isinstance(getattr(self.job, "payload", None), dict) else None)
-            or self.target
-            or {}
-        )
-        prov_key = str(live_t.get("provider") or self.target.get("provider") or "").lower()
+        pt = self._payload_target_dict()
+        active_t = pt if self._payload_target_switched() else (self.target or pt)
+        prov_key = str(active_t.get("provider") or self.target.get("provider") or "").lower()
         if prov_key and prov_key != self.initial_dst_prov_name:
             return PROVIDERS.get(prov_key, self.dst_provider)
         return self.dst_provider or PROVIDERS.get(prov_key)
 
     def _live_scope(self) -> tuple[str, str, str]:
-        creds = self._live_target_creds()
-        live_t = (
-            (self.job.payload.get("target") if isinstance(getattr(self.job, "payload", None), dict) else None)
-            or self.target
-            or {}
+        pt = self._payload_target_dict()
+        active_t = pt if self._payload_target_switched() else (self.target or pt)
+        acc = self._extract_acc_from_target(active_t) or self._extract_acc_from_target(
+            {"credentials": self._live_target_creds()}
         )
-        acc = str(
-            live_t.get("accountId")
-            or live_t.get("account_id")
-            or creds.get("account_id")
-            or creds.get("accountId")
-            or ""
-        )
-        return (str(live_t.get("provider") or "").lower(), acc, self._live_target_folder())
+        return (str(active_t.get("provider") or "").lower(), acc, self._live_target_folder())
 
     def _rel_parts_to_resume_dir(self) -> list[str]:
         segs = [p for p in self.rel_dir_posix.split("/") if p and p not in (".", "..")]

@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -1506,6 +1507,14 @@ def parse_upscale_options(options: dict[str, Any] | None) -> dict[str, Any]:
     part_minutes = _float("upscale_part_minutes", "upscalePartMinutes", 3.0, 0.25, 120.0)
     resume_check = _bool("upscale_resume_check", "upscaleResumeCheck", True)
     auto_clean_parts = _bool("upscale_auto_clean_parts", "upscaleAutoCleanParts", True)
+    preview_before_full = _bool("preview_before_full", "previewBeforeFull", False)
+    preview_count = _int("preview_count", "previewCount", 3, 1, 6)
+    preview_clip_seconds = _float("preview_clip_seconds", "previewClipSeconds", 3.0, 1.0, 15.0)
+    raw_preview_mode = str(opts.get("preview_mode") or opts.get("previewMode") or "auto_spread").strip().lower()
+    preview_mode = "custom_timestamps" if "custom" in raw_preview_mode else "auto_spread"
+    preview_timestamps = str(opts.get("preview_timestamps") or opts.get("previewTimestamps") or "").strip()
+    preview_side_by_side = _bool("preview_side_by_side", "previewSideBySide", True)
+    preview_pause_confirm = _bool("preview_pause_confirm", "previewPauseConfirm", True)
 
     return {
         "model_preset": model_preset,
@@ -1529,6 +1538,13 @@ def parse_upscale_options(options: dict[str, Any] | None) -> dict[str, Any]:
         "upscale_part_minutes": part_minutes,
         "upscale_resume_check": resume_check,
         "upscale_auto_clean_parts": auto_clean_parts,
+        "preview_before_full": preview_before_full,
+        "preview_count": preview_count,
+        "preview_clip_seconds": preview_clip_seconds,
+        "preview_mode": preview_mode,
+        "preview_timestamps": preview_timestamps,
+        "preview_side_by_side": preview_side_by_side,
+        "preview_pause_confirm": preview_pause_confirm,
     }
 
 
@@ -1561,6 +1577,249 @@ def parse_start_time_seconds(start_time: str) -> float:
         return max(0.0, acc)
     except Exception:
         return 0.0
+
+
+PREVIEW_CONFIRM_TIMEOUT_SECONDS = 1800.0
+
+
+def format_timestamp_compact(sec: float) -> str:
+    """Format seconds as compact filename-safe stamp like '01m12s' or '01h02m05s'."""
+    s = max(0, int(round(float(sec or 0.0))))
+    h, rem = divmod(s, 3600)
+    m, sc = divmod(rem, 60)
+    return f"{h:02d}h{m:02d}m{sc:02d}s" if h > 0 else f"{m:02d}m{sc:02d}s"
+
+
+def format_timestamp_hms(sec: float) -> str:
+    """Format seconds as human-readable 'MM:SS' or 'HH:MM:SS'."""
+    s = max(0, int(round(float(sec or 0.0))))
+    h, rem = divmod(s, 3600)
+    m, sc = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{sc:02d}" if h > 0 else f"{m:02d}:{sc:02d}"
+
+
+def plan_preview_segments(
+    total_duration: float,
+    *,
+    base_start_sec: float = 0.0,
+    eff_duration: float | None = None,
+    count: int = 3,
+    clip_seconds: float = 3.0,
+    mode: str = "auto_spread",
+    custom_timestamps: str = "",
+    fps_val: float = 30.0,
+) -> list[dict[str, Any]]:
+    """
+    Plan deterministic, non-overlapping sample segments for before/after preview comparison.
+    Avoids black intro/outro edges in auto_spread mode and clamps custom timestamps safely.
+    """
+    eff_fps = fps_val if (fps_val and fps_val > 0) else 24.0
+    win_start = max(0.0, float(base_start_sec or 0.0))
+    tot_dur = max(0.0, float(total_duration or 0.0))
+    if eff_duration is not None and eff_duration > 0:
+        win_dur = min(float(eff_duration), max(0.0, tot_dur - win_start)) if tot_dur > 0 else float(eff_duration)
+    else:
+        win_dur = max(0.0, tot_dur - win_start)
+
+    req_clip = max(1.0, min(15.0, float(clip_seconds or 3.0)))
+    req_count = max(1, min(6, int(count or 3)))
+
+    if win_dur <= 0.25:
+        frames = max(1, int(round(req_clip * eff_fps)))
+        return [{
+            "index": 1,
+            "startSec": round(win_start, 3),
+            "endSec": round(win_start + req_clip, 3),
+            "durationSec": round(req_clip, 2),
+            "frameCount": frames,
+            "timeLabel": f"{format_timestamp_hms(win_start)} - {format_timestamp_hms(win_start + req_clip)}",
+            "stampTag": format_timestamp_compact(win_start),
+        }]
+
+    seg_dur = min(req_clip, win_dur)
+    starts: list[float] = []
+
+    if str(mode or "").lower() == "custom_timestamps" and str(custom_timestamps or "").strip():
+        tokens = [t.strip() for t in re.split(r"[,;\n]+", str(custom_timestamps)) if t.strip()]
+        max_st = max(0.0, (tot_dur if tot_dur > 0 else (win_start + win_dur)) - min(seg_dur, max(0.5, win_dur)))
+        for tok in tokens:
+            st_cand = min(max_st, max(0.0, parse_start_time_seconds(tok)))
+            if all(abs(st_cand - prev) >= max(0.5, seg_dur * 0.5) for prev in starts):
+                starts.append(st_cand)
+            if len(starts) >= 6:
+                break
+        starts.sort()
+
+    if not starts:
+        if win_dur <= seg_dur * 1.25:
+            starts = [win_start]
+            seg_dur = win_dur
+        else:
+            max_fit = max(1, int(win_dur // max(0.5, seg_dur * 1.1)))
+            eff_count = max(1, min(req_count, max_fit, 6))
+            slack = max(0.0, win_dur - seg_dur)
+            if eff_count == 1:
+                ratios = [0.30]
+            elif eff_count == 2:
+                ratios = [0.22, 0.70]
+            elif eff_count == 3:
+                ratios = [0.15, 0.50, 0.82]
+            else:
+                ratios = [0.12 + (0.76 * i / (eff_count - 1)) for i in range(eff_count)]
+            for r in ratios:
+                cand = win_start + slack * r
+                if not starts or (cand - starts[-1]) >= seg_dur * 0.9:
+                    starts.append(cand)
+
+    out_segments: list[dict[str, Any]] = []
+    upper_bound = (tot_dur if tot_dur > 0 else (win_start + win_dur))
+    for idx_s, st in enumerate(starts, start=1):
+        avail = max(0.2, upper_bound - st) if upper_bound > st else seg_dur
+        cur_dur = min(seg_dur, avail)
+        f_cnt = max(1, int(round(cur_dur * eff_fps)))
+        out_segments.append({
+            "index": idx_s,
+            "startSec": round(st, 3),
+            "endSec": round(st + cur_dur, 3),
+            "durationSec": round(cur_dur, 2),
+            "frameCount": f_cnt,
+            "timeLabel": f"{format_timestamp_hms(st)} - {format_timestamp_hms(st + cur_dur)}",
+            "stampTag": format_timestamp_compact(st),
+        })
+    return out_segments
+
+
+def resolve_job_preview_dir(job_state: Any, fallback_root: Path, pack_id: str) -> Path:
+    """Return persistent per-job preview directory (`JOBS_DIR/<job_id>/previews/<pack_id>`)."""
+    clean_pack = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(pack_id or "default")).strip("_") or "default"
+    job_id = str(getattr(job_state, "job_id", "") or "").strip()
+    if job_id:
+        try:
+            from ..config import JOBS_DIR
+            base = JOBS_DIR / job_id / "previews" / clean_pack
+            base.mkdir(parents=True, exist_ok=True)
+            return base
+        except Exception:
+            pass
+    base_fb = fallback_root / "previews" / clean_pack
+    base_fb.mkdir(parents=True, exist_ok=True)
+    return base_fb
+
+
+def _extract_original_preview_segment(
+    working_input: Path,
+    out_orig_file: Path,
+    *,
+    start_sec: float,
+    duration_sec: float,
+    frame_count: int,
+    fps_str: str,
+    orig_w: int,
+    orig_h: int,
+    use_nvenc: bool,
+) -> None:
+    """Extract frame-accurate original source segment matching the exact timestamps & FPS of the upscaled clip."""
+    ensure_nvidia_lib_paths()
+    out_orig_file.parent.mkdir(parents=True, exist_ok=True)
+    even_w = max(2, (int(orig_w) // 2) * 2)
+    even_h = max(2, (int(orig_h) // 2) * 2)
+    ss_args = ["-ss", f"{start_sec:.6f}"] if start_sec > 0.005 else []
+    vf_expr = (
+        f"fps={fps_str}"
+        if (even_w == orig_w and even_h == orig_h)
+        else f"fps={fps_str},scale={even_w}:{even_h}:flags=bicubic"
+    )
+
+    def _build_cmd(nvenc_on: bool) -> list[str]:
+        v_enc = (
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "17", "-b:v", "0", "-pix_fmt", "yuv420p"]
+            if (nvenc_on and max(even_w, even_h) <= 4096)
+            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p"]
+        )
+        return [
+            "ffmpeg", "-y", "-v", "error",
+            *ss_args,
+            "-i", str(working_input),
+            "-vf", vf_expr,
+            "-frames:v", str(max(1, int(frame_count))),
+            "-t", f"{max(0.2, duration_sec + 0.15):.6f}",
+            "-map", "0:v:0", "-map", "0:a?",
+            *v_enc,
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(out_orig_file),
+        ]
+
+    proc_env = os.environ.copy()
+    if use_nvenc and max(even_w, even_h) <= 4096:
+        res = subprocess.run(_build_cmd(True), capture_output=True, text=True, env=proc_env)
+        if res.returncode == 0 and out_orig_file.is_file() and out_orig_file.stat().st_size >= 512:
+            return
+        out_orig_file.unlink(missing_ok=True)
+
+    res_cpu = subprocess.run(_build_cmd(False), capture_output=True, text=True, env=proc_env)
+    if res_cpu.returncode != 0 or not out_orig_file.is_file() or out_orig_file.stat().st_size < 512:
+        out_orig_file.unlink(missing_ok=True)
+        raise RuntimeError(f"Không thể cắt phân đoạn gốc cho Preview: {res_cpu.stderr.strip()}")
+
+
+def _build_side_by_side_preview_clip(
+    orig_clip: Path,
+    upscaled_clip: Path,
+    out_cmp_file: Path,
+    *,
+    out_w: int,
+    out_h: int,
+    use_nvenc: bool,
+) -> bool:
+    """Build a Side-by-Side (Left: Original | Right: AI Upscaled) MP4 for instant desktop player viewing."""
+    ensure_nvidia_lib_paths()
+    if not orig_clip.is_file() or not upscaled_clip.is_file():
+        return False
+    scale_ratio = min(1.0, 1080.0 / max(2, out_h), 1916.0 / max(2, out_w))
+    pane_w = max(2, (int(round(out_w * scale_ratio)) // 2) * 2)
+    pane_h = max(2, (int(round(out_h * scale_ratio)) // 2) * 2)
+    total_cmp_w = pane_w * 2 + 4
+    filt = (
+        f"[0:v]scale={pane_w}:{pane_h}:flags=bicubic,pad={pane_w + 4}:{pane_h}:0:0:color=#10b981[left];"
+        f"[1:v]scale={pane_w}:{pane_h}:flags=bicubic[right];"
+        f"[left][right]hstack=inputs=2,format=yuv420p[v]"
+    )
+
+    def _cmp_cmd(nvenc_on: bool) -> list[str]:
+        v_enc = (
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0"]
+            if (nvenc_on and max(total_cmp_w, pane_h) <= 4096)
+            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
+        )
+        return [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(orig_clip),
+            "-i", str(upscaled_clip),
+            "-filter_complex", filt,
+            "-map", "[v]", "-map", "1:a?",
+            *v_enc,
+            "-c:a", "aac", "-b:a", "160k",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(out_cmp_file),
+        ]
+
+    proc_env = os.environ.copy()
+    try:
+        if use_nvenc and max(total_cmp_w, pane_h) <= 4096:
+            r_nv = subprocess.run(_cmp_cmd(True), capture_output=True, text=True, timeout=60, env=proc_env)
+            if r_nv.returncode == 0 and out_cmp_file.is_file() and out_cmp_file.stat().st_size >= 512:
+                return True
+            out_cmp_file.unlink(missing_ok=True)
+        r_cpu = subprocess.run(_cmp_cmd(False), capture_output=True, text=True, timeout=90, env=proc_env)
+        if r_cpu.returncode == 0 and out_cmp_file.is_file() and out_cmp_file.stat().st_size >= 512:
+            return True
+    except Exception:
+        pass
+    out_cmp_file.unlink(missing_ok=True)
+    return False
 
 
 def build_upscale_part_plan(
@@ -1941,8 +2200,13 @@ def process_single_video(
     if cancel_check:
         cancel_check()
 
+    should_run_preview = bool(
+        cfg.get("preview_before_full")
+        and not getattr(job_state, "_preview_approved_all", False)
+    )
+
     resume_plan: dict[str, Any] | None = None
-    if part_resume_hooks is not None and cfg.get("upscale_strategy") == "part_resume":
+    if not should_run_preview and part_resume_hooks is not None and cfg.get("upscale_strategy") == "part_resume":
         resume_plan = part_resume_hooks.prepare_plan(
             cur_input=cur_input,
             out_filename=out_filename,
@@ -2496,6 +2760,8 @@ def process_single_video(
         tot_parts_cnt: int,
         synced_parts_cnt: int,
         base_global_frames: int,
+        phase_override: str | None = None,
+        total_frames_override: int | None = None,
     ) -> int:
         nonlocal compiled_callable, fps_t0, fps_base_frames, peak_tpu_hbm_gb, session_processed_frames
 
@@ -2769,21 +3035,23 @@ def process_single_video(
                     seg_frames_done += cur_b
                     session_processed_frames += cur_b
                     global_frames_now = base_global_frames + seg_frames_done
+                    eff_tot_frames = total_frames_override if (total_frames_override and total_frames_override > 0) else est_frames
+                    eff_phase_name = phase_override or "upscaling_video"
                     now = time.time()
-                    if now - last_ui_tick >= 0.8 or (est_frames and global_frames_now >= est_frames):
+                    if now - last_ui_tick >= 0.8 or (eff_tot_frames and global_frames_now >= eff_tot_frames):
                         last_ui_tick = now
                         elapsed_so_far = max(now - session_t0, 1e-3)
                         if is_tpu and fps_base_frames > 0 and session_processed_frames > fps_base_frames:
                             cur_fps = (session_processed_frames - fps_base_frames) / max(now - fps_t0, 1e-3)
                         else:
                             cur_fps = session_processed_frames / elapsed_so_far
-                        frame_ratio = min(0.99, global_frames_now / est_frames) if (est_frames and est_frames > 0) else 0.5
-                        if on_frame_progress:
+                        frame_ratio = min(0.99, global_frames_now / eff_tot_frames) if (eff_tot_frames and eff_tot_frames > 0) else 0.5
+                        if on_frame_progress and not phase_override:
                             on_frame_progress(frame_ratio)
                         pct_disp = int(round(frame_ratio * 100))
                         eta_sec = (
-                            max(0, int(round((est_frames - global_frames_now) / max(cur_fps, 1e-3))))
-                            if (est_frames and est_frames > global_frames_now and cur_fps > 0)
+                            max(0, int(round((eff_tot_frames - global_frames_now) / max(cur_fps, 1e-3))))
+                            if (eff_tot_frames and eff_tot_frames > global_frames_now and cur_fps > 0)
                             else 0
                         )
                         if has_cuda:
@@ -2795,30 +3063,33 @@ def process_single_video(
                             peak_tpu_hbm_gb = max(peak_tpu_hbm_gb, cur_vram_gb)
                         else:
                             cur_vram_gb = 0.0
-                        if file_entry is not None:
+                        if file_entry is not None and not phase_override:
                             file_entry.update({
                                 "status": "active",
                                 "framesDone": global_frames_now,
-                                "framesTotal": est_frames or 0,
+                                "framesTotal": eff_tot_frames or 0,
                                 "percent": pct_disp,
                                 "fps": round(cur_fps, 2),
                                 "etaSeconds": eta_sec,
                             })
                         if job_state is not None:
-                            part_suffix = f" [Part {cur_part_idx}/{tot_parts_cnt}]" if is_part_mode else ""
+                            if phase_override == "generating_preview":
+                                part_suffix = f" [Preview {cur_part_idx}/{tot_parts_cnt}]"
+                            else:
+                                part_suffix = f" [Part {cur_part_idx}/{tot_parts_cnt}]" if is_part_mode else ""
                             job_state.set(current_file=f"{cur_input.name}{part_suffix} ({pct_disp}% - {cur_fps:.1f} FPS)")
                             _emit_upscale_progress(
                                 job_state,
                                 active=True,
-                                phase="upscaling_video",
+                                phase=eff_phase_name,
                                 accelerator=accel_kind,
-                                upscaleStrategy="part_resume" if is_part_mode else "full_video",
+                                upscaleStrategy="part_resume" if (is_part_mode and not phase_override) else "full_video",
                                 partIndex=cur_part_idx,
                                 partsTotal=tot_parts_cnt,
                                 partsSynced=synced_parts_cnt,
                                 partMinutes=cfg.get("upscale_part_minutes", 3.0),
                                 framesDone=global_frames_now,
-                                framesTotal=est_frames or 0,
+                                framesTotal=eff_tot_frames or 0,
                                 filePercent=round(frame_ratio * 100.0, 1),
                                 fps=round(cur_fps, 2),
                                 etaSeconds=eta_sec,
@@ -2871,6 +3142,353 @@ def process_single_video(
         return seg_frames_done
 
     try:
+        if should_run_preview:
+            pack_id = f"pv_v{idx}_{int(time.time() * 1000)}"
+            preview_dir = resolve_job_preview_dir(job_state, tmp_root, pack_id)
+            seg_specs = plan_preview_segments(
+                total_dur,
+                base_start_sec=base_start_sec,
+                eff_duration=eff_dur,
+                count=int(cfg.get("preview_count") or 3),
+                clip_seconds=float(cfg.get("preview_clip_seconds") or 3.0),
+                mode=str(cfg.get("preview_mode") or "auto_spread"),
+                custom_timestamps=str(cfg.get("preview_timestamps") or ""),
+                fps_val=fps_val,
+            )
+            tot_pv_frames = max(1, sum(int(s["frameCount"]) for s in seg_specs))
+            safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", cur_input.stem)[:36].strip("_") or "video"
+            safe_mod = re.sub(r"[^A-Za-z0-9_.-]+", "_", selected_model)[:28].strip("_") or "AI"
+
+            log_fn(
+                f"[PREVIEW] Trích xuất & AI Upscale {len(seg_specs)} phân đoạn mẫu "
+                f"({float(cfg.get('preview_clip_seconds') or 3.0):g}s/đoạn) cho '{cur_input.name}' ({orig_in_w}x{orig_in_h} -> {out_w}x{out_h} · {selected_model})..."
+            )
+            _emit_upscale_progress(
+                job_state,
+                active=True,
+                phase="generating_preview",
+                accelerator=accel_kind,
+                currentFile=cur_input.name,
+                inRes=disp_in_res,
+                outRes=f"{out_w}x{out_h}",
+                model=selected_model,
+                previewSegmentIndex=1,
+                previewSegmentsTotal=len(seg_specs),
+                framesDone=0,
+                framesTotal=tot_pv_frames,
+                filePercent=0.0,
+                **({"files": batch_files} if batch_files is not None else {}),
+            )
+
+            pv_running_frames = 0
+            pv_t0 = time.time()
+            seg_entries: list[dict[str, Any]] = []
+            total_pack_bytes = 0
+
+            for seg in seg_specs:
+                if cancel_check:
+                    cancel_check()
+                s_idx = int(seg["index"])
+                st_sec = float(seg["startSec"])
+                dur_sec = float(seg["durationSec"])
+                f_cnt = int(seg["frameCount"])
+                stamp = str(seg["stampTag"])
+
+                orig_fname = f"{safe_stem}_seg{s_idx:02d}_{stamp}_ORIGINAL_{orig_in_w}x{orig_in_h}.mp4"
+                up_fname = f"{safe_stem}_seg{s_idx:02d}_{stamp}_UPSCALED_{out_w}x{out_h}_{safe_mod}.mp4"
+                cmp_fname = f"{safe_stem}_seg{s_idx:02d}_{stamp}_COMPARE_SideBySide.mp4"
+
+                orig_path = preview_dir / orig_fname
+                up_path = preview_dir / up_fname
+                cmp_path = preview_dir / cmp_fname
+
+                _extract_original_preview_segment(
+                    working_input,
+                    orig_path,
+                    start_sec=st_sec,
+                    duration_sec=dur_sec,
+                    frame_count=f_cnt,
+                    fps_str=fps_str,
+                    orig_w=orig_in_w,
+                    orig_h=orig_in_h,
+                    use_nvenc=use_nvenc,
+                )
+
+                seg_ss_args = ["-ss", f"{st_sec:.6f}"] if st_sec > 0.005 else []
+                seg_aud_args = [*seg_ss_args, "-t", f"{max(0.2, dur_sec + 0.15):.6f}"]
+                seg_t0 = time.time()
+                seg_actual_f = _run_video_sr_segment(
+                    up_path,
+                    seg_time_args_in=seg_ss_args,
+                    seg_audio_args_in=seg_aud_args,
+                    seg_frames_cap=f_cnt,
+                    is_part_mode=True,
+                    cur_part_idx=s_idx,
+                    tot_parts_cnt=len(seg_specs),
+                    synced_parts_cnt=s_idx - 1,
+                    base_global_frames=pv_running_frames,
+                    phase_override="generating_preview",
+                    total_frames_override=tot_pv_frames,
+                )
+                seg_elapsed = max(1e-3, time.time() - seg_t0)
+                seg_fps = seg_actual_f / seg_elapsed
+                pv_running_frames += seg_actual_f
+
+                has_cmp = False
+                if bool(cfg.get("preview_side_by_side", True)):
+                    has_cmp = _build_side_by_side_preview_clip(
+                        orig_path,
+                        up_path,
+                        cmp_path,
+                        out_w=out_w,
+                        out_h=out_h,
+                        use_nvenc=use_nvenc,
+                    )
+
+                orig_b = orig_path.stat().st_size if orig_path.is_file() else 0
+                up_b = up_path.stat().st_size if up_path.is_file() else 0
+                cmp_b = cmp_path.stat().st_size if (has_cmp and cmp_path.is_file()) else 0
+                total_pack_bytes += orig_b + up_b + cmp_b
+
+                seg_entries.append({
+                    "index": s_idx,
+                    "startSec": st_sec,
+                    "endSec": float(seg["endSec"]),
+                    "durationSec": dur_sec,
+                    "frameCount": seg_actual_f,
+                    "timeLabel": str(seg["timeLabel"]),
+                    "stampTag": stamp,
+                    "fps": round(seg_fps, 2),
+                    "originalFile": orig_fname,
+                    "originalBytes": orig_b,
+                    "upscaledFile": up_fname,
+                    "upscaledBytes": up_b,
+                    "compareFile": cmp_fname if has_cmp else None,
+                    "compareBytes": cmp_b,
+                })
+
+            pv_elapsed = max(0.1, time.time() - pv_t0)
+            pause_for_approval = bool(cfg.get("preview_pause_confirm", True) and hasattr(job_state, "preview_event"))
+            preview_pack: dict[str, Any] = {
+                "packId": pack_id,
+                "videoIndex": idx,
+                "totalVideos": total_count,
+                "sourceName": cur_input.name,
+                "origRes": f"{orig_in_w}x{orig_in_h}",
+                "inRes": disp_in_res,
+                "outRes": f"{out_w}x{out_h}",
+                "targetResolution": target_resolution,
+                "model": selected_model,
+                "modelPreset": model_preset,
+                "denoise": round(eff_denoise, 2),
+                "preDownscaleMode": pre_downscale_mode,
+                "preDownscaled": did_pre_downscale,
+                "pauseForApproval": pause_for_approval,
+                "status": "waiting_approval" if pause_for_approval else "auto_continuing",
+                "createdAt": round(time.time(), 2),
+                "elapsedSec": round(pv_elapsed, 1),
+                "avgFps": round(pv_running_frames / pv_elapsed, 2),
+                "totalBytes": total_pack_bytes,
+                "segments": seg_entries,
+            }
+
+            log_fn(
+                f"[PREVIEW] Hoàn tất {len(seg_entries)} đoạn mẫu ({total_pack_bytes / (1024 * 1024):.2f} MB trong {pv_elapsed:.1f}s) "
+                f"— Đang gửi tải tự động (Gốc + AI Upscale) về máy tính..."
+            )
+
+            if pause_for_approval:
+                job_state.preview_event.clear()
+                job_state.preview_action = None
+                _emit_upscale_progress(
+                    job_state,
+                    active=True,
+                    phase="waiting_preview_approval",
+                    accelerator=accel_kind,
+                    currentFile=cur_input.name,
+                    inRes=disp_in_res,
+                    outRes=f"{out_w}x{out_h}",
+                    model=selected_model,
+                    framesDone=pv_running_frames,
+                    framesTotal=tot_pv_frames,
+                    filePercent=100.0,
+                    etaSeconds=0,
+                    previewPack=preview_pack,
+                    **({"files": batch_files} if batch_files is not None else {}),
+                )
+                if hasattr(job_state, "set"):
+                    job_state.set(status="waiting_confirmation", step="preview_ready", current_file=f"{cur_input.name} [Chờ duyệt Preview]")
+                if hasattr(job_state, "save_state"):
+                    job_state.save_state()
+
+                deadline = time.monotonic() + PREVIEW_CONFIRM_TIMEOUT_SECONDS
+                while not job_state.preview_event.wait(timeout=0.5):
+                    if cancel_check:
+                        cancel_check()
+                    if time.monotonic() >= deadline:
+                        job_state.preview_action = "preview_approve"
+                        log_fn("[PREVIEW] Hết thời gian chờ duyệt mẫu (30 phút) -> Tự động tiếp tục Upscale Full Video.")
+                        break
+                if cancel_check:
+                    cancel_check()
+
+                p_act = str(getattr(job_state, "preview_action", None) or "preview_approve").strip().lower()
+                job_state.preview_event.clear()
+                job_state.preview_action = None
+
+                if p_act == "cancel":
+                    from ..jobs.progress import JobCancelled
+                    raise JobCancelled()
+
+                if p_act == "preview_skip":
+                    preview_pack["status"] = "skipped"
+                    if hasattr(job_state, "set"):
+                        job_state.set(status="running", step="optimizing")
+                    _emit_upscale_progress(job_state, active=True, phase="preparing", previewPack=preview_pack)
+                    log_fn(f"[{idx}/{total_count}] SKIP   {cur_input.name} | Bỏ qua video này theo lựa chọn sau khi xem Preview")
+                    return None, "Skipped (After preview)", "-"
+
+                live_raw_opts = dict((getattr(job_state, "payload", None) or {}).get("options") or {}) if hasattr(job_state, "payload") else {}
+                updated_cfg = parse_upscale_options(live_raw_opts) if live_raw_opts else dict(cfg)
+
+                if p_act == "preview_regenerate":
+                    if hasattr(job_state, "set"):
+                        job_state.set(status="running", step="optimizing")
+                    updated_cfg["preview_before_full"] = True
+                    updated_cfg["preview_pause_confirm"] = True
+                    log_fn(
+                        f"[PREVIEW] Tạo lại Preview mới cho '{cur_input.name}' "
+                        f"(Model: {updated_cfg['model_preset']} · Target: {updated_cfg['target_resolution']})..."
+                    )
+                    in_slots_pool.clear()
+                    out_slots_pool.clear()
+                    del model
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    return process_single_video(
+                        cur_input,
+                        dest_dir,
+                        updated_cfg,
+                        idx,
+                        total_count,
+                        job_state=job_state,
+                        weights_dir=weights_dir,
+                        work_dir=work_dir,
+                        cancel_check=cancel_check,
+                        on_frame_progress=on_frame_progress,
+                        file_entry=file_entry,
+                        batch_files=batch_files,
+                        part_resume_hooks=part_resume_hooks,
+                    )
+
+                if p_act != "preview_approve_one":
+                    setattr(job_state, "_preview_approved_all", True)
+
+                core_changed = bool(
+                    live_raw_opts
+                    and (
+                        normalize_model_preset_key(updated_cfg["model_preset"]) != normalize_model_preset_key(cfg["model_preset"])
+                        or updated_cfg["target_resolution"] != cfg["target_resolution"]
+                        or updated_cfg["pre_downscale_mode"] != cfg["pre_downscale_mode"]
+                        or abs(float(updated_cfg["denoise_strength"]) - float(cfg["denoise_strength"])) > 1e-3
+                    )
+                )
+                if core_changed:
+                    if hasattr(job_state, "set"):
+                        job_state.set(status="running", step="optimizing")
+                    updated_cfg["preview_before_full"] = False
+                    log_fn(
+                        f"[PREVIEW] Đã duyệt kèm thông số mới ({updated_cfg['model_preset']} · {updated_cfg['target_resolution']}) -> Bắt đầu AI Upscale Full Video..."
+                    )
+                    in_slots_pool.clear()
+                    out_slots_pool.clear()
+                    del model
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    return process_single_video(
+                        cur_input,
+                        dest_dir,
+                        updated_cfg,
+                        idx,
+                        total_count,
+                        job_state=job_state,
+                        weights_dir=weights_dir,
+                        work_dir=work_dir,
+                        cancel_check=cancel_check,
+                        on_frame_progress=on_frame_progress,
+                        file_entry=file_entry,
+                        batch_files=batch_files,
+                        part_resume_hooks=part_resume_hooks,
+                    )
+
+                preview_pack["status"] = "approved"
+                if hasattr(job_state, "set"):
+                    job_state.set(status="running", step="optimizing")
+                log_fn(f"[PREVIEW] Đã duyệt Preview! Bắt đầu AI Upscale toàn bộ video '{cur_input.name}'...")
+            else:
+                _emit_upscale_progress(
+                    job_state,
+                    active=True,
+                    phase="upscaling_video",
+                    previewPack=preview_pack,
+                    **({"files": batch_files} if batch_files is not None else {}),
+                )
+
+            # Reset FPS & elapsed counters so Full Video telemetry starts cleanly
+            session_t0 = time.time()
+            fps_t0 = session_t0
+            fps_base_frames = 0
+            session_processed_frames = 0
+
+            # If part-resume preparation was deferred until after preview approval, prepare it now
+            if resume_plan is None and part_resume_hooks is not None and cfg.get("upscale_strategy") == "part_resume":
+                resume_plan = part_resume_hooks.prepare_plan(
+                    cur_input=cur_input,
+                    out_filename=out_filename,
+                    orig_in_w=orig_in_w,
+                    orig_in_h=orig_in_h,
+                    in_w=in_w,
+                    in_h=in_h,
+                    did_pre_downscale=did_pre_downscale,
+                    selected_model=selected_model,
+                    eff_denoise=eff_denoise,
+                    target_resolution=target_resolution,
+                    fps_str=fps_str,
+                    fps_val=fps_val,
+                    base_start_sec=base_start_sec,
+                    eff_dur=eff_dur,
+                    est_frames=est_frames or 0,
+                    cfg=cfg,
+                )
+                if resume_plan and resume_plan.get("enabled"):
+                    is_part_resume_active = True
+                    parts_plan_list = resume_plan.get("parts_plan") or []
+                    remaining_parts_list = resume_plan.get("remaining_parts") or []
+                    pre_synced_frames = int(resume_plan.get("pre_synced_frames") or 0)
+                    parts_total_disp = len(parts_plan_list)
+                    init_part_idx = int(remaining_parts_list[0]["part_index"]) if remaining_parts_list else 1
+
+            _emit_upscale_progress(
+                job_state,
+                active=True,
+                phase="upscaling_video",
+                accelerator=accel_kind,
+                currentFile=cur_input.name,
+                outputFile=out_filename,
+                inRes=disp_in_res,
+                outRes=f"{out_w}x{out_h}",
+                model=selected_model,
+                upscaleStrategy="part_resume" if is_part_resume_active else "full_video",
+                partIndex=init_part_idx if is_part_resume_active else 1,
+                partsTotal=parts_total_disp if is_part_resume_active else 1,
+                framesDone=pre_synced_frames,
+                framesTotal=est_frames or 0,
+                filePercent=0.0,
+                fps=0.0,
+                previewPack=preview_pack,
+                **({"files": batch_files} if batch_files is not None else {}),
+            )
+
         if is_part_resume_active:
             parts_local_dir: Path = resume_plan["parts_local_dir"]  # type: ignore[index]
             parts_local_dir.mkdir(parents=True, exist_ok=True)

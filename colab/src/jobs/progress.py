@@ -57,6 +57,9 @@ class JobState:
     files_to_upload: int = 0
     confirm_event: threading.Event = field(default_factory=threading.Event, compare=False, hash=False)
     confirm_action: str | None = None
+    preview_event: threading.Event = field(default_factory=threading.Event, compare=False, hash=False)
+    preview_action: str | None = None
+    _preview_approved_all: bool = field(default=False, compare=False, hash=False)
     optimized_files: list[dict[str, Any]] = field(default_factory=list)
     converted_files: list[dict[str, Any]] = field(default_factory=list)
     completed_items: list[dict[str, Any]] = field(default_factory=list)
@@ -391,6 +394,13 @@ class JobState:
             ("upscale_part_minutes", "upscalePartMinutes"),
             ("upscale_resume_check", "upscaleResumeCheck"),
             ("upscale_auto_clean_parts", "upscaleAutoCleanParts"),
+            ("preview_before_full", "previewBeforeFull"),
+            ("preview_count", "previewCount"),
+            ("preview_clip_seconds", "previewClipSeconds"),
+            ("preview_mode", "previewMode"),
+            ("preview_timestamps", "previewTimestamps"),
+            ("preview_side_by_side", "previewSideBySide"),
+            ("preview_pause_confirm", "previewPauseConfirm"),
         )
         normalized = dict(new_options)
         for k1, k2 in alias_pairs:

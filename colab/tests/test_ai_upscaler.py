@@ -1914,6 +1914,575 @@ def test_end_to_end_resumable_part_upscale_cloud_manifest_and_image_full_file(tm
     assert not (cloud_root / "media" / "episode03__upscale_resume").exists()
 
 
+def test_visual_model_picker_specs_bars_and_smart_preview_dom_contracts():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    js_path = REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js"
+    js = js_path.read_text(encoding="utf-8")
+
+    # 1. Verify Smart Sample Preview & Studio DOM controls exist
+    for dom_id in (
+        "upscalePreviewCardWrap",
+        "optUpscalePreviewCard",
+        "optUpscalePreviewBeforeFull",
+        "optUpscalePreviewCount",
+        "optUpscalePreviewClipSec",
+        "optUpscalePreviewTimestamps",
+        "optUpscalePreviewSideBySide",
+        "optUpscalePreviewPauseConfirm",
+        "optUpscalePreviewStudioCard",
+    ):
+        assert f'id="{dom_id}"' in js, f"Missing Smart Preview control {dom_id} in colab_transfer.js"
+
+    # 2. Extract AI_UPSCALE_MODEL_PRESET_OPTIONS .. renderVisualModelPickerHtml and test in Node
+    start = js.index("const AI_UPSCALE_MODEL_PRESET_OPTIONS = [")
+    end = js.index("function bindVisualModelPicker(", start)
+    picker_snippet = js[start:end]
+
+    log_start = js.index("function formatColabLogLineHtml(line)")
+    log_end = js.index("function renderColabJobLogs(", log_start)
+    log_snippet = js[log_start:log_end]
+
+    script = f"""
+    function escapeHtml(s) {{
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }}
+    {picker_snippet}
+    {log_snippet}
+
+    if (AI_UPSCALE_MODEL_SPECS.length !== AI_UPSCALE_MODEL_PRESET_OPTIONS.length) {{
+      throw new Error("Spec count mismatch with preset options");
+    }}
+    for (const opt of AI_UPSCALE_MODEL_PRESET_OPTIONS) {{
+      const spec = getUpscaleModelSpec(opt);
+      if (!spec || spec.value !== opt) {{
+        throw new Error("Failed to map option: " + opt);
+      }}
+      if (!(spec.qualityPct >= 50 && spec.qualityPct <= 100)) {{
+        throw new Error("Invalid qualityPct for " + spec.key);
+      }}
+      if (!(spec.timePct >= 5 && spec.timePct <= 100)) {{
+        throw new Error("Invalid timePct for " + spec.key);
+      }}
+      if (!["fast", "medium", "heavy"].includes(spec.timeTier)) {{
+        throw new Error("Invalid timeTier for " + spec.key);
+      }}
+    }}
+
+    const htmlAuto = renderVisualModelPickerHtml("optUpscaleModelPreset", AI_UPSCALE_MODEL_PRESET_OPTIONS[0], {{ showInsightBar: true, includeSelect: false }});
+    if (!htmlAuto.includes("vb-meter-fill quality") || !htmlAuto.includes("vb-meter-fill time-fast")) {{
+      throw new Error("Missing visual quality/time bars in rendered model picker HTML");
+    }}
+    const htmlHeavy = renderVisualModelPickerHtml("optUpscaleModelPreset", "4xNomos8kSC", {{ showInsightBar: true, includeSelect: true }});
+    if (!htmlHeavy.includes("is-heavy") || !htmlHeavy.includes("time-heavy")) {{
+      throw new Error("Heavy model must render heavy warning insight bar and time-heavy bar");
+    }}
+
+    const pvLog = formatColabLogLineHtml("[PREVIEW] Hoàn tất 3 đoạn mẫu (4.20 MB trong 3.1s)");
+    if (!pvLog.includes("tag-upscale") || !pvLog.includes("PREVIEW")) {{
+      throw new Error("[PREVIEW] log line must render with tag-upscale badge");
+    }}
+    """
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_preview_segment_planner_and_ffmpeg_clip_builders(tmp_path):
+    # 1. Auto-spread 3 segments on a 120s video
+    segs_3 = ai_upscaler.plan_preview_segments(120.0, count=3, clip_seconds=3.0, mode="auto_spread", fps_val=30.0)
+    assert len(segs_3) == 3
+    assert [s["index"] for s in segs_3] == [1, 2, 3]
+    assert all(s["durationSec"] == 3.0 and s["frameCount"] == 90 for s in segs_3)
+    assert segs_3[0]["startSec"] > 5.0 and segs_3[-1]["endSec"] < 115.0
+    assert segs_3[0]["endSec"] < segs_3[1]["startSec"] < segs_3[2]["startSec"]
+
+    # 2. Short 3.5s video requested with 4x5s segments -> clamps cleanly to 1 segment of 3.5s
+    segs_short = ai_upscaler.plan_preview_segments(3.5, count=4, clip_seconds=5.0, mode="auto_spread", fps_val=24.0)
+    assert len(segs_short) == 1
+    assert segs_short[0]["startSec"] == 0.0
+    assert segs_short[0]["durationSec"] == 3.5
+
+    # 3. Custom timestamps parsing & clamping
+    segs_custom = ai_upscaler.plan_preview_segments(
+        60.0,
+        count=3,
+        clip_seconds=4.0,
+        mode="custom_timestamps",
+        custom_timestamps="00:00:05, 00:00:25, 00:02:00",
+        fps_val=25.0,
+    )
+    assert len(segs_custom) == 3
+    assert segs_custom[0]["startSec"] == 5.0
+    assert segs_custom[1]["startSec"] == 25.0
+    assert segs_custom[2]["startSec"] == 56.0  # clamped to 60 - 4
+
+    # 4. Real FFmpeg extraction + Side-by-Side builder
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe not installed")
+
+    src_vid = tmp_path / "src_360p.mp4"
+    up_vid = tmp_path / "up_720p.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(src_vid),
+        ],
+        check=True,
+    )
+    orig_seg = tmp_path / "seg01_orig.mp4"
+    ai_upscaler._extract_original_preview_segment(
+        src_vid,
+        orig_seg,
+        start_sec=1.0,
+        duration_sec=2.0,
+        frame_count=48,
+        fps_str="24",
+        orig_w=640,
+        orig_h=360,
+        use_nvenc=False,
+    )
+    assert orig_seg.is_file() and orig_seg.stat().st_size > 1024
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(up_vid),
+        ],
+        check=True,
+    )
+    cmp_seg = tmp_path / "seg01_compare.mp4"
+    ok_cmp = ai_upscaler._build_side_by_side_preview_clip(
+        orig_seg, up_vid, cmp_seg, out_w=1280, out_h=720, use_nvenc=False
+    )
+    assert ok_cmp is True
+    assert cmp_seg.is_file() and cmp_seg.stat().st_size > 1024
+
+
+def test_preview_approval_workflow_ws_streaming_and_pc_auto_download(tmp_path, monkeypatch):
+    import base64
+    import zipfile
+    import src.config as colab_cfg
+    from src.server import resolve_safe_preview_file, transfer_confirm, manager as colab_srv_mgr
+    from backend.app.colab.client import ColabJob, ColabManager
+    import backend.app.core.config as app_cfg
+
+    fake_jobs_dir = tmp_path / "colab_jobs"
+    fake_dl_dir = tmp_path / "pc_downloads"
+    fake_jobs_dir.mkdir(parents=True, exist_ok=True)
+    fake_dl_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(colab_cfg, "JOBS_DIR", fake_jobs_dir)
+    monkeypatch.setattr(app_cfg, "DOWNLOAD_DIR", fake_dl_dir)
+
+    # 1. Option parsing & live alias sync on both Colab JobState and Backend ColabManager
+    parsed = ai_upscaler.parse_upscale_options({
+        "previewBeforeFull": True,
+        "previewCount": 4,
+        "previewClipSeconds": 5,
+        "previewMode": "custom_timestamps",
+        "previewTimestamps": "00:01:00, 00:02:30",
+        "previewSideBySide": False,
+        "previewPauseConfirm": True,
+    })
+    assert parsed["preview_before_full"] is True
+    assert parsed["preview_count"] == 4
+    assert parsed["preview_clip_seconds"] == 5.0
+    assert parsed["preview_mode"] == "custom_timestamps"
+    assert parsed["preview_timestamps"] == "00:01:00, 00:02:30"
+    assert parsed["preview_side_by_side"] is False
+    assert parsed["preview_pause_confirm"] is True
+
+    # 2. Safe preview path resolution & traversal guard + confirm actions on Colab server
+    pv_dir = fake_jobs_dir / "job_pv_1" / "previews" / "pack_01"
+    pv_dir.mkdir(parents=True, exist_ok=True)
+    orig_bytes = b"FAKE_MP4_ORIGINAL_" * 100
+    up_bytes = b"FAKE_MP4_UPSCALED_" * 150
+    (pv_dir / "clip_seg01_ORIGINAL.mp4").write_bytes(orig_bytes)
+    (pv_dir / "clip_seg01_UPSCALED.mp4").write_bytes(up_bytes)
+
+    resolved = resolve_safe_preview_file("job_pv_1", "pack_01", "clip_seg01_ORIGINAL.mp4")
+    assert resolved.read_bytes() == orig_bytes
+    with pytest.raises(FileNotFoundError):
+        resolve_safe_preview_file("job_pv_1", "../pack_01", "clip_seg01_ORIGINAL.mp4")
+
+    st_job = JobState("job_pv_1", {"options": {"upscale": True, "preview_before_full": True}})
+    colab_srv_mgr.jobs["job_pv_1"] = st_job
+    try:
+        resp_regen = asyncio.run(transfer_confirm("job_pv_1", {
+            "action": "preview_regenerate",
+            "options": {"model_preset": "realesr-general-x4v3", "target_resolution": "2160p (4K)"},
+        }))
+        assert resp_regen["ok"] is True
+        assert st_job.preview_action == "preview_regenerate"
+        assert st_job.preview_event.is_set()
+        assert st_job.payload["options"]["model_preset"] == "realesr-general-x4v3"
+        assert st_job.payload["options"]["targetResolution"] == "2160p (4K)"
+    finally:
+        colab_srv_mgr.jobs.pop("job_pv_1", None)
+
+    # 3. Backend ColabManager auto-downloads preview pack over Relay WebSocket chunks into PC Downloads folder & builds ZIP
+    mgr = ColabManager()
+    loc_job = ColabJob(
+        id="job_pv_1",
+        mode="optimize",
+        file_id="f1",
+        name="optimize: sample_movie.mp4",
+        status="waiting_confirmation",
+        progress=0.4,
+        downloaded=0,
+        total=0,
+        speed=0,
+        message="Waiting preview",
+        output_path=None,
+        remote_job_id="server:job_pv_1",
+        relative_dir=None,
+        drive_output_dir=None,
+        account_id="acc1",
+        created_at=1000.0,
+        updated_at=1000.0,
+        server_id="srv_test",
+        options={"upscale": True, "preview_before_full": True},
+    )
+    mgr.jobs["job_pv_1"] = loc_job
+
+    async def fake_server_send(message: dict, server_id: str, server: dict | None = None) -> None:
+        assert message["action"] == "preview_download"
+        req_id = message["requestId"]
+        fn = message["payload"]["filename"]
+        raw = (pv_dir / fn).read_bytes()
+        q = mgr._pending_stream_waiters[req_id]
+        # Send in 2 chunks to exercise multi-chunk base64 reassembly
+        mid = len(raw) // 2
+        await q.put({"type": "ai_stream_chunk", "requestId": req_id, "index": 0, "b64": base64.b64encode(raw[:mid]).decode("ascii")})
+        await q.put({"type": "ai_stream_chunk", "requestId": req_id, "index": 1, "b64": base64.b64encode(raw[mid:]).decode("ascii")})
+        await q.put({"type": "ai_stream_done", "requestId": req_id, "size": len(raw), "chunks": 2})
+
+    monkeypatch.setattr(mgr, "_server_send", fake_server_send)
+
+    incoming_up = {
+        "active": True,
+        "phase": "waiting_preview_approval",
+        "previewPack": {
+            "packId": "pack_01",
+            "sourceName": "sample_movie.mp4",
+            "origRes": "640x360",
+            "inRes": "640x360",
+            "outRes": "1920x1080",
+            "targetResolution": "1080p",
+            "model": "2xLiveActionV1_SPAN",
+            "segments": [
+                {
+                    "index": 1,
+                    "startSec": 10.0,
+                    "endSec": 13.0,
+                    "durationSec": 3.0,
+                    "timeLabel": "00:10 - 00:13",
+                    "originalFile": "clip_seg01_ORIGINAL.mp4",
+                    "originalBytes": len(orig_bytes),
+                    "upscaledFile": "clip_seg01_UPSCALED.mp4",
+                    "upscaledBytes": len(up_bytes),
+                    "compareFile": None,
+                    "compareBytes": 0,
+                }
+            ],
+        },
+    }
+
+    async def run_sync_and_verify() -> None:
+        mgr._merge_upscale_progress(loc_job, incoming_up)
+        sync_res = await mgr.sync_preview_pack("job_pv_1", "pack_01")
+        assert sync_res["status"] == "synced"
+        assert sync_res["filesDone"] == 2
+
+        # Subsequent telemetry ticks without localSync MUST preserve synced localSync metadata!
+        mgr._merge_upscale_progress(loc_job, incoming_up)
+        preserved = loc_job.upscale_progress["previewPack"]["localSync"]
+        assert preserved["status"] == "synced"
+        assert Path(preserved["localDir"]).is_dir()
+
+        f_orig = mgr.resolve_local_preview_file("job_pv_1", "pack_01", "clip_seg01_ORIGINAL.mp4")
+        f_up = mgr.resolve_local_preview_file("job_pv_1", "pack_01", "clip_seg01_UPSCALED.mp4")
+        assert f_orig is not None and f_orig.read_bytes() == orig_bytes
+        assert f_up is not None and f_up.read_bytes() == up_bytes
+        assert (Path(preserved["localDir"]) / "README_Preview_Info.txt").is_file()
+
+        zip_p = await mgr.build_local_preview_zip("job_pv_1", "pack_01")
+        assert zip_p.is_file()
+        with zipfile.ZipFile(zip_p, "r") as zf:
+            names = set(zf.namelist())
+            assert "clip_seg01_ORIGINAL.mp4" in names
+            assert "clip_seg01_UPSCALED.mp4" in names
+            assert "README_Preview_Info.txt" in names
+
+    asyncio.run(run_sync_and_verify())
+
+
+def test_source_parent_folder_resolution_for_rating_tab_multi_subfolder_and_custom_dest(tmp_path, monkeypatch):
+    """
+    Verify that `results/` and `<stem>__upscale_resume/` are ALWAYS placed inside each source
+    video's true parent folder on Drive/PikPak/TeraBox when `destination_mode == "source"`,
+    even when queued from the Rating tab without `parent_id` or across multiple subfolders.
+    """
+    from unittest.mock import AsyncMock
+    from backend.app import main as app_main
+    from colab.src.jobs import transfer_job
+    from colab.src.jobs.upscale_resume_pipeline import UpscalePartResumeController
+    from colab.src.providers.drive import DriveProvider
+    from colab.src.utils import image_optimizer
+
+    # 1. Frontend JS: extractItemParentId + colabFileRef preserve parent_id & avoid stale currentFolderId()
+    js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
+    assert "function extractItemParentId(file)" in js
+    assert 'targetFolder = currentFolderId() || "/"' not in js
+
+    fn_start = js.index("function extractItemParentId(file)")
+    fn_end = js.index("const OPT_IMAGE_EXTENSIONS =", fn_start)
+    js_snippet = js[fn_start:fn_end]
+    node_script = f"""
+const currentProvider = () => "drive";
+const activeAccountIdForProvider = () => "acc_1";
+const teraboxRemotePath = (f) => f.path || f.id;
+{js_snippet}
+const r1 = colabFileRef({{ id: "vid_1", name: "a.mp4", provider: "drive", parent_id: "id:sub_folder_A" }});
+const r2 = colabFileRef({{ id: "vid_2", name: "b.mp4", provider: "drive", real_parent_id: "vault_real_parent_B" }});
+const r3 = colabFileRef({{ id: "vid_3", name: "c.mp4", provider: "drive", parents: [{{ id: "parents_arr_C" }}] }});
+const r4 = colabFileRef({{ id: "vid_4", name: "d.mp4", provider: "pikpak", parent_id: "*" }});
+console.log(JSON.stringify({{ r1, r2, r3, r4 }}));
+"""
+    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+    parsed_refs = json.loads(proc.stdout.strip())
+    assert parsed_refs["r1"]["parent_id"] == "sub_folder_A"
+    assert parsed_refs["r1"]["meta"]["parent_id"] == "sub_folder_A"
+    assert parsed_refs["r2"]["parent_id"] == "vault_real_parent_B"
+    assert parsed_refs["r3"]["parent_id"] == "parents_arr_C"
+    assert "parent_id" not in parsed_refs["r4"]
+
+    # 2. Backend _with_colab_credentials enriches missing parent_id for Rating-tab Drive items
+    fake_drive_svc = type("FakeDriveSvc", (), {"get_file": AsyncMock(return_value={"id": "drv_rated_1", "parent_id": "drv_parent_from_rating"})})()
+    monkeypatch.setattr(app_main, "drive_provider", lambda: fake_drive_svc)
+    monkeypatch.setattr(app_main, "_fresh_colab_credentials", AsyncMock(return_value={"access_token": "tok_drv"}))
+
+    raw_payload = {
+        "mode": "optimize",
+        "source": {
+            "provider": "drive",
+            "accountId": "acc_drv",
+            "items": [{"id": "drv_rated_1", "name": "rated_clip.mp4", "type": "file", "provider": "drive", "accountId": "acc_drv"}],
+        },
+        "target": {
+            "provider": "drive",
+            "accountId": "acc_drv",
+            "folder": {"id": "/", "path": "/"},
+        },
+        "options": {
+            "optimize_image": True,
+            "upscale": True,
+            "destination_mode": "source",
+        },
+    }
+    enriched_payload = asyncio.run(app_main._with_colab_credentials(raw_payload))
+    assert enriched_payload["source"]["items"][0]["parent_id"] == "drv_parent_from_rating"
+    assert enriched_payload["target"]["folder"]["id"] == "drv_parent_from_rating"
+
+    # 3. Colab DriveProvider.resolve_item_parent_id supports OAuth v3, Web Session, and per-account cache
+    drv = DriveProvider()
+    api_calls: list[str] = []
+
+    async def fake_oauth_req(creds, method, url, **kw):
+        api_calls.append(url)
+        return type("Resp", (), {"json": lambda self: {"parents": ["oauth_parent_xyz"]}})()
+
+    monkeypatch.setattr(drv, "_request", fake_oauth_req)
+    creds_oauth = {"account_id": "acc_oauth_test", "access_token": "ya29.test"}
+
+    async def verify_drive_lookup():
+        p_first = await drv.resolve_item_parent_id(creds_oauth, {"id": "file_no_parent_1"})
+        p_cached = await drv.resolve_item_parent_id(creds_oauth, {"id": "file_no_parent_1"})
+        assert p_first == "oauth_parent_xyz"
+        assert p_cached == "oauth_parent_xyz"
+        assert len(api_calls) == 1
+
+    asyncio.run(verify_drive_lookup())
+
+    # 4. End-to-End Colab run_transfer:
+    #    - Rating-tab items with NO parent_id dynamically resolve to their Drive subfolders (`folder_A` & `folder_B`)
+    #    - Both `<stem>__upscale_resume` parts/manifest AND `results/<stem>-upscaled.mp4` land in `folder_A` / `folder_B` (NEVER `/`)
+    #    - `destination_mode == "custom"` overrides and routes everything to `custom_dest_999`
+    parent_map = {
+        "vid_id_A": "drive_folder_A",
+        "vid_id_B": "drive_folder_B",
+    }
+
+    class FakeDriveCloud:
+        def __init__(self):
+            self.uploads: list[tuple[str, str]] = []
+            self.deletes: list[dict] = []
+
+        async def resolve_item_parent_id(self, credentials, item):
+            return parent_map.get(str(item.get("id") or ""))
+
+        async def list_files(self, credentials, path_or_id):
+            return {"items": []}
+
+        async def download_file(self, credentials, file_ref, local_dir: Path, progress):
+            dest = local_dir / str(file_ref.get("name") or "video.mp4")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"0" * 4096)
+            return dest
+
+        async def upload_file(self, credentials, local_path: Path, target_ref: dict, progress):
+            folder_id = str(target_ref.get("id") or target_ref.get("path") or "")
+            rel_p = str(target_ref.get("relative_path") or local_path.name)
+            self.uploads.append((folder_id, rel_p))
+            return {"id": f"up_{len(self.uploads)}", "name": local_path.name}
+
+        async def delete_item(self, credentials, file_ref: dict):
+            self.deletes.append(dict(file_ref))
+            return {"ok": True}
+
+    def fake_optimize_with_part_resume(input_dir: Path, output_dir: Path, options: dict, job_state, cancel_check=None, part_resume_factory=None):
+        results = []
+        for vid in sorted(input_dir.rglob("*.mp4")):
+            rel = vid.relative_to(input_dir)
+            assert part_resume_factory is not None
+            ctrl: UpscalePartResumeController = part_resume_factory(vid, rel)
+            plan = ctrl.prepare_plan(
+                cur_input=vid,
+                out_filename=f"{vid.stem}-upscaled.mp4",
+                orig_in_w=640,
+                orig_in_h=360,
+                in_w=640,
+                in_h=360,
+                did_pre_downscale=False,
+                selected_model="2xLiveActionV1_SPAN",
+                eff_denoise=0.3,
+                target_resolution="1080p",
+                fps_str="30/1",
+                fps_val=30.0,
+                base_start_sec=0.0,
+                eff_dur=420.0,
+                est_frames=12600,
+                cfg=ai_upscaler.parse_upscale_options(options),
+            )
+            assert plan["enabled"] is True
+            for p_spec in plan["remaining_parts"]:
+                p_file = plan["parts_local_dir"] / p_spec["file_name"]
+                p_file.write_bytes(b"P" * 2048)
+                ctrl.on_part_completed(p_file, p_spec, int(p_spec["frame_count"]))
+            ordered_parts, space_saved = ctrl.finalize_parts()
+            assert not space_saved and len(ordered_parts) >= 2
+            out_f = output_dir / f"{vid.stem}-upscaled.mp4"
+            out_f.parent.mkdir(parents=True, exist_ok=True)
+            out_f.write_bytes(b"FINAL_MP4_DATA")
+            ctrl.cleanup_local_workspace()
+            results.append({
+                "name": out_f.name,
+                "source_name": vid.name,
+                "original_size": 4096,
+                "optimized_size": out_f.stat().st_size,
+                "status": "Success (Upscaled)",
+                "quality": "2xLiveActionV1_SPAN",
+                "mode": "upscale",
+            })
+        return results
+
+    fake_cloud_source = FakeDriveCloud()
+    monkeypatch.setitem(transfer_job.PROVIDERS, "drive", fake_cloud_source)
+    monkeypatch.setattr(image_optimizer, "optimize_directory", fake_optimize_with_part_resume)
+
+    job_source_mode = JobState(
+        "test-rating-subfolder-source",
+        {
+            "source": {
+                "provider": "drive",
+                "accountId": "acc_1",
+                "credentials": {"access_token": "tok"},
+                # Simulated Rating-tab queue items: NO parent_id and NO path, job target folder is "/"
+                "items": [
+                    {"id": "vid_id_A", "name": "alpha.mp4", "type": "file", "provider": "drive", "accountId": "acc_1"},
+                    {"id": "vid_id_B", "name": "beta.mp4", "type": "file", "provider": "drive", "accountId": "acc_1"},
+                ],
+            },
+            "target": {
+                "provider": "drive",
+                "accountId": "acc_1",
+                "credentials": {"access_token": "tok"},
+                "folder": {"id": "/", "path": "/"},
+            },
+            "options": {
+                "optimize_image": True,
+                "upscale": True,
+                "upscale_strategy": "part_resume",
+                "upscale_part_minutes": 3.0,
+                "upscale_auto_clean_parts": False,
+                "destination_mode": "source",
+                "confirm_action": "upload_new",
+                "cleanupAfterFinish": True,
+            },
+        },
+    )
+    asyncio.run(transfer_job.run_transfer(job_source_mode))
+    assert job_source_mode.status == "completed", job_source_mode.error
+
+    # Check every single upload: NO upload may target "/" or "root"!
+    assert all(fid not in {"", "/", "root"} for fid, _ in fake_cloud_source.uploads), fake_cloud_source.uploads
+    alpha_uploads = [(fid, rel) for fid, rel in fake_cloud_source.uploads if "alpha" in rel]
+    beta_uploads = [(fid, rel) for fid, rel in fake_cloud_source.uploads if "beta" in rel]
+    assert any(rel.startswith("alpha__upscale_resume/part_0001.mp4") for _, rel in alpha_uploads)
+    assert ("drive_folder_A", "results/alpha-upscaled.mp4") in alpha_uploads
+    assert all(fid == "drive_folder_A" for fid, _ in alpha_uploads)
+
+    assert any(rel.startswith("beta__upscale_resume/part_0001.mp4") for _, rel in beta_uploads)
+    assert ("drive_folder_B", "results/beta-upscaled.mp4") in beta_uploads
+    assert all(fid == "drive_folder_B" for fid, _ in beta_uploads)
+
+    # Now verify `destination_mode == "custom"` routes everything to custom folder
+    fake_cloud_custom = FakeDriveCloud()
+    monkeypatch.setitem(transfer_job.PROVIDERS, "drive", fake_cloud_custom)
+    job_custom_mode = JobState(
+        "test-rating-subfolder-custom",
+        {
+            "source": {
+                "provider": "drive",
+                "accountId": "acc_1",
+                "credentials": {"access_token": "tok"},
+                "items": [
+                    {"id": "vid_id_A", "name": "alpha.mp4", "type": "file", "provider": "drive", "accountId": "acc_1"},
+                ],
+            },
+            "target": {
+                "provider": "drive",
+                "accountId": "acc_1",
+                "credentials": {"access_token": "tok"},
+                "folder": {"id": "custom_dest_999", "path": "custom_dest_999"},
+            },
+            "options": {
+                "optimize_image": True,
+                "upscale": True,
+                "upscale_strategy": "part_resume",
+                "upscale_part_minutes": 3.0,
+                "upscale_auto_clean_parts": False,
+                "destination_mode": "custom",
+                "custom_destination_path": "custom_dest_999",
+                "confirm_action": "upload_new",
+                "cleanupAfterFinish": True,
+            },
+        },
+    )
+    asyncio.run(transfer_job.run_transfer(job_custom_mode))
+    assert job_custom_mode.status == "completed", job_custom_mode.error
+    assert ("custom_dest_999", "results/alpha-upscaled.mp4") in fake_cloud_custom.uploads
+    assert all(fid == "custom_dest_999" for fid, _ in fake_cloud_custom.uploads)
+
+
+
+
 
 
 

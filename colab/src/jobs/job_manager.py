@@ -99,6 +99,8 @@ class JobManager:
         job.step = "pending"
         job.confirm_action = None
         job.confirm_event.clear()
+        job.preview_action = None
+        job.preview_event.clear()
         job.failed_items = []
         job.files_failed = 0
         job.updated_at = time.time()
@@ -133,8 +135,9 @@ class JobManager:
         job.status = "cancelled"
         job.step = "cancelled"
         job.save_state()
-        # Wake up any thread waiting on confirmation so it can check the cancel flag
+        # Wake up any thread waiting on confirmation or preview approval so it can check the cancel flag
         job.confirm_event.set()
+        job.preview_event.set()
         return True
 
     def delete(self, job_id: str) -> bool:

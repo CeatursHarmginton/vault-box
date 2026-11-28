@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import (
@@ -238,6 +238,33 @@ async def transfer_delete(job_id: str) -> dict[str, Any]:
     manager.delete(job_id)
     return {"ok": True, "jobId": job_id}
 
+PREVIEW_CONFIRM_ACTIONS = {"preview_approve", "preview_approve_one", "preview_regenerate", "preview_skip"}
+
+
+def resolve_safe_preview_file(job_id: str, pack_id: str, filename: str) -> Path:
+    from .config import JOBS_DIR
+    raw_jid = str(job_id or "").strip()
+    raw_pack = str(pack_id or "").strip()
+    raw_file = str(filename or "").strip()
+    for part in (raw_jid, raw_pack, raw_file):
+        if not part or "/" in part or "\\" in part or ".." in part or Path(part).name != part:
+            raise FileNotFoundError("Invalid preview path parameters")
+    root = (JOBS_DIR / raw_jid / "previews").resolve()
+    target = (root / raw_pack / raw_file).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise FileNotFoundError("Preview file not found")
+    return target
+
+
+@app.get("/transfer/preview/{job_id}/{pack_id}/{filename}", dependencies=[Depends(require_token)])
+async def transfer_preview_file(job_id: str, pack_id: str, filename: str) -> FileResponse:
+    try:
+        fpath = resolve_safe_preview_file(job_id, pack_id, filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "PREVIEW_NOT_FOUND", "message": str(exc)})
+    return FileResponse(fpath, media_type="video/mp4", filename=fpath.name)
+
+
 @app.post("/transfer/confirm/{job_id}", dependencies=[Depends(require_token)])
 async def transfer_confirm(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     job = manager.get(job_id)
@@ -250,6 +277,13 @@ async def transfer_confirm(job_id: str, payload: dict[str, Any]) -> dict[str, An
             opts = raw_opts.get("options") if isinstance(raw_opts.get("options"), dict) else raw_opts
             job.update_options(opts)
         return {"ok": True, "jobId": job_id, "action": action, "options": (job.payload or {}).get("options") or {}, "job": job.view()}
+    if action in PREVIEW_CONFIRM_ACTIONS:
+        inc_opts = payload.get("options") if isinstance(payload.get("options"), dict) else None
+        if isinstance(inc_opts, dict) and inc_opts:
+            job.update_options(inc_opts)
+        job.preview_action = str(action)
+        job.preview_event.set()
+        return {"ok": True, "jobId": job_id, "action": action, "job": job.view()}
     if action not in {"replace", "upload_new", "retry_upload", "cancel"}:
         raise HTTPException(status_code=400, detail={"code": "INVALID_ACTION", "message": "Invalid action"})
     if action == "retry_upload":
@@ -258,6 +292,9 @@ async def transfer_confirm(job_id: str, payload: dict[str, Any]) -> dict[str, An
             from .jobs.transfer_job import apply_retry_target_update
             apply_retry_target_update(job, target)
             job.log(f"Retry upload with target account: {target.get('accountId') or target.get('account_id') or '-'}")
+    if action == "cancel":
+        job.preview_action = "cancel"
+        job.preview_event.set()
     job.confirm_action = action
     job.confirm_event.set()
     return {"ok": True, "jobId": job_id, "action": action}
