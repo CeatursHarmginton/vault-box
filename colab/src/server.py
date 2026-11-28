@@ -112,7 +112,9 @@ def _drive_mounted() -> bool:
 def get_server_features() -> dict[str, Any]:
     import importlib.util
     from .utils.ai_upscaler import get_ai_upscale_status
+    from .video_editor.runtime_profiler import probe_video_runtime
     up_st = get_ai_upscale_status()
+    ve_rt = probe_video_runtime()
     fw_ok = importlib.util.find_spec("faster_whisper") is not None
     has_gpu = bool(up_st.get("hasGpu"))
     has_tpu = bool(up_st.get("hasTpu"))
@@ -120,6 +122,7 @@ def get_server_features() -> dict[str, Any]:
         "driveMounted": _drive_mounted(),
         "aiSubtitles": bool(fw_ok),
         "aiUpscale": bool(up_st.get("installed")),
+        "videoEditor": ve_rt.to_dict(),
         "hasGpu": has_gpu,
         "gpuName": str(up_st.get("gpuName") or ""),
         "vramGb": float(up_st.get("vramGb") or 0.0),
@@ -200,9 +203,19 @@ async def validate_provider(provider: str, payload: dict[str, Any]) -> dict[str,
 
 @app.post("/transfer/start", dependencies=[Depends(require_token)])
 async def transfer_start(payload: dict[str, Any]) -> dict[str, Any]:
-    for side in ("source", "target"):
-        if (payload.get(side) or {}).get("provider") not in PROVIDERS:
-            raise HTTPException(status_code=400, detail={"code": "UNKNOWN_PROVIDER", "message": f"Unknown {side} provider"})
+    from .video_editor.job_runner import is_video_edit_payload
+    if is_video_edit_payload(payload):
+        src_prov = str((payload.get("source") or {}).get("provider") or "").lower()
+        dst_prov = str((payload.get("target") or {}).get("provider") or "local").lower()
+        src_items = (payload.get("source") or {}).get("items") or []
+        if src_items and src_prov and src_prov not in PROVIDERS:
+            raise HTTPException(status_code=400, detail={"code": "UNKNOWN_PROVIDER", "message": "Unknown source provider"})
+        if dst_prov != "local" and dst_prov not in PROVIDERS:
+            raise HTTPException(status_code=400, detail={"code": "UNKNOWN_PROVIDER", "message": "Unknown target provider"})
+    else:
+        for side in ("source", "target"):
+            if (payload.get(side) or {}).get("provider") not in PROVIDERS:
+                raise HTTPException(status_code=400, detail={"code": "UNKNOWN_PROVIDER", "message": f"Unknown {side} provider"})
     return manager.start(payload).view()
 
 @app.get("/transfer/status/{job_id}", dependencies=[Depends(require_token)])
@@ -263,6 +276,21 @@ async def transfer_preview_file(job_id: str, pack_id: str, filename: str) -> Fil
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "PREVIEW_NOT_FOUND", "message": str(exc)})
     return FileResponse(fpath, media_type="video/mp4", filename=fpath.name)
+
+
+@app.get("/transfer/export/{job_id}/{filename}", dependencies=[Depends(require_token)])
+async def transfer_export_file(job_id: str, filename: str) -> FileResponse:
+    from .config import JOBS_DIR
+    raw_jid = str(job_id or "").strip()
+    raw_file = str(filename or "").strip()
+    for part in (raw_jid, raw_file):
+        if not part or "/" in part or "\\" in part or ".." in part or Path(part).name != part:
+            raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "Invalid export path"})
+    root = (JOBS_DIR / raw_jid / "exports").resolve()
+    target = (root / raw_file).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "Export file not found"})
+    return FileResponse(target, filename=target.name)
 
 
 @app.post("/transfer/confirm/{job_id}", dependencies=[Depends(require_token)])

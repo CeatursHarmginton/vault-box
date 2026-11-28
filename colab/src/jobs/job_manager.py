@@ -7,6 +7,7 @@ from typing import Any
 from ..config import MAX_JOBS
 from .progress import JobState
 from .transfer_job import run_transfer
+from ..video_editor.job_runner import is_video_edit_payload, run_video_edit_job
 
 class JobManager:
     def __init__(self) -> None:
@@ -43,7 +44,10 @@ class JobManager:
                     loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 try:
-                    loop.run_until_complete(run_transfer(job))
+                    if is_video_edit_payload(job.payload):
+                        loop.run_until_complete(run_video_edit_job(job))
+                    else:
+                        loop.run_until_complete(run_transfer(job))
                 finally:
                     try:
                         loop.run_until_complete(loop.shutdown_asyncgens())
@@ -151,7 +155,7 @@ class JobManager:
 
     def active_job_count(self) -> int:
         """Returns the number of transfer jobs currently active or pending."""
-        active_statuses = {"pending", "running", "downloading", "uploading", "extracting", "optimizing", "waiting_confirmation"}
+        active_statuses = {"pending", "running", "downloading", "uploading", "extracting", "converting", "optimizing", "waiting_confirmation"}
         return sum(1 for job in self.jobs.values() if job.status in active_statuses)
 
     def has_active_jobs(self) -> bool:

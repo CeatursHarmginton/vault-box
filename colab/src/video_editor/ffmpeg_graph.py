@@ -1,0 +1,796 @@
+from __future__ import annotations
+
+import copy
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .runtime_profiler import RuntimeProfile
+
+
+@dataclass
+class StreamCopyStep:
+    description: str
+    args: list[str]
+    temp_file: Path | None = None
+
+
+@dataclass
+class StreamCopyPlan:
+    trim_steps: list[StreamCopyStep]
+    concat_list_path: Path
+    concat_list_content: str
+    concat_args: list[str]
+
+
+def _even_dim(val: Any, fallback: int) -> int:
+    try:
+        n = max(2, int(round(float(val))))
+    except (TypeError, ValueError):
+        n = fallback
+    return n if n % 2 == 0 else n + 1
+
+
+def _increase_bitrate(rate: str, factor: float) -> str:
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*$", str(rate or "8M"))
+    if not m:
+        return str(rate or "8M")
+    val = float(m.group(1))
+    unit = m.group(2) or ""
+    return f"{max(1, int(round(val * factor)))}{unit}"
+
+
+def _build_atempo_chain(speed: float) -> list[str]:
+    filters: list[str] = []
+    rem = max(0.1, min(16.0, float(speed or 1.0)))
+    while rem > 2.0:
+        filters.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5:
+        filters.append("atempo=0.5")
+        rem /= 0.5
+    if abs(rem - 1.0) > 0.005:
+        filters.append(f"atempo={rem:.4f}")
+    return filters
+
+
+def _build_color_filters(cc: dict[str, Any] | None) -> list[str]:
+    if not isinstance(cc, dict):
+        return []
+    out: list[str] = []
+    b = float(cc.get("brightness") or 0.0)
+    c = float(cc.get("contrast") if cc.get("contrast") is not None else 1.0)
+    s = float(cc.get("saturation") if cc.get("saturation") is not None else 1.0)
+    if abs(b) > 0.005 or abs(c - 1.0) > 0.005 or abs(s - 1.0) > 0.005:
+        out.append(f"eq=brightness={b:.3f}:contrast={c:.3f}:saturation={s:.3f}")
+    temp = float(cc.get("temperature") or 0.0)
+    hue_shift = float(cc.get("hue") or 0.0) + (temp * -12.0 if temp else 0.0)
+    if abs(hue_shift) > 0.2:
+        out.append(f"hue=h={hue_shift:.1f}")
+    return out
+
+
+def _build_crop_filter(crop: dict[str, Any] | None) -> str | None:
+    if not isinstance(crop, dict):
+        return None
+    left = max(0.0, min(90.0, float(crop.get("left") or 0.0))) / 100.0
+    right = max(0.0, min(90.0, float(crop.get("right") or 0.0))) / 100.0
+    top = max(0.0, min(90.0, float(crop.get("top") or 0.0))) / 100.0
+    bottom = max(0.0, min(90.0, float(crop.get("bottom") or 0.0))) / 100.0
+    if left <= 0.001 and right <= 0.001 and top <= 0.001 and bottom <= 0.001:
+        return None
+    w_factor = max(0.05, 1.0 - left - right)
+    h_factor = max(0.05, 1.0 - top - bottom)
+    return f"crop=iw*{w_factor:.4f}:ih*{h_factor:.4f}:iw*{left:.4f}:ih*{top:.4f}"
+
+
+def _has_non_default_transform(tr: dict[str, Any] | None) -> bool:
+    if not isinstance(tr, dict):
+        return False
+    return (
+        abs(float(tr.get("x") or 0.0)) > 0.5
+        or abs(float(tr.get("y") or 0.0)) > 0.5
+        or abs(float(tr.get("scaleX") if tr.get("scaleX") is not None else 1.0) - 1.0) > 0.01
+        or abs(float(tr.get("scaleY") if tr.get("scaleY") is not None else 1.0) - 1.0) > 0.01
+        or abs(float(tr.get("rotation") or 0.0)) > 0.2
+        or abs(float(tr.get("opacity") if tr.get("opacity") is not None else 1.0) - 1.0) > 0.01
+    )
+
+
+def _has_visual_modifications(clip: dict[str, Any]) -> bool:
+    speed = float(clip.get("speed") or 1.0)
+    if abs(speed - 1.0) > 0.005:
+        return True
+    if _has_non_default_transform(clip.get("transform")):
+        return True
+    if _build_crop_filter(clip.get("crop")) is not None:
+        return True
+    if _build_color_filters(clip.get("colorCorrection")):
+        return True
+    if float(clip.get("fadeInMs") or 0.0) > 20.0 or float(clip.get("fadeOutMs") or 0.0) > 20.0:
+        return True
+    if clip.get("muted") or abs(float(clip.get("volume") if clip.get("volume") is not None else 1.0) - 1.0) > 0.01:
+        return True
+    return False
+
+
+def _is_sequential_single_track(visual_clips: list[dict[str, Any]], audio_clips: list[dict[str, Any]]) -> bool:
+    if audio_clips or not visual_clips:
+        return False
+    layers = {int(c.get("layerOrder") or 0) for c in visual_clips}
+    if len(layers) > 1:
+        return False
+    by_time = sorted(visual_clips, key=lambda c: float(c.get("startTime") or 0.0))
+    cursor = 0.0
+    for clip in by_time:
+        mtype = str(clip.get("mediaType") or "video")
+        if mtype != "video" or _has_non_default_transform(clip.get("transform")):
+            return False
+        start_ms = float(clip.get("startTime") or 0.0)
+        if abs(start_ms - cursor) > 85.0:
+            return False
+        cursor = start_ms + float(clip.get("duration") or 0.0)
+    return True
+
+
+def _probes_compatible_for_stream_copy(
+    visual_clips: list[dict[str, Any]],
+    target_fmt: str,
+    media_probes: dict[str, dict[str, Any]] | None,
+) -> bool:
+    if not media_probes:
+        return False
+    compat_by_fmt: dict[str, set[str]] = {
+        "mp4": {"h264", "hevc", "mpeg4", "av1"},
+        "mov": {"h264", "hevc", "mpeg4", "prores"},
+        "mkv": {"h264", "hevc", "vp8", "vp9", "av1", "mpeg4"},
+        "webm": {"vp8", "vp9", "av1"},
+    }
+    allowed_codecs = compat_by_fmt.get(target_fmt, {"h264", "hevc"})
+    signatures: set[tuple[str, int, int, str]] = set()
+    for clip in visual_clips:
+        ref = str(clip.get("assetId") or clip.get("sourceRef") or clip.get("path") or "")
+        probe = media_probes.get(ref)
+        if not isinstance(probe, dict):
+            return False
+        streams = probe.get("streams") or []
+        v_stream = next(
+            (s for s in streams if s.get("codec_type") == "video" and (s.get("disposition") or {}).get("attached_pic", 0) == 0),
+            None,
+        )
+        if not v_stream:
+            return False
+        codec = str(v_stream.get("codec_name") or "").lower()
+        if codec not in allowed_codecs:
+            return False
+        w = int(v_stream.get("width") or 0)
+        h = int(v_stream.get("height") or 0)
+        pix_fmt = str(v_stream.get("pix_fmt") or "yuv420p")
+        if w <= 0 or h <= 0:
+            return False
+        signatures.add((codec, w, h, pix_fmt))
+    return len(signatures) == 1
+
+
+def compute_timeline_duration_ms(edit_spec: dict[str, Any]) -> float:
+    canvas = edit_spec.get("canvas") or {}
+    explicit = float(canvas.get("exportDurationMs") or edit_spec.get("exportDurationMs") or 0.0)
+    visuals = edit_spec.get("visualClips") or []
+    audios = edit_spec.get("audioClips") or []
+    max_v = max((float(c.get("startTime") or 0.0) + float(c.get("duration") or 0.0) for c in visuals), default=0.0)
+    max_a = max((float(a.get("startTime") or 0.0) + float(a.get("duration") or 0.0) for a in audios), default=0.0)
+    return max(100.0, explicit, max_v, max_a)
+
+
+def select_render_strategy(
+    edit_spec: dict[str, Any],
+    runtime: RuntimeProfile,
+    media_probes: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """
+    Choose optimal execution pipeline:
+      - 'stream_copy': Lossless keyframe trim + concat (50x-200x realtime)
+      - 'parallel_chunked': Multi-GPU (2x T4) or High-Core CPU/TPU VM split-and-stitch
+      - 'sequential_concat': Single-track filter trim + concat
+      - 'composited_multitrack': Full multi-layer RGBA compositor + audio mixer
+    """
+    output_cfg = edit_spec.get("output") or {}
+    render_mode = str(output_cfg.get("renderMode") or ("stream_copy" if output_cfg.get("useCopyMode") else "auto")).lower()
+    target_fmt = str(output_cfg.get("format") or "mp4").lower()
+    visuals = list(edit_spec.get("visualClips") or [])
+    audios = list(edit_spec.get("audioClips") or [])
+
+    if render_mode in ("stream_copy", "copy", "force_copy"):
+        video_only = [v for v in visuals if str(v.get("mediaType") or "video") == "video"]
+        if video_only:
+            return "stream_copy"
+
+    is_seq = _is_sequential_single_track(visuals, audios)
+    if render_mode == "auto" and is_seq and all(not _has_visual_modifications(c) for c in visuals):
+        out_scale = float(output_cfg.get("outputScale") or 100.0)
+        preset = str(output_cfg.get("preset") or "original").lower()
+        if abs(out_scale - 100.0) < 0.5 and preset in ("original", "auto") and _probes_compatible_for_stream_copy(visuals, target_fmt, media_probes):
+            return "stream_copy"
+
+    total_dur_ms = compute_timeline_duration_ms(edit_spec)
+    allow_parallel = bool(output_cfg.get("allowParallelChunks", True))
+    if (
+        allow_parallel
+        and target_fmt in ("mp4", "mkv", "mov")
+        and total_dur_ms >= 20_000.0
+        and runtime.recommended_chunk_workers >= 2
+    ):
+        return "parallel_chunked"
+
+    if is_seq:
+        return "sequential_concat"
+    return "composited_multitrack"
+
+
+def _resolve_clip_local_path(clip: dict[str, Any], asset_paths: dict[str, Path]) -> str:
+    for key_field in ("assetId", "sourceRef", "inlineId", "id", "path"):
+        raw = str(clip.get(key_field) or "").strip()
+        if raw and raw in asset_paths:
+            return str(asset_paths[raw])
+    fallback = str(clip.get("path") or "").strip()
+    if fallback:
+        return fallback
+    raise ValueError(f"Missing resolved local input path for clip {clip.get('id') or clip.get('assetId')}")
+
+
+def _effective_in_point_ms(clip: dict[str, Any], asset_offsets_ms: dict[str, float] | None = None) -> float:
+    raw_in = max(0.0, float(clip.get("inPoint") or 0.0))
+    if not asset_offsets_ms:
+        return raw_in
+    for key_field in ("assetId", "sourceRef", "id", "path"):
+        k = str(clip.get(key_field) or "").strip()
+        if k and k in asset_offsets_ms:
+            return max(0.0, raw_in - float(asset_offsets_ms[k]))
+    return raw_in
+
+
+def build_stream_copy_plan(
+    edit_spec: dict[str, Any],
+    asset_paths: dict[str, Path],
+    work_dir: Path,
+    output_path: Path,
+    asset_offsets_ms: dict[str, float] | None = None,
+) -> StreamCopyPlan:
+    output_cfg = edit_spec.get("output") or {}
+    fmt = str(output_cfg.get("format") or "mp4").lower()
+    visuals = [
+        c for c in (edit_spec.get("visualClips") or [])
+        if str(c.get("mediaType") or "video") == "video"
+    ]
+    visuals.sort(key=lambda c: float(c.get("startTime") or 0.0))
+    if not visuals:
+        raise ValueError("Stream Copy requires at least one video clip on the timeline.")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    trim_steps: list[StreamCopyStep] = []
+    concat_entries: list[Path] = []
+
+    for idx, clip in enumerate(visuals):
+        src_str = _resolve_clip_local_path(clip, asset_paths)
+        src_path = Path(src_str)
+        eff_in_ms = _effective_in_point_ms(clip, asset_offsets_ms)
+        dur_ms = max(50.0, float(clip.get("duration") or 0.0))
+        src_dur_ms = float(clip.get("sourceDuration") or 0.0)
+        raw_in_ms = float(clip.get("inPoint") or 0.0)
+
+        has_start_trim = eff_in_ms > 50.0
+        has_end_trim = src_dur_ms > 0 and abs(dur_ms - (src_dur_ms - raw_in_ms)) > 120.0
+
+        if not has_start_trim and not has_end_trim and src_path.suffix.lower().lstrip(".") == fmt:
+            concat_entries.append(src_path)
+            continue
+
+        seg_path = work_dir / f"seg_copy_{idx:04d}.{fmt}"
+        args = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            f"{eff_in_ms / 1000.0:.3f}",
+            "-i",
+            str(src_path),
+            "-t",
+            f"{dur_ms / 1000.0:.3f}",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+        ]
+        if fmt == "webm":
+            args.extend(["-c:a", "libopus", "-b:a", "160k"])
+        else:
+            args.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+        args.extend(["-avoid_negative_ts", "make_zero", str(seg_path)])
+        trim_steps.append(StreamCopyStep(description=f"Trim clip #{idx + 1}", args=args, temp_file=seg_path))
+        concat_entries.append(seg_path)
+
+    def _escape_concat_path(p: Path) -> str:
+        posix = p.resolve().as_posix().replace("'", "'\\''")
+        return f"file '{posix}'"
+
+    concat_content = "\n".join(_escape_concat_path(p) for p in concat_entries) + "\n"
+    concat_list_path = work_dir / "concat_list.txt"
+
+    concat_args = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_list_path),
+        "-c",
+        "copy",
+    ]
+    if fmt in ("mp4", "mov"):
+        concat_args.extend(["-movflags", "+faststart"])
+    concat_args.append(str(output_path))
+
+    return StreamCopyPlan(
+        trim_steps=trim_steps,
+        concat_list_path=concat_list_path,
+        concat_list_content=concat_content,
+        concat_args=concat_args,
+    )
+
+
+def _build_video_encoder_args(
+    output_cfg: dict[str, Any],
+    target_w: int,
+    target_h: int,
+    runtime: RuntimeProfile,
+    *,
+    force_cpu: bool = False,
+    gpu_index: int | None = None,
+) -> list[str]:
+    fmt = str(output_cfg.get("format") or "mp4").lower()
+    quality = max(12, min(40, int(output_cfg.get("quality") or 21)))
+    bitrate = str(output_cfg.get("videoBitrate") or "8M")
+    req_codec = str(output_cfg.get("videoCodec") or "auto").lower()
+    runtime_pref = str(output_cfg.get("runtimePreference") or "auto").lower()
+
+    if fmt == "webm":
+        cpu_used = "5" if runtime.cpu_cores <= 2 else "3"
+        return [
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            str(max(18, quality + 6)),
+            "-b:v",
+            "0",
+            "-deadline",
+            "good",
+            "-cpu-used",
+            cpu_used,
+            "-row-mt",
+            "1",
+        ]
+
+    want_gpu = (not force_cpu) and runtime.has_nvenc and runtime_pref != "cpu_only"
+    max_dim = max(target_w, target_h)
+
+    if want_gpu:
+        # Choose best NVENC codec for runtime + resolution
+        nvenc_codec = ""
+        if req_codec in ("av1", "av1_nvenc") and runtime.av1_nvenc and fmt in ("mp4", "mkv"):
+            nvenc_codec = "av1_nvenc"
+        elif req_codec.startswith("h265") or req_codec.startswith("hevc"):
+            if runtime.hevc_nvenc and max_dim <= 8192:
+                nvenc_codec = "hevc_nvenc"
+            elif runtime.h264_nvenc and max_dim <= 4096:
+                nvenc_codec = "h264_nvenc"
+        else:
+            # auto or h264 requested
+            if max_dim > 4096 and runtime.hevc_nvenc:
+                nvenc_codec = "hevc_nvenc"
+            elif runtime.h264_nvenc and max_dim <= 4096:
+                nvenc_codec = "h264_nvenc"
+            elif runtime.hevc_nvenc:
+                nvenc_codec = "hevc_nvenc"
+
+        if nvenc_codec:
+            is_pro_gpu = runtime.tier in ("gpu_l4_pro", "gpu_ampere_pro")
+            preset = "p5" if is_pro_gpu else "p4"
+            args = ["-c:v", nvenc_codec, "-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", str(quality)]
+            if gpu_index is not None:
+                args.extend(["-gpu", str(gpu_index)])
+            args.extend([
+                "-b:v",
+                bitrate,
+                "-maxrate",
+                _increase_bitrate(bitrate, 1.35),
+                "-bufsize",
+                _increase_bitrate(bitrate, 2.0),
+                "-spatial-aq",
+                "1",
+                "-temporal-aq",
+                "1",
+            ])
+            if is_pro_gpu:
+                args.extend(["-rc-lookahead", "24", "-multipass", "fullres"])
+            else:
+                args.extend(["-rc-lookahead", "16"])
+            if nvenc_codec == "hevc_nvenc" and fmt in ("mp4", "mov"):
+                args.extend(["-tag:v", "hvc1"])
+            return args
+
+    # CPU Encoder Tuning (2-vCPU Standard vs 8-96 vCPU High-Core)
+    if req_codec in ("av1",) and runtime.libsvtav1 and runtime.cpu_cores >= 8:
+        return ["-c:v", "libsvtav1", "-preset", "8", "-crf", str(max(20, quality + 4))]
+
+    use_x265 = (
+        (req_codec.startswith("h265") or req_codec.startswith("hevc"))
+        and runtime.libx265
+        and runtime.cpu_cores >= 4  # Avoid libx265 crawl on 2-core Free Colab unless >=4 cores
+    )
+    if use_x265:
+        preset_cpu = "fast" if runtime.cpu_cores >= 8 else "veryfast"
+        args = ["-c:v", "libx265", "-preset", preset_cpu, "-crf", str(quality)]
+        if fmt in ("mp4", "mov"):
+            args.extend(["-tag:v", "hvc1"])
+        return args
+
+    if runtime.cpu_cores <= 2:
+        cpu_preset = "superfast" if (target_w * target_h >= 1920 * 1080) else "veryfast"
+    elif runtime.cpu_cores <= 4:
+        cpu_preset = "veryfast"
+    else:
+        cpu_preset = "fast"
+
+    return ["-c:v", "libx264", "-preset", cpu_preset, "-crf", str(quality), "-threads", "0"]
+
+
+def _build_audio_encoder_args(output_cfg: dict[str, Any], sample_rate: int) -> list[str]:
+    fmt = str(output_cfg.get("format") or "mp4").lower()
+    abitrate = str(output_cfg.get("audioBitrate") or "192k")
+    channels = max(1, min(8, int(output_cfg.get("audioChannels") or 2)))
+    if fmt == "webm":
+        return ["-c:a", "libopus", "-b:a", abitrate]
+    return ["-c:a", "aac", "-b:a", abitrate, "-ac", str(channels), "-ar", str(sample_rate)]
+
+
+def _scale_flag_for_runtime(runtime: RuntimeProfile, *, force_cpu: bool = False) -> str:
+    if not force_cpu and runtime.has_nvenc:
+        return "lanczos"
+    if runtime.cpu_cores <= 2:
+        return "bicubic"
+    return "lanczos"
+
+
+def build_ffmpeg_render_args(
+    edit_spec: dict[str, Any],
+    asset_paths: dict[str, Path],
+    output_path: Path,
+    runtime: RuntimeProfile,
+    *,
+    asset_offsets_ms: dict[str, float] | None = None,
+    force_cpu: bool = False,
+    allow_cuda_decode: bool = True,
+    gpu_index: int | None = None,
+    progress_pipe: bool = True,
+) -> list[str]:
+    canvas = edit_spec.get("canvas") or {}
+    output_cfg = edit_spec.get("output") or {}
+
+    target_w = _even_dim(output_cfg.get("width") or canvas.get("width") or 1920, 1920)
+    target_h = _even_dim(output_cfg.get("height") or canvas.get("height") or 1080, 1080)
+    fps = max(1, min(120, int(round(float(output_cfg.get("fps") or canvas.get("fps") or 30)))))
+    sample_rate = max(8000, int(output_cfg.get("sampleRate") or canvas.get("sampleRate") or 48000))
+    fmt = str(output_cfg.get("format") or "mp4").lower()
+
+    visuals = sorted(
+        list(edit_spec.get("visualClips") or []),
+        key=lambda c: (int(c.get("layerOrder") or 0), float(c.get("startTime") or 0.0)),
+    )
+    audios = list(edit_spec.get("audioClips") or [])
+
+    if not visuals and not audios:
+        raise ValueError("Timeline has no audible or visual clips to render.")
+
+    scale_alg = _scale_flag_for_runtime(runtime, force_cpu=force_cpu)
+    use_hw_decode = (
+        allow_cuda_decode
+        and not force_cpu
+        and runtime.cuda_hwaccel
+        and runtime.has_nvenc
+        and fmt != "webm"
+    )
+
+    args: list[str] = ["ffmpeg", "-y", "-hide_banner", "-v", "error"]
+    if progress_pipe:
+        args.extend(["-progress", "pipe:1", "-nostats"])
+
+    # Limit filter graph threads on low-RAM 2-core VMs to avoid OOM on large timelines
+    if runtime.cpu_cores <= 2:
+        args.extend(["-filter_threads", "2", "-filter_complex_threads", "2"])
+
+    if _is_sequential_single_track(visuals, audios):
+        by_time = sorted(visuals, key=lambda c: float(c.get("startTime") or 0.0))
+        for clip in by_time:
+            in_path = _resolve_clip_local_path(clip, asset_paths)
+            if use_hw_decode:
+                if gpu_index is not None:
+                    args.extend(["-hwaccel_device", str(gpu_index)])
+                args.extend(["-hwaccel", "cuda"])
+            args.extend(["-i", in_path])
+
+        filter_parts: list[str] = []
+        for i, clip in enumerate(by_time):
+            speed = max(0.1, float(clip.get("speed") or 1.0))
+            eff_in_sec = _effective_in_point_ms(clip, asset_offsets_ms) / 1000.0
+            dur_ms = max(50.0, float(clip.get("duration") or 0.0))
+            src_trim_dur = (dur_ms * speed) / 1000.0
+            tl_dur_sec = dur_ms / 1000.0
+
+            v_chain = [
+                f"trim=start={eff_in_sec:.3f}:duration={src_trim_dur:.3f}",
+                f"setpts={(1.0 / speed):.4f}*(PTS-STARTPTS)" if abs(speed - 1.0) > 0.005 else "setpts=PTS-STARTPTS",
+            ]
+            crop_f = _build_crop_filter(clip.get("crop"))
+            if crop_f:
+                v_chain.append(crop_f)
+            v_chain.extend(_build_color_filters(clip.get("colorCorrection")))
+            v_chain.extend([
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags={scale_alg}",
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black",
+                "setsar=1",
+                f"fps={fps}",
+                "format=yuv420p",
+            ])
+            fade_in_sec = float(clip.get("fadeInMs") or 0.0) / 1000.0
+            fade_out_sec = float(clip.get("fadeOutMs") or 0.0) / 1000.0
+            if fade_in_sec > 0.02:
+                v_chain.append(f"fade=t=in:st=0:d={fade_in_sec:.3f}")
+            if fade_out_sec > 0.02 and tl_dur_sec > fade_out_sec:
+                v_chain.append(f"fade=t=out:st={max(0.0, tl_dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}")
+            filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v{i}]")
+
+            has_audio = bool(clip.get("hasAudio", True))
+            vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
+            if has_audio and not clip.get("muted") and vol > 0.001:
+                a_chain = [
+                    f"atrim=start={eff_in_sec:.3f}:duration={src_trim_dur:.3f}",
+                    "asetpts=PTS-STARTPTS",
+                    *_build_atempo_chain(speed),
+                ]
+                if abs(vol - 1.0) > 0.01:
+                    a_chain.append(f"volume={vol:.3f}")
+                if fade_in_sec > 0.02:
+                    a_chain.append(f"afade=t=in:st=0:d={fade_in_sec:.3f}")
+                if fade_out_sec > 0.02 and tl_dur_sec > fade_out_sec:
+                    a_chain.append(f"afade=t=out:st={max(0.0, tl_dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}")
+                a_chain.append(f"aformat=sample_fmts=fltp:sample_rates={sample_rate}:channel_layouts=stereo")
+                filter_parts.append(f"[{i}:a]{','.join(a_chain)}[a{i}]")
+            else:
+                filter_parts.append(
+                    f"anullsrc=channel_layout=stereo:sample_rate={sample_rate},atrim=duration={tl_dur_sec:.3f},asetpts=PTS-STARTPTS[a{i}]"
+                )
+
+        concat_in = "".join(f"[v{i}][a{i}]" for i in range(len(by_time)))
+        filter_parts.append(f"{concat_in}concat=n={len(by_time)}:v=1:a=1[outv][outa]")
+        args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]", "-map", "[outa]"])
+    else:
+        total_dur_sec = compute_timeline_duration_ms(edit_spec) / 1000.0
+        for clip in visuals:
+            mtype = str(clip.get("mediaType") or "video")
+            in_path = _resolve_clip_local_path(clip, asset_paths)
+            dur_sec = max(0.05, float(clip.get("duration") or 0.0) / 1000.0)
+            if mtype in ("image", "textPng"):
+                args.extend(["-loop", "1", "-t", f"{dur_sec:.3f}", "-i", in_path])
+            else:
+                if use_hw_decode:
+                    if gpu_index is not None:
+                        args.extend(["-hwaccel_device", str(gpu_index)])
+                    args.extend(["-hwaccel", "cuda"])
+                args.extend(["-i", in_path])
+
+        audio_offset = len(visuals)
+        for ac in audios:
+            args.extend(["-i", _resolve_clip_local_path(ac, asset_paths)])
+
+        bg_color = str(canvas.get("backgroundColor") or "black").strip() or "black"
+        filter_parts = [f"color=c={bg_color}:s={target_w}x{target_h}:r={fps}:d={total_dur_sec:.3f}[base0]"]
+        prev_canvas = "base0"
+        audio_mix_labels: list[str] = []
+
+        for idx, clip in enumerate(visuals):
+            mtype = str(clip.get("mediaType") or "video")
+            speed = max(0.1, float(clip.get("speed") or 1.0))
+            start_sec = max(0.0, float(clip.get("startTime") or 0.0) / 1000.0)
+            dur_sec = max(0.05, float(clip.get("duration") or 0.0) / 1000.0)
+            end_sec = start_sec + dur_sec
+            eff_in_sec = _effective_in_point_ms(clip, asset_offsets_ms) / 1000.0
+            src_trim_dur = (float(clip.get("duration") or 0.0) * speed) / 1000.0
+
+            tr = clip.get("transform") if isinstance(clip.get("transform"), dict) else {}
+            scale_x = max(0.05, float(tr.get("scaleX") if tr.get("scaleX") is not None else 1.0))
+            scale_y = max(0.05, float(tr.get("scaleY") if tr.get("scaleY") is not None else 1.0))
+            scaled_w = _even_dim(target_w * scale_x, target_w)
+            scaled_h = _even_dim(target_h * scale_y, target_h)
+
+            v_chain: list[str] = []
+            if mtype in ("image", "textPng"):
+                v_chain.extend([f"trim=duration={dur_sec:.3f}", "setpts=PTS-STARTPTS"])
+            else:
+                v_chain.extend([
+                    f"trim=start={eff_in_sec:.3f}:duration={src_trim_dur:.3f}",
+                    f"setpts={(1.0 / speed):.4f}*(PTS-STARTPTS)" if abs(speed - 1.0) > 0.005 else "setpts=PTS-STARTPTS",
+                ])
+
+            crop_f = _build_crop_filter(clip.get("crop"))
+            if crop_f:
+                v_chain.append(crop_f)
+            v_chain.extend(_build_color_filters(clip.get("colorCorrection")))
+
+            if mtype == "textPng":
+                v_chain.extend([f"scale={scaled_w}:{scaled_h}:flags={scale_alg}", "format=rgba"])
+            else:
+                v_chain.extend([
+                    f"scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease:flags={scale_alg}",
+                    "format=rgba",
+                ])
+
+            rot = float(tr.get("rotation") or 0.0)
+            if abs(rot) > 0.2:
+                rad = (rot * math.pi) / 180.0
+                v_chain.append(f"rotate={rad:.4f}:c=none:ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
+
+            opacity = max(0.0, min(1.0, float(tr.get("opacity") if tr.get("opacity") is not None else 1.0)))
+            if opacity < 0.995:
+                v_chain.append(f"colorchannelmixer=aa={opacity:.3f}")
+
+            fade_in_sec = float(clip.get("fadeInMs") or 0.0) / 1000.0
+            fade_out_sec = float(clip.get("fadeOutMs") or 0.0) / 1000.0
+            if fade_in_sec > 0.02:
+                v_chain.append(f"fade=t=in:st=0:d={fade_in_sec:.3f}:alpha=1")
+            if fade_out_sec > 0.02 and dur_sec > fade_out_sec:
+                v_chain.append(f"fade=t=out:st={max(0.0, dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}:alpha=1")
+
+            v_chain.append(f"setpts=PTS+{start_sec:.3f}/TB")
+
+            layer_lbl = f"vl{idx}"
+            next_canvas = f"base{idx + 1}"
+            filter_parts.append(f"[{idx}:v]{','.join(v_chain)}[{layer_lbl}]")
+
+            off_x = int(round(float(tr.get("x") or 0.0)))
+            off_y = int(round(float(tr.get("y") or 0.0)))
+            filter_parts.append(
+                f"[{prev_canvas}][{layer_lbl}]overlay=x='(W-w)/2+{off_x}':y='(H-h)/2+{off_y}':eof_action=pass:enable='between(t,{start_sec:.3f},{end_sec:.3f})'[{next_canvas}]"
+            )
+            prev_canvas = next_canvas
+
+            has_audio = bool(clip.get("hasAudio", True))
+            vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
+            if mtype == "video" and has_audio and not clip.get("muted") and vol > 0.001:
+                delay_ms = max(0, int(round(float(clip.get("startTime") or 0.0))))
+                a_chain = [
+                    f"atrim=start={eff_in_sec:.3f}:duration={src_trim_dur:.3f}",
+                    "asetpts=PTS-STARTPTS",
+                    *_build_atempo_chain(speed),
+                ]
+                if abs(vol - 1.0) > 0.01:
+                    a_chain.append(f"volume={vol:.3f}")
+                if fade_in_sec > 0.02:
+                    a_chain.append(f"afade=t=in:st=0:d={fade_in_sec:.3f}")
+                if fade_out_sec > 0.02 and dur_sec > fade_out_sec:
+                    a_chain.append(f"afade=t=out:st={max(0.0, dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}")
+                if delay_ms > 0:
+                    a_chain.append(f"adelay={delay_ms}|{delay_ms}")
+                a_chain.append(f"aformat=sample_fmts=fltp:sample_rates={sample_rate}:channel_layouts=stereo")
+                a_lbl = f"va{idx}"
+                filter_parts.append(f"[{idx}:a]{','.join(a_chain)}[{a_lbl}]")
+                audio_mix_labels.append(f"[{a_lbl}]")
+
+        for idx, ac in enumerate(audios):
+            in_idx = audio_offset + idx
+            speed = max(0.1, float(ac.get("speed") or 1.0))
+            eff_in_sec = _effective_in_point_ms(ac, asset_offsets_ms) / 1000.0
+            dur_ms = max(50.0, float(ac.get("duration") or 0.0))
+            src_trim_dur = (dur_ms * speed) / 1000.0
+            dur_sec = dur_ms / 1000.0
+            delay_ms = max(0, int(round(float(ac.get("startTime") or 0.0))))
+            fade_in_sec = float(ac.get("fadeInMs") or 0.0) / 1000.0
+            fade_out_sec = float(ac.get("fadeOutMs") or 0.0) / 1000.0
+            vol = float(ac.get("volume") if ac.get("volume") is not None else 1.0)
+
+            a_chain = [
+                f"atrim=start={eff_in_sec:.3f}:duration={src_trim_dur:.3f}",
+                "asetpts=PTS-STARTPTS",
+                *_build_atempo_chain(speed),
+            ]
+            if abs(vol - 1.0) > 0.01:
+                a_chain.append(f"volume={vol:.3f}")
+            if fade_in_sec > 0.02:
+                a_chain.append(f"afade=t=in:st=0:d={fade_in_sec:.3f}")
+            if fade_out_sec > 0.02 and dur_sec > fade_out_sec:
+                a_chain.append(f"afade=t=out:st={max(0.0, dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}")
+            if delay_ms > 0:
+                a_chain.append(f"adelay={delay_ms}|{delay_ms}")
+            a_chain.append(f"aformat=sample_fmts=fltp:sample_rates={sample_rate}:channel_layouts=stereo")
+            a_lbl = f"ta{idx}"
+            filter_parts.append(f"[{in_idx}:a]{','.join(a_chain)}[{a_lbl}]")
+            audio_mix_labels.append(f"[{a_lbl}]")
+
+        filter_parts.append(f"[{prev_canvas}]format=yuv420p[outv]")
+        filter_parts.append(
+            f"anullsrc=channel_layout=stereo:sample_rate={sample_rate},atrim=duration={total_dur_sec:.3f},asetpts=PTS-STARTPTS[abed]"
+        )
+        if audio_mix_labels:
+            total_in = len(audio_mix_labels) + 1
+            filter_parts.append(
+                f"[abed]{''.join(audio_mix_labels)}amix=inputs={total_in}:duration=first:dropout_transition=0:normalize=0[outa]"
+            )
+        else:
+            filter_parts.append("[abed]acopy[outa]")
+
+        args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]", "-map", "[outa]"])
+
+    args.extend(
+        _build_video_encoder_args(
+            output_cfg,
+            target_w,
+            target_h,
+            runtime,
+            force_cpu=force_cpu,
+            gpu_index=gpu_index,
+        )
+    )
+    args.extend(["-r", str(fps), "-pix_fmt", "yuv420p"])
+    args.extend(_build_audio_encoder_args(output_cfg, sample_rate))
+    if fmt in ("mp4", "mov"):
+        args.extend(["-movflags", "+faststart"])
+    args.append(str(output_path))
+    return args
+
+
+def slice_edit_spec_window(edit_spec: dict[str, Any], window_start_ms: float, window_end_ms: float) -> dict[str, Any]:
+    """
+    Slice `edit_spec` to `[window_start_ms, window_end_ms]` for multi-GPU (2x T4) or High-Core CPU chunked rendering.
+    """
+    win_dur = max(100.0, window_end_ms - window_start_ms)
+    sliced = copy.deepcopy(edit_spec)
+    sliced.setdefault("canvas", {})["exportDurationMs"] = win_dur
+    sliced["exportDurationMs"] = win_dur
+
+    def _slice_clip_list(clips: list[dict[str, Any]], is_visual: bool) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for c in clips:
+            c_start = float(c.get("startTime") or 0.0)
+            c_dur = float(c.get("duration") or 0.0)
+            c_end = c_start + c_dur
+            if c_end <= window_start_ms or c_start >= window_end_ms:
+                continue
+            ov_start = max(window_start_ms, c_start)
+            ov_end = min(window_end_ms, c_end)
+            left_cut = ov_start - c_start
+            speed = float(c.get("speed") or 1.0)
+            mtype = str(c.get("mediaType") or "video") if is_visual else "audio"
+
+            new_c = copy.deepcopy(c)
+            new_c["startTime"] = ov_start - window_start_ms
+            new_c["duration"] = ov_end - ov_start
+            if mtype not in ("image", "textPng"):
+                new_c["inPoint"] = float(c.get("inPoint") or 0.0) + left_cut * speed
+            if left_cut > 1.0:
+                new_c["fadeInMs"] = 0.0
+            if (c_end - ov_end) > 1.0:
+                new_c["fadeOutMs"] = 0.0
+            out.append(new_c)
+        return out
+
+    sliced["visualClips"] = _slice_clip_list(list(edit_spec.get("visualClips") or []), is_visual=True)
+    sliced["audioClips"] = _slice_clip_list(list(edit_spec.get("audioClips") or []), is_visual=False)
+    return sliced

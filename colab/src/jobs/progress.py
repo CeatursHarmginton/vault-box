@@ -447,15 +447,20 @@ class JobState:
 
     def view(self) -> dict[str, Any]:
         from ..utils.media_converter import is_auto_convert_enabled
+        from ..video_editor.job_runner import is_video_edit_payload
         options = dict(self.payload.get("options") or {}) if isinstance(self.payload, dict) else {}
-        phases = ["download"]
-        if options.get("extract"):
-            phases.append("extract")
-        if is_auto_convert_enabled(options):
-            phases.append("convert")
-        if options.get("optimize_image"):
-            phases.append("optimize")
-        phases.append("upload")
+        is_edit = is_video_edit_payload(self.payload if isinstance(self.payload, dict) else None)
+        if is_edit:
+            phases = ["download", "convert", "upload"]
+        else:
+            phases = ["download"]
+            if options.get("extract"):
+                phases.append("extract")
+            if is_auto_convert_enabled(options):
+                phases.append("convert")
+            if options.get("optimize_image"):
+                phases.append("optimize")
+            phases.append("upload")
         active_files = {
             k: (dict(v) if isinstance(v, dict) else v)
             for k, v in list(self.active_files.items())
@@ -465,6 +470,7 @@ class JobState:
         src_items = ((self.payload.get("source") or {}).get("items") or []) if isinstance(self.payload, dict) else []
         return {
             "jobId": self.job_id,
+            "jobType": "video_edit" if is_edit else str((self.payload or {}).get("mode") or "transfer"),
             "status": self.status,
             "step": self.step,
             "progress": dict(self.progress.__dict__),
