@@ -487,7 +487,7 @@ def build_ffmpeg_render_args(
 
     target_w = _even_dim(output_cfg.get("width") or canvas.get("width") or 1920, 1920)
     target_h = _even_dim(output_cfg.get("height") or canvas.get("height") or 1080, 1080)
-    fps = max(1, min(120, int(round(float(output_cfg.get("fps") or canvas.get("fps") or 30)))))
+    req_fps = max(1, min(120, int(round(float(output_cfg.get("fps") or canvas.get("fps") or 30)))))
     sample_rate = max(8000, int(output_cfg.get("sampleRate") or canvas.get("sampleRate") or 48000))
     fmt = str(output_cfg.get("format") or "mp4").lower()
 
@@ -496,6 +496,13 @@ def build_ffmpeg_render_args(
         key=lambda c: (int(c.get("layerOrder") or 0), float(c.get("startTime") or 0.0)),
     )
     audios = list(edit_spec.get("audioClips") or [])
+
+    src_fps_candidates = [
+        int(round(float(c["sourceFps"])))
+        for c in visuals
+        if c.get("sourceFps") and float(c["sourceFps"]) >= 1.0
+    ]
+    fps = min(req_fps, max(src_fps_candidates)) if src_fps_candidates else req_fps
 
     if not visuals and not audios:
         raise ValueError("Timeline has no audible or visual clips to render.")

@@ -245,3 +245,41 @@ def test_end_to_end_colab_video_edit_job_execution(tmp_path: Path, monkeypatch: 
     assert staged_out.is_file()
     ok, reason = validate_edited_video(staged_out, 2.5, "mp4")
     assert ok, reason
+
+
+def test_source_fps_ceiling_clamp_allows_downsample_but_blocks_upsample(tmp_path: Path) -> None:
+    dummy_vid = tmp_path / "src24.mp4"
+    dummy_vid.write_bytes(b"0000")
+    cpu_rt = RuntimeProfile(tier="cpu_standard", accelerator="cpu", cpu_cores=2, ram_gb=12.7)
+
+    # 1. Requesting 60 FPS on a 24 FPS source clip must clamp down to 24 FPS
+    spec_over = {
+        "canvas": {"width": 1280, "height": 720, "fps": 60, "exportDurationMs": 2000},
+        "output": {"format": "mp4", "width": 1280, "height": 720, "fps": 60, "quality": 23},
+        "visualClips": [
+            {
+                "id": "c1",
+                "assetId": "a1",
+                "mediaType": "video",
+                "startTime": 0,
+                "duration": 2000,
+                "inPoint": 0,
+                "speed": 1.0,
+                "sourceFps": 24,
+            }
+        ],
+        "audioClips": [],
+    }
+    args_over = build_ffmpeg_render_args(spec_over, {"a1": dummy_vid}, tmp_path / "out1.mp4", cpu_rt)
+    joined_over = " ".join(args_over)
+    assert "fps=24" in joined_over
+    assert "fps=60" not in joined_over
+
+    # 2. Requesting 15 FPS (lowering below 24 FPS source) must be honored
+    spec_lower = {
+        **spec_over,
+        "canvas": {"width": 1280, "height": 720, "fps": 15, "exportDurationMs": 2000},
+        "output": {"format": "mp4", "width": 1280, "height": 720, "fps": 15, "quality": 23},
+    }
+    args_lower = build_ffmpeg_render_args(spec_lower, {"a1": dummy_vid}, tmp_path / "out2.mp4", cpu_rt)
+    assert "fps=15" in " ".join(args_lower)
