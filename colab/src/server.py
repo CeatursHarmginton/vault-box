@@ -99,12 +99,26 @@ async def _autostop_watchdog() -> None:
 @app.on_event("startup")
 async def startup() -> None:
     global relay_task, heartbeat_task, autostop_task
+    for existing_task in (relay_task, heartbeat_task, autostop_task):
+        if existing_task and not existing_task.done():
+            existing_task.cancel()
     relay_task = start_colab_relay(manager)
     heartbeat_task = asyncio.create_task(_keep_alive_heartbeat())
     if AUTO_STOP_ENABLED:
         autostop_task = asyncio.create_task(_autostop_watchdog())
     else:
         print(f"[*] [{ENV_NAME}] Auto-stop watchdog is DISABLED (Server will run continuously).", flush=True)
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    global relay_task, heartbeat_task, autostop_task
+    for task in (relay_task, heartbeat_task, autostop_task):
+        if task and not task.done():
+            task.cancel()
+    relay_task = None
+    heartbeat_task = None
+    autostop_task = None
 
 def _drive_mounted() -> bool:
     return DRIVE_MOUNT_PATH.exists() and DRIVE_MOUNT_PATH.is_dir()

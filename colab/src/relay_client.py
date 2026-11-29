@@ -40,9 +40,41 @@ def start_colab_relay(manager: JobManager) -> asyncio.Task | None:
         return None
     return asyncio.create_task(_relay_loop(manager))
 
-async def _job_sync_and_heartbeat_loop(ws, manager: JobManager, monitors: dict[str, asyncio.Task]) -> None:
+async def _snapshot_and_start_monitor(
+    ws,
+    manager: JobManager,
+    monitors: dict[str, asyncio.Task],
+    claiming_jobs: set[str],
+    job,
+) -> None:
+    jid = str(job.job_id)
+    claiming_jobs.add(jid)
+    existing = monitors.pop(jid, None)
+    if existing and not existing.done():
+        existing.cancel()
+    try:
+        snap_view = job.view()
+        await ws.send(json.dumps({
+            "type": "snapshot",
+            "jobId": jid,
+            "job": snap_view,
+            "environment": ENV_NAME,
+        }))
+        if str(job.status).lower() not in TERMINAL:
+            monitors[jid] = asyncio.create_task(_monitor(ws, manager, jid, initial_view=snap_view))
+    finally:
+        claiming_jobs.discard(jid)
+
+
+async def _job_sync_and_heartbeat_loop(
+    ws,
+    manager: JobManager,
+    monitors: dict[str, asyncio.Task],
+    claiming_jobs: set[str] | None = None,
+) -> None:
     """Continuously monitors manager.jobs to detect and stream all new and active jobs."""
     synced_terminal_jobs: set[str] = set()
+    claimed = claiming_jobs if claiming_jobs is not None else set()
     heartbeat_tick = 0
 
     while True:
@@ -56,15 +88,8 @@ async def _job_sync_and_heartbeat_loop(ws, manager: JobManager, monitors: dict[s
                 if st not in TERMINAL:
                     if job_id in synced_terminal_jobs:
                         synced_terminal_jobs.discard(job_id)
-                    if job_id not in monitors or monitors[job_id].done():
-                        snap_view = job.view()
-                        await ws.send(json.dumps({
-                            "type": "snapshot",
-                            "jobId": job.job_id,
-                            "job": snap_view,
-                            "environment": ENV_NAME,
-                        }))
-                        monitors[job_id] = asyncio.create_task(_monitor(ws, manager, job_id, initial_view=snap_view))
+                    if job_id not in claimed and (job_id not in monitors or monitors[job_id].done()):
+                        await _snapshot_and_start_monitor(ws, manager, monitors, claimed, job)
                 else:
                     if job_id not in synced_terminal_jobs:
                         synced_terminal_jobs.add(job_id)
@@ -95,6 +120,7 @@ async def _relay_loop(manager: JobManager) -> None:
     import websockets
 
     monitors: dict[str, asyncio.Task] = {}
+    claiming_jobs: set[str] = set()
     heartbeat_task: asyncio.Task | None = None
     backoff = 2.0
     while True:
@@ -133,20 +159,12 @@ async def _relay_loop(manager: JobManager) -> None:
                     key=lambda j: (0 if str(j.status).lower() not in TERMINAL else 1, -(j.updated_at or j.created_at or 0)),
                 )
                 for job in all_jobs[:30]:
-                    snap_view = job.view()
-                    await ws.send(json.dumps({
-                        "type": "snapshot",
-                        "jobId": job.job_id,
-                        "job": snap_view,
-                        "environment": ENV_NAME,
-                    }))
-                    if str(job.status).lower() not in TERMINAL:
-                        monitors[job.job_id] = asyncio.create_task(_monitor(ws, manager, job.job_id, initial_view=snap_view))
+                    await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job)
                     await asyncio.sleep(0)
 
                 if heartbeat_task and not heartbeat_task.done():
                     heartbeat_task.cancel()
-                heartbeat_task = asyncio.create_task(_job_sync_and_heartbeat_loop(ws, manager, monitors))
+                heartbeat_task = asyncio.create_task(_job_sync_and_heartbeat_loop(ws, manager, monitors, claiming_jobs))
 
                 async for raw in ws:
                     if connected_at and (time.monotonic() - connected_at) >= STABLE_CONNECTION_SECONDS:
@@ -158,14 +176,7 @@ async def _relay_loop(manager: JobManager) -> None:
                         payload = dict(msg.get("payload") or {})
                         payload["jobId"] = job_id or payload.get("jobId")
                         job = manager.start(payload)
-                        snap_view = job.view()
-                        await ws.send(json.dumps({
-                            "type": "snapshot",
-                            "jobId": job.job_id,
-                            "job": snap_view,
-                            "environment": ENV_NAME,
-                        }))
-                        monitors[job.job_id] = asyncio.create_task(_monitor(ws, manager, job.job_id, initial_view=snap_view))
+                        await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job)
                     elif typ == "cancel":
                         manager.cancel(job_id)
                     elif typ == "update_options":

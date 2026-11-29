@@ -222,6 +222,22 @@ class JobState:
         if changed:
             self.save_state()
 
+    def _compute_phase_percent(self, phase: str, done_bytes: int, total_bytes: int) -> float:
+        if total_bytes <= 0:
+            return float(getattr(self.progress, phase, 0) or 0)
+        byte_ratio = min(1.0, max(0.0, done_bytes / total_bytes))
+        expected_files = (
+            self.files_to_download
+            if phase == "download"
+            else (self.files_to_upload if phase == "upload" else 0)
+        )
+        known_files = sum(1 for p, _ in self._phase_total_keys if p == phase)
+        if expected_files > 1 and 0 < known_files < expected_files:
+            scaled_pct = byte_ratio * (known_files / expected_files) * 100.0
+            prev_pct = float(getattr(self.progress, phase, 0) or 0)
+            return min(100.0, max(prev_pct, scaled_pct))
+        return min(100.0, byte_ratio * 100.0)
+
     def add_bytes(self, n: int, total: int = 0, phase: str = "download", total_key: str | None = None) -> None:
         if phase != self._phase:
             # Phases interleave across optimize batches (download A, upload A, download B, ...).
@@ -242,7 +258,7 @@ class JobState:
         self._phase_done_by_name[phase] = self._phase_done
         if self._phase_total:
             self.bytes_total = self._phase_total
-            setattr(self.progress, phase, min(100, self._phase_done / self._phase_total * 100))
+            setattr(self.progress, phase, self._compute_phase_percent(phase, self._phase_done, self._phase_total))
             self._phase_total_by_name[phase] = self._phase_total
         matched_key = total_key or self.current_file
         if matched_key:
@@ -290,7 +306,7 @@ class JobState:
             self._tick_bytes = max(0, self._tick_bytes + delta)
         if self._phase_total:
             self.bytes_total = self._phase_total
-            setattr(self.progress, phase, min(100, self._phase_done / self._phase_total * 100))
+            setattr(self.progress, phase, self._compute_phase_percent(phase, self._phase_done, self._phase_total))
             self._phase_total_by_name[phase] = self._phase_total
         target_entry = self.active_files.get(name) or self.active_files.get(base_k)
         if target_entry:
@@ -467,6 +483,19 @@ class JobState:
         }
         phase_done_vals = list(self._phase_done_by_name.values())
         phase_total_vals = list(self._phase_total_by_name.values())
+        step_phase = {
+            "downloading": "download",
+            "uploading": "upload",
+            "extracting": "extract",
+            "converting": "convert",
+            "optimizing": "optimize",
+        }.get(str(self.step or "").lower())
+        if step_phase and step_phase in self._phase_done_by_name:
+            cur_phase_done = self._phase_done_by_name[step_phase]
+            cur_phase_total = self._phase_total_by_name.get(step_phase, 0) or self.bytes_total
+        else:
+            cur_phase_done = self._phase_done or self.bytes_done
+            cur_phase_total = self._phase_total or self.bytes_total
         src_items = ((self.payload.get("source") or {}).get("items") or []) if isinstance(self.payload, dict) else []
         return {
             "jobId": self.job_id,
@@ -482,8 +511,8 @@ class JobState:
             "fileSizes": dict(self.file_sizes),
             "downloadedFiles": list(self.downloaded_files),
             "uploadedFiles": list(self.uploaded_files),
-            "bytesDone": self._phase_done or self.bytes_done,
-            "bytesTotal": self._phase_total or self.bytes_total,
+            "bytesDone": cur_phase_done,
+            "bytesTotal": cur_phase_total,
             "bytesOverallDone": sum(phase_done_vals) or self.bytes_done,
             "bytesOverallTotal": sum(phase_total_vals) or self.bytes_total,
             "bytesCumulative": self.bytes_done,
