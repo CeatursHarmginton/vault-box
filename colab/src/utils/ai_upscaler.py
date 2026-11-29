@@ -1732,9 +1732,9 @@ def _extract_original_preview_segment(
 
     def _build_cmd(nvenc_on: bool) -> list[str]:
         v_enc = (
-            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "17", "-b:v", "0", "-pix_fmt", "yuv420p"]
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "17", "-b:v", "0", "-g", "15", "-pix_fmt", "yuv420p"]
             if (nvenc_on and max(even_w, even_h) <= 4096)
-            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p"]
+            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", "15", "-pix_fmt", "yuv420p"]
         )
         return [
             "ffmpeg", "-y", "-v", "error",
@@ -2788,6 +2788,7 @@ def process_single_video(
         frames_cap_args = ["-frames:v", str(seg_frames_cap)] if (seg_frames_cap is not None and seg_frames_cap > 0) else []
         audio_sync_opts = [] if seg_audio_args_in else ["-af", "aresample=async=1:first_pts=0"]
         extra_part_mux_opts = ["-video_track_timescale", "90000", "-shortest"] if is_part_mode else []
+        preview_gop_opts = ["-g", "15"] if phase_override == "generating_preview" else []
 
         ffmpeg_in_cmd = [
             "ffmpeg", "-v", "error",
@@ -2810,6 +2811,7 @@ def process_single_video(
             "-i", str(working_input),
             "-map", "0:v:0", "-map", "1:a?",
             *video_enc_opts,
+            *preview_gop_opts,
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
             *audio_sync_opts,
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",

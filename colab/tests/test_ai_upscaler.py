@@ -1922,7 +1922,7 @@ def test_visual_model_picker_specs_bars_and_smart_preview_dom_contracts():
     js_path = REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js"
     js = js_path.read_text(encoding="utf-8")
 
-    # 1. Verify Smart Sample Preview & Studio DOM controls exist
+    # 1. Verify Smart Sample Preview & Studio DOM controls exist (including Fullscreen, Hold-to-Compare & 60fps Stage)
     for dom_id in (
         "upscalePreviewCardWrap",
         "optUpscalePreviewCard",
@@ -1933,6 +1933,16 @@ def test_visual_model_picker_specs_bars_and_smart_preview_dom_contracts():
         "optUpscalePreviewSideBySide",
         "optUpscalePreviewPauseConfirm",
         "optUpscalePreviewStudioCard",
+        "optPvStage",
+        "optPvFsTopbar",
+        "optPvFsSegTabs",
+        "optPvFsViewModes",
+        "optPvFsExitBtn",
+        "optPvHoldBanner",
+        "optPvHoldCompareBtn",
+        "optPvFloatHoldBtn",
+        "optPvFullscreenBtn",
+        "optPvFloatFsBtn",
     ):
         assert f'id="{dom_id}"' in js, f"Missing Smart Preview control {dom_id} in colab_transfer.js"
 
