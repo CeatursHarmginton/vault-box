@@ -71,17 +71,16 @@ def test_choose_auto_model_heuristics():
     assert dn == 0.35
     assert "4x" in reason
 
-    # 2. Still image (est_frames=1) at >=2.6x -> 4xNomos8kSC; ALL videos (even short 436-frame clips on T4 or A100)
-    #    MUST pick temporally stable & fast realesr-general-x4v3 instead of ~1 FPS Swin-UNet 4xNomos8kSC!
+    # 2. Still image (est_frames=1) at >=2.6x -> 4xNomos8kSC; clean video -> realesr-general-x4v3;
+    #    blurry / Fake-HD restored video -> 4xNomosUni_span_multijpg (SPAN 4x Joint Restoration, ~42 FPS, no Swin shimmer)
     key_img, _, _ = ai_upscaler.choose_auto_model(640, 360, "1080p", 1, 0.08, "Tesla T4", 0.4)
     assert key_img == "4xNomos8kSC"
     key_a100_vid, _, _ = ai_upscaler.choose_auto_model(640, 360, "1080p", 500, 0.08, "NVIDIA A100", 0.4)
     assert key_a100_vid == "realesr-general-x4v3"
-    key_t4_short, dn_t4_short, _ = ai_upscaler.choose_auto_model(
+    key_t4_short, _, _ = ai_upscaler.choose_auto_model(
         640, 360, "1080p", 436, 0.08, "Tesla T4", 0.4, is_restoration=True
     )
-    assert key_t4_short == "realesr-general-x4v3"
-    assert dn_t4_short >= 0.55
+    assert key_t4_short == "4xNomosUni_span_multijpg"
 
     # 3. Very long video (>90000 frames on T4) -> 2xNomosUni_compact_otf_medium
     key_long, _, _ = ai_upscaler.choose_auto_model(1280, 720, "1080p", 95000, 0.09, "Tesla T4", 0.4)
@@ -1071,8 +1070,10 @@ def test_tpu_v5e_detection_analytical_batch_notebook_syntax_and_ui_badges(monkey
     assert 1 <= b_720p_heavy <= 8
     assert b_manual == 12
 
-    chosen_tpu, _, _ = ai_upscaler.choose_auto_model(640, 360, "1080p", 2400, 0.05, "TPU v5e-1", 0.4)
-    assert chosen_tpu == "realesr-general-x4v3"
+    chosen_tpu_low_bpp, _, _ = ai_upscaler.choose_auto_model(640, 360, "1080p", 2400, 0.05, "TPU v5e-1", 0.4)
+    chosen_tpu_clean, _, _ = ai_upscaler.choose_auto_model(640, 360, "1080p", 2400, 0.08, "TPU v5e-1", 0.4)
+    assert chosen_tpu_low_bpp == "4xNomosUni_span_multijpg"
+    assert chosen_tpu_clean == "realesr-general-x4v3"
 
     # 4. Verify Frontend TPU server badges & live XLA telemetry rendering
     colab_js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
@@ -1224,7 +1225,7 @@ def test_h2d_pinned_ring_buffer_sync_and_vfr_audio_video_sync_guards(monkeypatch
 
 
 def test_fake_hd_optical_detection_pre_downscale_modes_and_model_key_normalization(tmp_path):
-    import numpy as np
+    np = pytest.importorskip("numpy")
     from backend.app.colab.client import ColabJob, ColabManager
 
     # 1. Every UI model preset option maps cleanly to "auto" or an existing MODEL_ZOO key
@@ -1238,6 +1239,7 @@ def test_fake_hd_optical_detection_pre_downscale_modes_and_model_key_normalizati
         "2xNomosUni_compact_otf_medium (Siêu tốc - Cứu video dài)",
         "2xNomosUni_span_multijpg_ldl (Chuyên trị video nén nát/mờ)",
         "2xNomosUni_esrgan_multijpg (ESRGAN 2x sắc nét cao - Trị video mờ/nén)",
+        "4xNomosUni_span_multijpg (SPAN 4x Khử mờ & HD giả - Sắc nét cao cho 240p/360p)",
         "4xNomos8kSC (Siêu nhẹ 4x - Video rất thấp 240p/360p)",
         "realesr-general-x4v3 (Đa dụng 4x + Chỉnh khử nhiễu)",
         "RealESRGAN_x2plus (Chuẩn 2x truyền thống - Rất nặng)",
@@ -1301,11 +1303,10 @@ def test_fake_hd_optical_detection_pre_downscale_modes_and_model_key_normalizati
     )
     assert mod_720_restore == "2xNomosUni_span_multijpg_ldl"
 
-    mod_1080_restore, dn_1080_restore, _ = ai_upscaler.choose_auto_model(
+    mod_1080_restore, _, _ = ai_upscaler.choose_auto_model(
         640, 360, "1080p", 3000, 0.10, "Tesla T4", 0.4, is_restoration=True
     )
-    assert mod_1080_restore == "realesr-general-x4v3"
-    assert dn_1080_restore >= 0.55
+    assert mod_1080_restore == "4xNomosUni_span_multijpg"
 
     # 5. Live options alias synchronization (`pre_downscale_mode` <-> `preDownscaleMode`) in JobState & ColabManager
     parsed_opts = ai_upscaler.parse_upscale_options({"preDownscaleMode": "360p (Ép về 360p)"})
@@ -2489,6 +2490,94 @@ console.log(JSON.stringify({{ r1, r2, r3, r4 }}));
     assert job_custom_mode.status == "completed", job_custom_mode.error
     assert ("custom_dest_999", "results/alpha-upscaled.mp4") in fake_cloud_custom.uploads
     assert all(fid == "custom_dest_999" for fid, _ in fake_cloud_custom.uploads)
+
+
+def test_joint_restoration_hardsub_letterbox_immunity_and_4x_span_selection():
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(2026)
+
+    # 1. Build a blurry Fake-1080p 2.39:1 letterboxed frame WITH:
+    #    - Top & bottom black cinema bars (138px each -> razor-sharp horizontal black/content seams)
+    #    - Razor-sharp white/black stroked hardsub in the bottom 15% of the active image
+    #    - Razor-sharp TV logo in the top-right corner
+    #    - Floating crisp watermark text right in the center
+    low_scene = Image.fromarray(rng.integers(35, 210, size=(150, 320), dtype=np.uint8)).resize((1920, 804), Image.BICUBIC)
+    frame_1080 = np.zeros((1080, 1920), dtype=np.uint8)
+    frame_1080[138:942, :] = np.asarray(low_scene, dtype=np.uint8)
+
+    # Burn crisp top-right corner logo inside active picture
+    frame_1080[160:220, 1740:1890:2] = 250
+    frame_1080[160:220, 1741:1890:2] = 15
+
+    # Burn crisp bottom hardsub inside active picture
+    frame_1080[840:910, 460:1460:2] = 255
+    frame_1080[840:910, 461:1460:2] = 10
+
+    # Burn floating crisp watermark in the center (covering ~5% of central ROI)
+    frame_1080[510:550, 880:1040:2] = 245
+    frame_1080[510:550, 881:1040:2] = 20
+
+    hf_sub, dr_sub, gm_sub = ai_upscaler.measure_frame_sharpness_metrics(frame_1080)
+    assert gm_sub >= 2.0
+    assert dr_sub < 0.585, f"Hardsubs/letterbox/watermark must not mask blurry Fake-1080p: dr={dr_sub:.3f}, hf={hf_sub:.3f}"
+
+    ew_sub, eh_sub, did_sub, _ = ai_upscaler.resolve_pre_downscale_dims(
+        1920, 1080, "auto (Tự phát hiện HD giả / video mờ)", lambda: (hf_sub, dr_sub, gm_sub)
+    )
+    assert did_sub is True
+    assert (ew_sub, eh_sub) in ((640, 360), (854, 480))
+
+    # 2. Blurry Fake-360p (240p stretched to 640x360) is also caught and condensed to 480x270
+    fake_360 = np.asarray(
+        Image.fromarray(rng.integers(30, 220, size=(120, 214), dtype=np.uint8)).resize((640, 360), Image.BILINEAR),
+        dtype=np.uint8,
+    )
+    m_f360 = ai_upscaler.measure_frame_sharpness_metrics(fake_360)
+    ew_360, eh_360, did_360, _ = ai_upscaler.resolve_pre_downscale_dims(640, 360, "auto", lambda: m_f360)
+    assert (ew_360, eh_360, did_360) == (480, 270, True)
+
+    # Genuine crisp 360p stays untouched at 640x360
+    sharp_360 = rng.integers(20, 235, size=(360, 640), dtype=np.uint8)
+    m_s360 = ai_upscaler.measure_frame_sharpness_metrics(sharp_360)
+    assert ai_upscaler.resolve_pre_downscale_dims(640, 360, "auto", lambda: m_s360)[:3] == (640, 360, False)
+
+    # 3. 4x SPAN Joint Restoration model selection on optically soft & restored videos + adaptive deblur strength
+    m_soft_4x, _, _ = ai_upscaler.choose_auto_model(
+        640, 360, "1080p", 1800, 0.09, "Tesla T4", 0.4, sharpness_metrics=(0.74, 0.60, 8.0)
+    )
+    assert m_soft_4x == "4xNomosUni_span_multijpg"
+
+    assert ai_upscaler.compute_deblur_assist_strength(did_pre_downscale=False, sharpness_metrics=(0.95, 0.72, 12.0)) == 0.0
+    s_soft = ai_upscaler.compute_deblur_assist_strength(did_pre_downscale=False, sharpness_metrics=(0.68, 0.61, 10.0))
+    s_rest = ai_upscaler.compute_deblur_assist_strength(did_pre_downscale=True, sharpness_metrics=(0.52, 0.44, 10.0))
+    assert 0.25 <= s_soft <= 0.48
+    assert s_rest == 0.48
+
+
+def test_halo_free_gpu_joint_deblur_conditioning_invariants():
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    # Construct a blurry 4-pixel horizontal ramp [0.10 .. 0.90] with tiny mosquito noise (+/- 0.004) in flat areas
+    ramp_1d = torch.tensor([0.10] * 16 + [0.22, 0.42, 0.62, 0.80] + [0.90] * 16, dtype=torch.float32)
+    x_blur = ramp_1d.view(1, 1, 1, -1).expand(1, 3, 64, 36).clone()
+    # Add sub-threshold mosquito noise (0.004 < noise_gate=0.010) in the flat left plateau
+    x_blur[:, :, ::2, 2:10] += 0.004
+    x_cond = ai_upscaler.apply_joint_deblur_conditioning(x_blur, strength=0.45, noise_gate=0.010)
+
+    # Invariant A: Zero overshoot / undershoot beyond local 3x3 neighborhood [min, max]
+    y_in = x_blur[:, 0:1] * 0.2126 + x_blur[:, 1:2] * 0.7152 + x_blur[:, 2:3] * 0.0722
+    y_out = x_cond[:, 0:1] * 0.2126 + x_cond[:, 1:2] * 0.7152 + x_cond[:, 2:3] * 0.0722
+    y_max = F.max_pool2d(y_in, 3, 1, 1) + 1e-5
+    y_min = -F.max_pool2d(-y_in, 3, 1, 1) - 1e-5
+    assert bool((y_out <= y_max).all() and (y_out >= y_min).all()), "Deblur conditioning must never produce ringing halos!"
+
+    # Invariant B: Sub-threshold mosquito noise in flat regions is NOT amplified
+    assert torch.allclose(x_cond[:, :, :, 3:9], x_blur[:, :, :, 3:9], atol=1e-5)
+
+    # Invariant C: Transition ramp steepens measurably (shoulder rises & foot drops)
+    assert float(y_out[0, 0, 32, 16]) < float(y_in[0, 0, 32, 16]) - 0.015
+    assert float(y_out[0, 0, 32, 19]) > float(y_in[0, 0, 32, 19]) + 0.015
 
 
 

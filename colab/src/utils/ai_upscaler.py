@@ -37,6 +37,7 @@ MODEL_PRESET_OPTIONS: tuple[str, ...] = (
     "2xLiveActionV1_SPAN",
     "2xNomosUni_span_multijpg_ldl",
     "2xNomosUni_compact_otf_medium",
+    "4xNomosUni_span_multijpg",
     "realesr-general-x4v3",
     "2xNomosUni_esrgan_multijpg",
     "4xNomos8kSC",
@@ -92,6 +93,10 @@ MODEL_ZOO: dict[str, dict[str, str]] = {
     "2xNomosUni_compact_otf_medium": {
         "url": "https://huggingface.co/Phips/2xNomosUni_compact_otf_medium/resolve/main/2xNomosUni_compact_otf_medium.safetensors",
         "filename": "2xNomosUni_compact_otf_medium.safetensors",
+    },
+    "4xNomosUni_span_multijpg": {
+        "url": "https://huggingface.co/Phips/4xNomosUni_span_multijpg/resolve/main/4xNomosUni_span_multijpg.safetensors",
+        "filename": "4xNomosUni_span_multijpg.safetensors",
     },
     "realesr-general-x4v3": {
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
@@ -528,8 +533,10 @@ def compute_scaled_even_dims(in_w: int, in_h: int, target_short: int) -> tuple[i
 def measure_frame_sharpness_metrics(gray_u8: Any) -> tuple[float, float, float]:
     """
     Measure optical Nyquist sharpness on a 2D uint8 luminance array `(H, W)`.
-    Returns `(hf_ratio, descale_ratio, g_mean)` evaluated over the top 15% sharpest active 16x16 blocks:
-    - `hf_ratio`: 2nd-order Laplacian / 1st-order gradient (drops when 360p/480p edges are stretched across 2-4px).
+    Automatically strips letterbox/pillarbox borders, excludes bottom hardsub & corner watermark zones,
+    and rejects synthetic text/logo overlay spikes so burned-in subtitles or logos never mask blurry Fake-HD scenes.
+    Returns `(hf_ratio, descale_ratio, g_mean)`:
+    - `hf_ratio`: 2nd-order Laplacian / 1st-order gradient (drops when 360p/480p edges are stretched or blurred across 2-4px).
     - `descale_ratio`: 2x2 self-downscale -> bilinear-reconstruct error / 1st-order gradient (immune to post-unsharp halos;
       genuine 720p/1080p >= 0.62, whereas pre-upscaled 360p/480p <= 0.58).
     - `g_mean`: mean active edge strength (< 1.5 indicates blank/solid-color frame -> never treated as Fake-HD).
@@ -540,45 +547,102 @@ def measure_frame_sharpness_metrics(gray_u8: Any) -> tuple[float, float, float]:
     if arr.ndim != 2:
         return 1.0, 1.0, 0.0
     h, w = arr.shape
-    bh, bw = (h // 32) * 32, (w // 32) * 32
-    if bh < 64 or bw < 64:
+    if h < 64 or w < 64:
         return 1.0, 1.0, 0.0
 
-    yc = arr[:bh, :bw].astype(np.float32)
-    gx = np.abs(yc[1:-1, 2:] - yc[1:-1, 1:-1])
-    gy = np.abs(yc[2:, 1:-1] - yc[1:-1, 1:-1])
-    g1 = 0.5 * (gx + gy)
+    def _eval_patch(patch_u8: Any) -> tuple[float, float, float]:
+        ph, pw = patch_u8.shape
+        bh, bw = (ph // 32) * 32, (pw // 32) * 32
+        if bh < 64 or bw < 64:
+            return 1.0, 1.0, 0.0
 
-    lx = np.abs(yc[1:-1, :-2] - 2.0 * yc[1:-1, 1:-1] + yc[1:-1, 2:])
-    ly = np.abs(yc[:-2, 1:-1] - 2.0 * yc[1:-1, 1:-1] + yc[2:, 1:-1])
-    lap = 0.5 * (lx + ly)
+        yc = patch_u8[:bh, :bw].astype(np.float32)
+        gx = np.abs(yc[1:-1, 2:] - yc[1:-1, 1:-1])
+        gy = np.abs(yc[2:, 1:-1] - yc[1:-1, 1:-1])
+        g1 = 0.5 * (gx + gy)
 
-    yh = 0.25 * (yc[0::2, 0::2] + yc[0::2, 1::2] + yc[1::2, 0::2] + yc[1::2, 1::2])
-    y_up = np.repeat(np.repeat(yh, 2, axis=0), 2, axis=1)
-    y_pad = np.pad(y_up, 1, mode="edge")
-    y_sm_x = 0.25 * y_pad[:, :-2] + 0.5 * y_pad[:, 1:-1] + 0.25 * y_pad[:, 2:]
-    y_rec = 0.25 * y_sm_x[:-2, :] + 0.5 * y_sm_x[1:-1, :] + 0.25 * y_sm_x[2:, :]
-    rec_err = np.abs(yc - y_rec)[1:-1, 1:-1]
+        lx = np.abs(yc[1:-1, :-2] - 2.0 * yc[1:-1, 1:-1] + yc[1:-1, 2:])
+        ly = np.abs(yc[:-2, 1:-1] - 2.0 * yc[1:-1, 1:-1] + yc[2:, 1:-1])
+        lap = 0.5 * (lx + ly)
 
-    th, tw = (lap.shape[0] // 16) * 16, (lap.shape[1] // 16) * 16
-    if th < 16 or tw < 16:
-        return 1.0, 1.0, 0.0
-    g_tiles = g1[:th, :tw].reshape(th // 16, 16, tw // 16, 16).mean(axis=(1, 3)).ravel()
-    l_tiles = lap[:th, :tw].reshape(th // 16, 16, tw // 16, 16).mean(axis=(1, 3)).ravel()
-    e_tiles = rec_err[:th, :tw].reshape(th // 16, 16, tw // 16, 16).mean(axis=(1, 3)).ravel()
+        yh = 0.25 * (yc[0::2, 0::2] + yc[0::2, 1::2] + yc[1::2, 0::2] + yc[1::2, 1::2])
+        y_up = np.repeat(np.repeat(yh, 2, axis=0), 2, axis=1)
+        y_pad = np.pad(y_up, 1, mode="edge")
+        y_sm_x = 0.25 * y_pad[:, :-2] + 0.5 * y_pad[:, 1:-1] + 0.25 * y_pad[:, 2:]
+        y_rec = 0.25 * y_sm_x[:-2, :] + 0.5 * y_sm_x[1:-1, :] + 0.25 * y_sm_x[2:, :]
+        rec_err = np.abs(yc - y_rec)[1:-1, 1:-1]
 
-    valid = g_tiles > 2.0
-    if int(valid.sum()) < 4:
-        return 1.0, 1.0, float(g_tiles.max()) if g_tiles.size else 0.0
+        th, tw = (lap.shape[0] // 16) * 16, (lap.shape[1] // 16) * 16
+        if th < 16 or tw < 16:
+            return 1.0, 1.0, 0.0
+        g_tiles = g1[:th, :tw].reshape(th // 16, 16, tw // 16, 16).mean(axis=(1, 3)).ravel()
+        l_tiles = lap[:th, :tw].reshape(th // 16, 16, tw // 16, 16).mean(axis=(1, 3)).ravel()
+        e_tiles = rec_err[:th, :tw].reshape(th // 16, 16, tw // 16, 16).mean(axis=(1, 3)).ravel()
 
-    gv, lv, ev = g_tiles[valid], l_tiles[valid], e_tiles[valid]
-    top_k = max(1, int(len(gv) * 0.15))
-    idx = np.argsort(gv)[-top_k:]
-    g_mean = float(gv[idx].mean())
-    if g_mean < 1.5:
-        return 1.0, 1.0, g_mean
-    denom = g_mean + 1e-6
-    return float(lv[idx].mean()) / denom, float(ev[idx].mean()) / denom, g_mean
+        valid = g_tiles > 2.0
+        if int(valid.sum()) < 4:
+            return 1.0, 1.0, float(g_tiles.max()) if g_tiles.size else 0.0
+
+        gv, lv, ev = g_tiles[valid], l_tiles[valid], e_tiles[valid]
+        order = np.argsort(gv)
+        gv_s, lv_s, ev_s = gv[order], lv[order], ev[order]
+        n = len(gv_s)
+        top_k = max(1, int(n * 0.15))
+        sel = slice(n - top_k, n)
+
+        # Guard against floating center watermarks / text overlays masking an otherwise blurry scene:
+        # if the 50th..82nd percentile active scene edges are clearly Fake-HD (< 0.58) while the top 15%
+        # spikes sharply above it (> +0.08 descale jump), evaluate the natural scene band instead of the overlay.
+        if n >= 16:
+            mid_lo = int(n * 0.50)
+            mid_hi = max(mid_lo + 2, int(n * 0.82))
+            gm_mid = float(gv_s[mid_lo:mid_hi].mean())
+            gm_top = float(gv_s[sel].mean())
+            if gm_mid >= 2.0 and gm_top >= 2.0:
+                dr_mid = float(ev_s[mid_lo:mid_hi].mean()) / (gm_mid + 1e-6)
+                dr_top = float(ev_s[sel].mean()) / (gm_top + 1e-6)
+                if dr_mid < 0.58 and (dr_top - dr_mid) > 0.08:
+                    sel = slice(mid_lo, mid_hi)
+
+        g_mean = float(gv_s[sel].mean())
+        if g_mean < 1.5:
+            return 1.0, 1.0, g_mean
+        denom = g_mean + 1e-6
+        return float(lv_s[sel].mean()) / denom, float(ev_s[sel].mean()) / denom, g_mean
+
+    # 1. Strip solid letterbox / pillarbox bars (+ 4px seam margin) so sharp black-bar boundaries never skew sharpness
+    act_y0, act_y1, act_x0, act_x1 = 0, h, 0, w
+    if h >= 160 and w >= 160:
+        row_std = arr.astype(np.float32).std(axis=1)
+        col_std = arr.astype(np.float32).std(axis=0)
+        nz_r = np.flatnonzero(row_std >= 3.0)
+        nz_c = np.flatnonzero(col_std >= 3.0)
+        if nz_r.size >= 64 and nz_c.size >= 64:
+            ry0 = min(h, int(nz_r[0]) + (4 if int(nz_r[0]) > 2 else 0))
+            ry1 = max(0, int(nz_r[-1]) + 1 - (4 if int(nz_r[-1]) < h - 3 else 0))
+            rx0 = min(w, int(nz_c[0]) + (4 if int(nz_c[0]) > 2 else 0))
+            rx1 = max(0, int(nz_c[-1]) + 1 - (4 if int(nz_c[-1]) < w - 3 else 0))
+            if (ry1 - ry0) >= 96 and (rx1 - rx0) >= 96:
+                act_y0, act_y1, act_x0, act_x1 = ry0, ry1, rx0, rx1
+
+    active_box = arr[act_y0:act_y1, act_x0:act_x1]
+    ah, aw = active_box.shape
+
+    # 2. Crop central scene ROI (exclude top 12% logos, bottom 22% hardsubs, left/right 10% corner watermarks)
+    if ah >= 200 and aw >= 200:
+        cy0, cy1 = int(ah * 0.12), int(ah * 0.78)
+        cx0, cx1 = int(aw * 0.10), int(aw * 0.90)
+        if (cy1 - cy0) >= 64 and (cx1 - cx0) >= 64:
+            hf_c, dr_c, gm_c = _eval_patch(active_box[cy0:cy1, cx0:cx1])
+            if gm_c >= 1.5:
+                return hf_c, dr_c, gm_c
+
+    if active_box.shape != arr.shape and ah >= 64 and aw >= 64:
+        hf_a, dr_a, gm_a = _eval_patch(active_box)
+        if gm_a >= 1.5:
+            return hf_a, dr_a, gm_a
+
+    return _eval_patch(arr)
 
 
 def probe_video_sharpness_metrics(
@@ -693,14 +757,22 @@ def resolve_pre_downscale_dims(
             return ew, eh, True, f"Thu nhỏ 50% ({in_w}x{in_h} -> {ew}x{eh}) để co gọn viền mờ trước khi AI tái tạo"
         return in_w, in_h, False, ""
 
-    # Auto mode: inspect optical sharpness when container short side >= 460p (catches Fake-480p as well as Fake-720p/1080p/2K/4K)
-    if in_short >= 460 and metrics_probe_fn is not None:
+    # Auto mode: inspect optical sharpness when container short side >= 340p
+    # (catches blurry Fake-360p/480p as well as Fake-720p/1080p/2K/4K and re-compressed soft sources)
+    if in_short >= 340 and metrics_probe_fn is not None:
         hf_ratio, descale_ratio, g_mean = metrics_probe_fn()
-        if in_short < 540:
-            is_fake_hd = g_mean >= 1.5 and descale_ratio < 0.55 and hf_ratio < 0.76
+        if in_short < 460:
+            is_fake_hd = g_mean >= 1.5 and descale_ratio < 0.55 and hf_ratio < 0.74
+        elif in_short < 540:
+            is_fake_hd = g_mean >= 1.5 and (
+                (descale_ratio < 0.55 and hf_ratio < 0.78)
+                or (hf_ratio < 0.65 and descale_ratio < 0.60)
+            )
         else:
             is_fake_hd = g_mean >= 1.5 and (
-                descale_ratio < 0.585 or (hf_ratio < 0.80 and descale_ratio < 0.61)
+                descale_ratio < 0.585
+                or (hf_ratio < 0.80 and descale_ratio < 0.615)
+                or (hf_ratio < 0.68 and descale_ratio < 0.645)
             )
         if is_fake_hd:
             if in_short >= 1800:
@@ -1113,26 +1185,42 @@ def choose_auto_model(
 
     if scale_needed >= 2.6:
         # `4xNomos8kSC` (18.5M Swin-Conv-UNet) is ideal for single still photos (`est_frames == 1`),
-        # whereas for video (`est_frames != 1`) `realesr-general-x4v3` (pure shift-equivariant CNN)
-        # avoids window-attention temporal shimmer and runs 35-50x faster (~40 FPS on T4).
+        # whereas for video (`est_frames != 1`):
+        # - Blurry / Fake-HD restored / heavily compressed sources use `4xNomosUni_span_multijpg`
+        #   (fast ~40 FPS shift-equivariant SPAN 4x trained on `down_up` + multi-kernel resize + JPEG Q40)
+        #   so details are reconstructed crisply instead of getting smoothed out by Compact WDN denoise.
+        # - Clean low-res clips or ultra-long T4 jobs use `realesr-general-x4v3` with gentle denoise.
         if est_frames == 1:
             return (
                 "4xNomos8kSC",
                 default_dn,
                 f"Ảnh tĩnh cần phóng lớn {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng mạng 4x Swin-UNet chi tiết cao",
             )
-        if is_restoration or (0 < bpp < 0.045):
-            auto_dn = max(default_dn, 0.60 if (0 < bpp < 0.045) else 0.55)
-        elif 0 < bpp < 0.075:
-            auto_dn = 0.55
-        elif is_optically_soft:
-            auto_dn = 0.50
-        else:
-            auto_dn = 0.35
+        is_ultra_long_slow_gpu = bool(not fast_gpu and frames > 90000)
+        if not is_ultra_long_slow_gpu:
+            if is_restoration:
+                return (
+                    "4xNomosUni_span_multijpg",
+                    default_dn,
+                    f"Khôi phục nguồn mờ / HD giả phóng {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng SPAN 4x MultiJPG chuyên khử bệt & tái tạo nét căng",
+                )
+            if 0 < bpp < 0.065:
+                return (
+                    "4xNomosUni_span_multijpg",
+                    default_dn,
+                    f"Phát hiện bitrate thấp / nén mạnh (BPP hiệu dụng={bpp:.3f}) phóng {scale_needed:.1f}x → dùng SPAN 4x MultiJPG khử ô vuông & tái tạo nét",
+                )
+            if is_optically_soft:
+                return (
+                    "4xNomosUni_span_multijpg",
+                    default_dn,
+                    f"Phát hiện nguồn mờ / viền mềm (HF={sharpness_metrics[0]:.2f}) phóng {scale_needed:.1f}x → dùng SPAN 4x MultiJPG tái tạo viền sắc nét",
+                )
+        auto_dn = 0.45 if (0 < bpp < 0.075) else 0.35
         return (
             "realesr-general-x4v3",
             auto_dn,
-            f"Cần phóng lớn {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng Compact 4x tốc độ cao + khử nhiễu thích ứng (denoise={auto_dn:.2f})",
+            f"Cần phóng lớn {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng Compact 4x tốc độ cao + khử nhiễu nhẹ (denoise={auto_dn:.2f})",
         )
 
     if not fast_gpu and (frames > 90000 or (in_w * in_h >= 1920 * 1000 and frames > 18000)):
@@ -1220,6 +1308,82 @@ def rgb_to_yuv420p_bt709(sr: Any) -> Any:
     return torch.cat([y.reshape(b, -1), u.reshape(b, -1), v.reshape(b, -1)], dim=1)
 
 
+def compute_deblur_assist_strength(
+    *,
+    did_pre_downscale: bool = False,
+    sharpness_metrics: tuple[float, float, float] | None = None,
+    explicit_strength: float | None = None,
+) -> float:
+    """
+    Compute adaptive pre-SR luma deblur conditioning strength `[0.0 .. 1.0]`.
+    - Clean sharp inputs (`not did_pre_downscale` and `hf_ratio >= 0.86`) return `0.0` (100% untouched).
+    - Fake-HD restored or optically soft inputs return `0.20 .. 0.48` so 2-4px blur ramps condense
+      into crisp slopes instead of triggering DoF bokeh preservation inside SPAN / ESRGAN.
+    """
+    if explicit_strength is not None and explicit_strength >= 0.0:
+        return round(max(0.0, min(1.0, float(explicit_strength))), 3)
+
+    hf_val: float | None = None
+    if sharpness_metrics is not None and len(sharpness_metrics) >= 3 and sharpness_metrics[2] >= 1.5:
+        hf_val = float(sharpness_metrics[0])
+
+    if did_pre_downscale:
+        if hf_val is not None and hf_val < 0.58:
+            return 0.48
+        return 0.36
+
+    if hf_val is not None and hf_val < 0.86:
+        t = min(1.0, max(0.0, (0.86 - hf_val) / 0.31))
+        return round(0.20 + 0.28 * t, 3)
+
+    return 0.0
+
+
+def apply_joint_deblur_conditioning(
+    x: Any,
+    strength: float,
+    noise_gate: float = 0.010,
+) -> Any:
+    """
+    Halo-free, noise-gated luma shock/deblur conditioning prior for Joint Restoration + SR.
+    Uses a two-pass separable 3x3 binomial blur (`5x5` effective receptive field) to capture wide
+    2-4px blur ramps, soft-coring (`noise_gate`) to ignore flat-area codec mosquito noise, and
+    tight 3x3 morphological `[min, max]` clamping to guarantee zero overshoot / ringing halos.
+    """
+    if strength <= 1e-4 or getattr(x, "ndim", 0) != 4 or x.shape[1] < 3:
+        return x
+    _, _, h, w = x.shape
+    if h < 4 or w < 4:
+        return x
+
+    import torch
+    import torch.nn.functional as F
+
+    orig_dtype = x.dtype
+    work = x.float() if orig_dtype == torch.bfloat16 else x
+
+    y = work[:, 0:1] * 0.2126 + work[:, 1:2] * 0.7152 + work[:, 2:3] * 0.0722
+
+    p1 = F.pad(y, (1, 1, 1, 1), mode="replicate")
+    bx1 = p1[:, :, :, :-2] * 0.25 + p1[:, :, :, 1:-1] * 0.5 + p1[:, :, :, 2:] * 0.25
+    b1 = bx1[:, :, :-2, :] * 0.25 + bx1[:, :, 1:-1, :] * 0.5 + bx1[:, :, 2:, :] * 0.25
+
+    p2 = F.pad(b1, (1, 1, 1, 1), mode="replicate")
+    bx2 = p2[:, :, :, :-2] * 0.25 + p2[:, :, :, 1:-1] * 0.5 + p2[:, :, :, 2:] * 0.25
+    b2 = bx2[:, :, :-2, :] * 0.25 + bx2[:, :, 1:-1, :] * 0.5 + bx2[:, :, 2:, :] * 0.25
+
+    y_blur = b1 * 0.35 + b2 * 0.65
+    diff = y - y_blur
+    gated = torch.sign(diff) * F.relu(diff.abs() - float(noise_gate))
+
+    y_max = F.max_pool2d(y, kernel_size=3, stride=1, padding=1)
+    y_min = -F.max_pool2d(-y, kernel_size=3, stride=1, padding=1)
+    gain = float(strength) * 2.2
+    y_restored = (y + gated * gain).clamp(y_min, y_max)
+    out = (work + (y_restored - y)).clamp(0.0, 1.0)
+    return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
+
+
 def resize_sr_gpu(sr: Any, out_h: int, out_w: int) -> Any:
     import torch.nn.functional as F
 
@@ -1268,24 +1432,40 @@ def nvdec_available(video_path: Path) -> bool:
     return res.returncode == 0
 
 
-def nvdec_scale_cuda_available(video_path: Path, target_w: int, target_h: int) -> bool:
-    """Verify full GPU VRAM decode + `scale_cuda` resize on 1 frame of `video_path` (catches rotation/10-bit/missing filter)."""
+def resolve_scale_cuda_filter(video_path: Path, target_w: int, target_h: int) -> str | None:
+    """
+    Verify GPU VRAM decode + `scale_cuda` resize on 1 frame of `video_path` and return the optimal
+    filter chain (preferring `interp_algo=lanczos` for crisp Fake-HD edge condensation, falling back
+    to default `scale_cuda` if the installed FFmpeg build lacks `interp_algo`).
+    """
     ensure_nvidia_lib_paths()
     expected = target_w * target_h * 3
-    test_cmd = [
-        "ffmpeg", "-v", "error",
-        "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-        "-i", str(video_path),
-        "-vf", f"scale_cuda={target_w}:{target_h}:format=nv12,hwdownload,format=nv12",
-        "-frames:v", "1",
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "pipe:1",
-    ]
-    try:
-        res = subprocess.run(test_cmd, capture_output=True, timeout=8, env=os.environ.copy())
-        return res.returncode == 0 and len(res.stdout) == expected
-    except Exception:
-        return False
+    candidates = (
+        f"scale_cuda={target_w}:{target_h}:interp_algo=lanczos:format=nv12,hwdownload,format=nv12",
+        f"scale_cuda={target_w}:{target_h}:format=nv12,hwdownload,format=nv12",
+    )
+    for vf_expr in candidates:
+        test_cmd = [
+            "ffmpeg", "-v", "error",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+            "-i", str(video_path),
+            "-vf", vf_expr,
+            "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "pipe:1",
+        ]
+        try:
+            res = subprocess.run(test_cmd, capture_output=True, timeout=8, env=os.environ.copy())
+            if res.returncode == 0 and len(res.stdout) == expected:
+                return vf_expr
+        except Exception:
+            continue
+    return None
+
+
+def nvdec_scale_cuda_available(video_path: Path, target_w: int, target_h: int) -> bool:
+    """Verify full GPU VRAM decode + `scale_cuda` resize on 1 frame of `video_path` (catches rotation/10-bit/missing filter)."""
+    return resolve_scale_cuda_filter(video_path, target_w, target_h) is not None
 
 
 def nvenc_available(codec_name: str = "h264_nvenc") -> bool:
@@ -2171,8 +2351,11 @@ def process_single_video(
     eff_denoise = denoise_strength
     auto_reason = None
     norm_preset = normalize_model_preset_key(model_preset)
+    pre_mode_low = str(pre_downscale_mode or "").strip().lower()
+    want_optical_probe = norm_preset == "auto" or not pre_mode_low.startswith(("off", "none", "tắt"))
+    raw_sharpness = _get_sharpness_once() if want_optical_probe else cached_sharpness
     if norm_preset == "auto":
-        src_sharpness = None if did_pre_downscale else _get_sharpness_once()
+        src_sharpness = None if did_pre_downscale else raw_sharpness
         selected_model, eff_denoise, auto_reason = choose_auto_model(
             in_w,
             in_h,
@@ -2188,6 +2371,15 @@ def process_single_video(
             log_fn(f"[MODEL] Auto chọn {selected_model} | {auto_reason}")
     else:
         selected_model = norm_preset
+
+    deblur_assist_strength = compute_deblur_assist_strength(
+        did_pre_downscale=did_pre_downscale,
+        sharpness_metrics=raw_sharpness,
+    )
+    if deblur_assist_strength > 0.0:
+        log_fn(
+            f"[RESTORE] Bật khử mờ cạnh không viền halo (Joint Deblur Prior={deblur_assist_strength:.2f}) trước khi qua {selected_model}"
+        )
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_filename = build_upscaled_video_name(cur_input.name)
@@ -2383,7 +2575,12 @@ def process_single_video(
             x = x.contiguous(memory_format=torch.channels_last)
         elif is_tpu:
             x = x.contiguous()
-        return x.to(dtype=model_dtype).div_(255.0)
+        x = x.to(dtype=model_dtype).div_(255.0)
+        if deblur_assist_strength > 0.0:
+            x = apply_joint_deblur_conditioning(x, deblur_assist_strength)
+            if use_channels_last:
+                x = x.contiguous(memory_format=torch.channels_last)
+        return x
 
     def _calibrate_vram_batch(target_pct: int, user_b: int) -> int:
         if not has_cuda:
@@ -2566,7 +2763,12 @@ def process_single_video(
             working_input = cur_input
 
     use_nvdec = has_cuda and nvdec_available(working_input)
-    use_scale_cuda = bool(use_nvdec and did_pre_downscale and nvdec_scale_cuda_available(working_input, in_w, in_h))
+    scale_cuda_vf = (
+        resolve_scale_cuda_filter(working_input, in_w, in_h)
+        if (use_nvdec and did_pre_downscale and nvdec_scale_cuda_available(working_input, in_w, in_h))
+        else None
+    )
+    use_scale_cuda = bool(scale_cuda_vf)
     exceeds_h264_nvenc_max = max(out_w, out_h) > 4096
     want_hevc = ("hevc_nvenc" in encoder_choice) or exceeds_h264_nvenc_max
     if has_cuda and want_hevc and nvenc_available("hevc_nvenc"):
@@ -2778,12 +2980,12 @@ def process_single_video(
             out_free_q.put(slot_out)
 
         vf_fps_expr = f"fps={fps_str}" if seg_time_args_in else f"fps={fps_str}:start_time=0"
-        if use_scale_cuda:
+        if use_scale_cuda and scale_cuda_vf:
             hwaccel_in = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-            vf_in_expr = f"scale_cuda={in_w}:{in_h}:format=nv12,hwdownload,format=nv12,{vf_fps_expr}"
+            vf_in_expr = f"{scale_cuda_vf},{vf_fps_expr}"
         else:
             hwaccel_in = ["-hwaccel", "cuda"] if use_nvdec else ["-threads", str(dec_threads)]
-            vf_in_expr = f"{vf_fps_expr},scale={in_w}:{in_h}:flags=area" if did_pre_downscale else vf_fps_expr
+            vf_in_expr = f"{vf_fps_expr},scale={in_w}:{in_h}:flags=lanczos+accurate_rnd" if did_pre_downscale else vf_fps_expr
 
         frames_cap_args = ["-frames:v", str(seg_frames_cap)] if (seg_frames_cap is not None and seg_frames_cap > 0) else []
         audio_sync_opts = [] if seg_audio_args_in else ["-af", "aresample=async=1:first_pts=0"]
@@ -3697,8 +3899,8 @@ def process_single_image(
 
     if did_pre_downscale:
         log_fn(f"[RESTORE] {cur_input.name} | {restore_reason}")
-        box_resample = getattr(getattr(PILImage, "Resampling", PILImage), "BOX", PILImage.BILINEAR)
-        work_img = work_img.resize((eff_in_w, eff_in_h), resample=box_resample)
+        lanczos_resample = getattr(getattr(PILImage, "Resampling", PILImage), "LANCZOS", PILImage.BICUBIC)
+        work_img = work_img.resize((eff_in_w, eff_in_h), resample=lanczos_resample)
         in_w, in_h = eff_in_w, eff_in_h
     disp_in_res = f"{orig_in_w}x{orig_in_h} -> {in_w}x{in_h}" if did_pre_downscale else f"{in_w}x{in_h}"
 
@@ -3723,6 +3925,12 @@ def process_single_image(
     est_bpp = (file_size * 8.0) / max(1, in_w * in_h * 12)
     eff_denoise = denoise_strength
     norm_preset = normalize_model_preset_key(model_preset)
+    pre_mode_low_img = str(pre_downscale_mode or "").strip().lower()
+    raw_img_sharpness = (
+        _probe_img_metrics()
+        if (norm_preset == "auto" or not pre_mode_low_img.startswith(("off", "none", "tắt")))
+        else cached_img_sharpness
+    )
     if norm_preset == "auto":
         selected_model, eff_denoise, _ = choose_auto_model(
             in_w,
@@ -3733,10 +3941,15 @@ def process_single_image(
             gpu_name_str,
             denoise_strength,
             is_restoration=did_pre_downscale,
-            sharpness_metrics=None if did_pre_downscale else _probe_img_metrics(),
+            sharpness_metrics=None if did_pre_downscale else raw_img_sharpness,
         )
     else:
         selected_model = norm_preset
+
+    img_deblur_strength = compute_deblur_assist_strength(
+        did_pre_downscale=did_pre_downscale,
+        sharpness_metrics=raw_img_sharpness,
+    )
 
     if is_tpu and tpu_rt is not None:
         model = _get_cached_tpu_model(
@@ -3790,6 +4003,8 @@ def process_single_image(
                     f"[XLA] Biên dịch đồ thị TPU ({'BF16+XLA' if use_bf16 else 'FP32+XLA'}) cho xử lý ảnh theo ô tĩnh 512x512..."
                 )
             inp_cpu = torch.from_numpy(rgb_arr).permute(2, 0, 1).unsqueeze(0).to(dtype=model_dtype).div_(255.0)
+            if img_deblur_strength > 0.0:
+                inp_cpu = apply_joint_deblur_conditioning(inp_cpu, img_deblur_strength)
             sr = infer_tiled_single(
                 model,
                 inp_cpu,
@@ -3812,6 +4027,8 @@ def process_single_image(
                 )
         else:
             inp = torch.from_numpy(rgb_arr).to(device=device).permute(2, 0, 1).unsqueeze(0).to(dtype=model_dtype).div_(255.0)
+            if img_deblur_strength > 0.0:
+                inp = apply_joint_deblur_conditioning(inp, img_deblur_strength)
             use_tiled = (in_w * in_h > 1280 * 1280) or not has_cuda
             try:
                 if use_tiled:
