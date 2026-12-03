@@ -226,6 +226,11 @@ async def _relay_loop(manager: JobManager) -> None:
                                 job.preview_action = act_str
                                 job.preview_event.set()
                                 continue
+                            if act_str == "sync_credentials":
+                                from .providers.pikpak import apply_live_credentials_sync
+                                sync_body = payload_obj if payload_obj else msg
+                                apply_live_credentials_sync(job, sync_body)
+                                continue
                             if act_str == "retry_upload":
                                 inc_target = (
                                     msg.get("target")
@@ -299,6 +304,7 @@ class _JobProgressDelta:
         "targetProvider",
         "targetAccountId",
         "upscaleProgress",
+        "authRefreshRequest",
     )
 
     def __init__(self) -> None:

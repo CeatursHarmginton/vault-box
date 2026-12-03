@@ -7,6 +7,8 @@ import hmac
 import json
 import mimetypes
 import time
+import uuid
+import weakref
 import xml.etree.ElementTree as ET
 from email.utils import formatdate
 from pathlib import Path
@@ -113,9 +115,136 @@ def _partition_share_item_chunks(items: list[dict[str, Any]]) -> list[list[str]]
 
 def _token(c: dict[str, Any]) -> tuple[str, str]:
     if c.get("encoded_token"):
-        data = json.loads(base64.b64decode(str(c["encoded_token"])).decode())
-        return str(data.get("access_token") or ""), str(data.get("refresh_token") or "")
+        try:
+            data = json.loads(base64.b64decode(str(c["encoded_token"])).decode())
+            at = str(data.get("access_token") or c.get("access_token") or c.get("token") or "")
+            rt = str(data.get("refresh_token") or c.get("refresh_token") or "")
+            if at or rt:
+                return at, rt
+        except Exception:
+            pass
     return str(c.get("access_token") or c.get("token") or ""), str(c.get("refresh_token") or "")
+
+
+def _jwt_claims(access_token: str) -> dict[str, Any]:
+    parts = str(access_token or "").strip().split(".")
+    if len(parts) != 3 or not parts[1]:
+        return {}
+    try:
+        padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+_LIVE_PIKPAK_TOKENS: dict[str, dict[str, str]] = {}
+_LIVE_TOKEN_SEQ: dict[str, int] = {}
+_ACTIVE_PIKPAK_JOBS: dict[int, weakref.ReferenceType[JobState]] = {}
+
+
+def _track_pikpak_job(job: JobState | None) -> None:
+    if job is None:
+        return
+    jid = id(job)
+    if jid not in _ACTIVE_PIKPAK_JOBS:
+        try:
+            _ACTIVE_PIKPAK_JOBS[jid] = weakref.ref(job, lambda _r, k=jid: _ACTIVE_PIKPAK_JOBS.pop(k, None))
+        except TypeError:
+            pass
+
+
+def _iter_active_pikpak_jobs() -> list[JobState]:
+    out: list[JobState] = []
+    for k, ref_obj in list(_ACTIVE_PIKPAK_JOBS.items()):
+        j = ref_obj()
+        if j is None:
+            _ACTIVE_PIKPAK_JOBS.pop(k, None)
+        else:
+            out.append(j)
+    return out
+
+
+def _stable_pikpak_identity(c: dict[str, Any] | None, access_token: str = "", user_id: str = "", device_id: str = "") -> str:
+    d = c if isinstance(c, dict) else {}
+    claims = _jwt_claims(access_token) if access_token else {}
+    acc_id = str(d.get("account_id") or d.get("accountId") or "").strip()
+    if acc_id:
+        return f"acc:{acc_id}"
+    uid = str(user_id or d.get("user_id") or d.get("sub") or claims.get("sub") or "").strip()
+    if uid:
+        return f"uid:{uid}"
+    dev = str(device_id or d.get("device_id") or d.get("deviceid") or "").strip()
+    if dev:
+        return f"dev:{dev}"
+    return ""
+
+
+def sync_pikpak_live_credentials(creds: dict[str, Any] | None) -> bool:
+    if not isinstance(creds, dict):
+        return False
+    at, rt = _token(creds)
+    if not at:
+        return False
+    ident = _stable_pikpak_identity(creds, access_token=at)
+    if not ident:
+        return False
+    claims = _jwt_claims(at)
+    prev = _LIVE_PIKPAK_TOKENS.get(ident) or {}
+    entry = {
+        "access_token": at,
+        "refresh_token": rt or str(prev.get("refresh_token") or ""),
+        "user_id": str(creds.get("user_id") or creds.get("sub") or claims.get("sub") or prev.get("user_id") or ""),
+        "aud": str(creds.get("aud") or claims.get("aud") or prev.get("aud") or ""),
+        "device_id": str(creds.get("device_id") or creds.get("deviceid") or prev.get("device_id") or ""),
+    }
+    changed = entry.get("access_token") != prev.get("access_token") or entry.get("refresh_token") != prev.get("refresh_token")
+    _LIVE_PIKPAK_TOKENS[ident] = entry
+    if changed:
+        _LIVE_TOKEN_SEQ[ident] = _LIVE_TOKEN_SEQ.get(ident, 0) + 1
+    return changed
+
+
+def apply_live_credentials_sync(job: JobState | None, payload: dict[str, Any] | None) -> bool:
+    if job is None or not isinstance(payload, dict):
+        return False
+    provider = str(payload.get("provider") or "").strip().lower()
+    account_id = str(payload.get("accountId") or payload.get("account_id") or "").strip()
+    creds = payload.get("credentials") if isinstance(payload.get("credentials"), dict) else None
+    if not creds:
+        return False
+    updated = False
+    if isinstance(getattr(job, "payload", None), dict):
+        for sec_name in ("source", "target"):
+            sec = job.payload.get(sec_name)
+            if not isinstance(sec, dict):
+                continue
+            sec_prov = str(sec.get("provider") or "").strip().lower()
+            sec_acc = str(sec.get("accountId") or sec.get("account_id") or "").strip()
+            if (not provider or sec_prov == provider or (sec_name == "source" and provider == "pikpak" and isinstance(sec.get("relayConfig"), dict))) and (not account_id or sec_acc == account_id):
+                if isinstance(sec.get("credentials"), dict):
+                    sec["credentials"].update(creds)
+                else:
+                    sec["credentials"] = dict(creds)
+                updated = True
+            relay_cfg = sec.get("relayConfig")
+            if provider == "pikpak" and isinstance(relay_cfg, dict) and str(relay_cfg.get("source_account_id") or "").strip() == account_id:
+                if isinstance(relay_cfg.get("source_credentials"), dict):
+                    relay_cfg["source_credentials"].update(creds)
+                else:
+                    relay_cfg["source_credentials"] = dict(creds)
+                updated = True
+    if provider == "pikpak" or creds.get("encoded_token"):
+        if sync_pikpak_live_credentials({**creds, **({"account_id": account_id} if account_id else {})}):
+            updated = True
+    req = getattr(job, "auth_refresh_request", None)
+    if isinstance(req, dict) and (not account_id or str(req.get("accountId") or "") == account_id):
+        job.auth_refresh_request = None
+        job.updated_at = time.time()
+    if updated:
+        label = str(creds.get("label") or account_id or provider or "account")
+        job.log(f"[Auth-Sync] Đã tự động cập nhật token mới từ App cho tài khoản {label}")
+    return updated
 
 def _captcha_sign(device_id: str, ts: str) -> str:
     sign = CLIENT_ID + CLIENT_VERSION + PACKAGE + device_id + ts
@@ -174,14 +303,43 @@ class PikPakSession:
     def __init__(self, c: dict[str, Any]) -> None:
         self.credentials = c
         self.access_token, self.refresh_token = _token(c)
+        claims = _jwt_claims(self.access_token)
+        self.user_id = str(c.get("user_id") or c.get("sub") or claims.get("sub") or "")
         self.device_id = str(c.get("device_id") or c.get("deviceid") or hashlib.md5(self.access_token.encode()).hexdigest())
-        self.user_id = str(c.get("user_id") or c.get("sub") or "")
+        self.aud = str(c.get("aud") or claims.get("aud") or "")
+        self._ident = _stable_pikpak_identity(c, access_token=self.access_token, user_id=self.user_id, device_id=self.device_id)
+        if self._ident:
+            live = _LIVE_PIKPAK_TOKENS.get(self._ident)
+            if live and live.get("access_token") and live.get("access_token") != self.access_token:
+                # Adopt newer token if the live token has a strictly later JWT exp (or current token has no exp)
+                cur_exp = int(claims.get("exp") or 0)
+                live_exp = int(_jwt_claims(live["access_token"]).get("exp") or 0)
+                if live_exp >= cur_exp:
+                    self.access_token = live["access_token"]
+                    if live.get("refresh_token"):
+                        self.refresh_token = live["refresh_token"]
+                    if live.get("user_id"):
+                        self.user_id = live["user_id"]
+                    if live.get("aud"):
+                        self.aud = live["aud"]
+                    self._persist_tokens_to_credentials(push_live=False)
         self.captcha = ""
 
     def account_key(self) -> str:
         c = self.credentials if isinstance(self.credentials, dict) else {}
-        raw = str(c.get("account_id") or c.get("accountId") or self.user_id or self.refresh_token or self.device_id or "")
+        raw = str(c.get("account_id") or c.get("accountId") or self.user_id or self.device_id or self.refresh_token or "")
         return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16] if raw else str(id(self.credentials))
+
+    def _is_web_session(self) -> bool:
+        c = self.credentials if isinstance(self.credentials, dict) else {}
+        src = str(c.get("source") or "").lower()
+        return (
+            str(self.device_id).startswith("wdi")
+            or self.aud == WEB_CLIENT_ID
+            or "web" in src
+            or "browser" in src
+            or "export" in src
+        )
 
     def headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         if not self.access_token:
@@ -201,42 +359,46 @@ class PikPakSession:
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
 
-    def _persist_tokens_to_credentials(self) -> None:
-        if not isinstance(self.credentials, dict):
-            return
-        self.credentials["access_token"] = self.access_token
-        if self.refresh_token:
-            self.credentials["refresh_token"] = self.refresh_token
-        if self.user_id:
-            self.credentials["user_id"] = self.user_id
-        if self.access_token and self.refresh_token:
-            self.credentials["encoded_token"] = base64.b64encode(
-                json.dumps({"access_token": self.access_token, "refresh_token": self.refresh_token}).encode("utf-8")
-            ).decode("ascii")
-
-    async def refresh(self) -> bool:
-        if not self.refresh_token:
-            return False
-        locks = _loop_store("pikpak:refresh_locks")
-        failed_tok = self.access_token
-        async with dict_lock(locks, self.refresh_token):
-            if isinstance(self.credentials, dict):
-                cur_access, cur_refresh = _token(self.credentials)
-                if cur_access and cur_access != failed_tok:
-                    self.access_token = cur_access
-                    if cur_refresh:
-                        self.refresh_token = cur_refresh
-                    return True
-            body: dict[str, Any] = {
-                "client_id": WEB_CLIENT_ID if str(self.device_id).startswith("wdi") else CLIENT_ID,
+    def _persist_tokens_to_credentials(self, *, push_live: bool = True) -> None:
+        if isinstance(self.credentials, dict):
+            self.credentials["access_token"] = self.access_token
+            if self.refresh_token:
+                self.credentials["refresh_token"] = self.refresh_token
+            if self.user_id:
+                self.credentials["user_id"] = self.user_id
+            if self.aud:
+                self.credentials["aud"] = self.aud
+            if self.access_token and self.refresh_token:
+                self.credentials["encoded_token"] = base64.b64encode(
+                    json.dumps({"access_token": self.access_token, "refresh_token": self.refresh_token}).encode("utf-8")
+                ).decode("ascii")
+        if push_live and self._ident and self.access_token:
+            sync_pikpak_live_credentials({
+                **(self.credentials if isinstance(self.credentials, dict) else {}),
+                "access_token": self.access_token,
                 "refresh_token": self.refresh_token,
-                "grant_type": "refresh_token",
-            }
-            if not str(self.device_id).startswith("wdi"):
-                body["client_secret"] = CLIENT_SECRET
+                "user_id": self.user_id,
+                "aud": self.aud,
+                "device_id": self.device_id,
+            })
+
+    async def _password_signin(self) -> bool:
+        if not isinstance(self.credentials, dict):
+            return False
+        username = str(self.credentials.get("login_username") or self.credentials.get("username") or self.credentials.get("email") or "").strip()
+        password = str(self.credentials.get("password") or "").strip()
+        if not username or not password:
+            return False
+        try:
             resp = await self._api_client().post(
-                f"{USER}/v1/auth/token",
-                json=body,
+                f"{USER}/v1/auth/signin",
+                json={
+                    "client_id": CLIENT_ID,
+                    "client_secret": CLIENT_SECRET,
+                    "username": username,
+                    "password": password,
+                    "device_id": self.device_id,
+                },
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
                 timeout=20.0,
             )
@@ -249,8 +411,132 @@ class PikPakSession:
             self.refresh_token = str(data.get("refresh_token") or self.refresh_token)
             if data.get("sub") or data.get("user_id"):
                 self.user_id = str(data.get("sub") or data.get("user_id"))
+            self.aud = str(_jwt_claims(self.access_token).get("aud") or CLIENT_ID)
             self._persist_tokens_to_credentials()
             return True
+        except Exception:
+            return False
+
+    async def _await_desktop_token_sync(self, failed_tok: str) -> bool:
+        c = self.credentials if isinstance(self.credentials, dict) else {}
+        if str(c.get("source") or "") == "vaultbox_server_relay":
+            return False
+        acc_id = str(c.get("account_id") or c.get("accountId") or "").strip()
+        if not acc_id or not self._ident:
+            return False
+        matching_jobs = [
+            j for j in _iter_active_pikpak_jobs()
+            if str(getattr(j, "status", "")).lower() not in {"completed", "failed", "cancelled"}
+        ]
+        if not matching_jobs:
+            return False
+        start_seq = _LIVE_TOKEN_SEQ.get(self._ident, 0)
+        nonce = uuid.uuid4().hex[:12]
+        req_obj = {"provider": "pikpak", "accountId": acc_id, "nonce": nonce, "ts": time.time()}
+        for j in matching_jobs:
+            j.auth_refresh_request = req_obj
+            j.updated_at = time.time()
+        try:
+            for _ in range(75):
+                await asyncio.sleep(0.2)
+                live = _LIVE_PIKPAK_TOKENS.get(self._ident)
+                if live and live.get("access_token") and live["access_token"] != failed_tok:
+                    self.access_token = live["access_token"]
+                    if live.get("refresh_token"):
+                        self.refresh_token = live["refresh_token"]
+                    if live.get("user_id"):
+                        self.user_id = live["user_id"]
+                    if live.get("aud"):
+                        self.aud = live["aud"]
+                    self._persist_tokens_to_credentials(push_live=False)
+                    return True
+                if _LIVE_TOKEN_SEQ.get(self._ident, 0) > start_seq and isinstance(self.credentials, dict):
+                    cur_at, cur_rt = _token(self.credentials)
+                    if cur_at and cur_at != failed_tok:
+                        self.access_token = cur_at
+                        if cur_rt:
+                            self.refresh_token = cur_rt
+                        return True
+        finally:
+            for j in matching_jobs:
+                if isinstance(getattr(j, "auth_refresh_request", None), dict) and j.auth_refresh_request.get("nonce") == nonce:
+                    j.auth_refresh_request = None
+                    j.updated_at = time.time()
+        return False
+
+    async def refresh(self) -> bool:
+        locks = _loop_store("pikpak:refresh_locks")
+        lock_key = self._ident or self.refresh_token or self.account_key()
+        failed_tok = self.access_token
+        async with dict_lock(locks, lock_key):
+            if self._ident:
+                live = _LIVE_PIKPAK_TOKENS.get(self._ident)
+                if live and live.get("access_token") and live["access_token"] != failed_tok:
+                    self.access_token = live["access_token"]
+                    if live.get("refresh_token"):
+                        self.refresh_token = live["refresh_token"]
+                    if live.get("user_id"):
+                        self.user_id = live["user_id"]
+                    self._persist_tokens_to_credentials(push_live=False)
+                    return True
+            if isinstance(self.credentials, dict):
+                cur_access, cur_refresh = _token(self.credentials)
+                if cur_access and cur_access != failed_tok:
+                    self.access_token = cur_access
+                    if cur_refresh:
+                        self.refresh_token = cur_refresh
+                    self._persist_tokens_to_credentials()
+                    return True
+            if self.refresh_token:
+                prefer_web = self._is_web_session()
+                variants = [
+                    (WEB_CLIENT_ID, None, True),
+                    (CLIENT_ID, CLIENT_SECRET, False),
+                ] if prefer_web else [
+                    (CLIENT_ID, CLIENT_SECRET, False),
+                    (WEB_CLIENT_ID, None, True),
+                ]
+                for cid, csec, is_web_variant in variants:
+                    body: dict[str, Any] = {
+                        "client_id": cid,
+                        "refresh_token": self.refresh_token,
+                        "grant_type": "refresh_token",
+                    }
+                    if csec:
+                        body["client_secret"] = csec
+                    req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                    if is_web_variant:
+                        req_headers.update({
+                            "Origin": "https://mypikpak.com",
+                            "Referer": "https://mypikpak.com/",
+                            "X-Device-Id": self.device_id,
+                        })
+                    try:
+                        resp = await self._api_client().post(
+                            f"{USER}/v1/auth/token",
+                            json=body,
+                            headers=req_headers,
+                            timeout=20.0,
+                        )
+                    except Exception:
+                        continue
+                    if resp.status_code >= 400:
+                        continue
+                    data = resp.json() if resp.text else {}
+                    if not data.get("access_token"):
+                        continue
+                    self.access_token = str(data["access_token"])
+                    self.refresh_token = str(data.get("refresh_token") or self.refresh_token)
+                    if data.get("sub") or data.get("user_id"):
+                        self.user_id = str(data.get("sub") or data.get("user_id"))
+                    self.aud = str(_jwt_claims(self.access_token).get("aud") or cid)
+                    self._persist_tokens_to_credentials()
+                    return True
+            if await self._password_signin():
+                return True
+            if await self._await_desktop_token_sync(failed_tok):
+                return True
+            return False
 
     async def req(self, method: str, url: str, **kw: Any) -> dict[str, Any]:
         extra_headers = kw.pop("headers", None)
@@ -927,6 +1213,7 @@ class PikPakProvider(BaseProvider):
         raise last_exc or ProviderFailure("DOWNLOAD_FAILED", f"PikPak relay exhausted retries for {file_name}")
 
     async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
+        _track_pikpak_job(progress)
         fid = str(file_ref.get("id") or "")
         if not fid:
             raise ProviderFailure("SOURCE_FILE_NOT_FOUND", "PikPak file id missing")
@@ -1127,6 +1414,7 @@ class PikPakProvider(BaseProvider):
         raise ProviderFailure("UPLOAD_FAILED", "PikPak delete verification failed")
 
     async def upload_file(self, credentials: dict[str, Any], local_path: Path, target_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+        _track_pikpak_job(progress)
         s = PikPakSession(credentials)
         name = Path(target_ref.get("relative_path") or local_path.name).name
         parent_id = await self._ensure_relative_parent(s, str(target_ref.get("id") or target_ref.get("path") or ""), str(target_ref.get("relative_path") or name))
@@ -1657,6 +1945,7 @@ def _get_or_create_relay_coordinator(progress: JobState) -> _PikPakRollingRelayC
 
 
 def register_pikpak_relay_candidates(progress: JobState | None, items: list[dict[str, Any]] | None) -> None:
+    _track_pikpak_job(progress)
     if progress is None or not items or not isinstance(getattr(progress, "payload", None), dict):
         return
     source = progress.payload.get("source") or {}

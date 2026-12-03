@@ -319,6 +319,11 @@ async def transfer_confirm(job_id: str, payload: dict[str, Any]) -> dict[str, An
             opts = raw_opts.get("options") if isinstance(raw_opts.get("options"), dict) else raw_opts
             job.update_options(opts)
         return {"ok": True, "jobId": job_id, "action": action, "options": (job.payload or {}).get("options") or {}, "job": job.view()}
+    if action == "sync_credentials":
+        from .providers.pikpak import apply_live_credentials_sync
+        sync_body = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
+        synced = apply_live_credentials_sync(job, sync_body)
+        return {"ok": True, "jobId": job_id, "action": action, "synced": synced}
     if action in PREVIEW_CONFIRM_ACTIONS:
         inc_opts = payload.get("options") if isinstance(payload.get("options"), dict) else None
         if isinstance(inc_opts, dict) and inc_opts:

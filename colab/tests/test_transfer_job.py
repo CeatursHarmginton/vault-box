@@ -8234,6 +8234,92 @@ def test_pikpak_micro_batch_failure_switches_to_single_relay_before_direct_sourc
     assert direct_source_used == []
 
 
+def test_pikpak_rotated_refresh_token_recovers_via_desktop_live_sync(monkeypatch):
+    from src.providers.pikpak import (
+        PikPakSession,
+        WEB_CLIENT_ID,
+        _LIVE_PIKPAK_TOKENS,
+        _track_pikpak_job,
+        apply_live_credentials_sync,
+    )
+
+    _LIVE_PIKPAK_TOKENS.clear()
+    seen_client_ids: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeApiClient:
+        async def post(self, url, json=None, **kwargs):
+            seen_client_ids.append(str((json or {}).get("client_id") or ""))
+            # Simulate PikPak rejecting stale single-use refresh_token rotated earlier by Desktop App
+            return FakeResp(400, {"error": "invalid_grant", "error_description": "refresh token revoked"})
+
+        async def request(self, method, url, headers=None, **kwargs):
+            auth = str((headers or {}).get("Authorization") or "")
+            if "DESKTOP_FRESH_AT" in auth:
+                return FakeResp(200, {"ok": True, "files": []})
+            return FakeResp(401, {"error": "unauthenticated"})
+
+    monkeypatch.setattr(PikPakSession, "_api_client", staticmethod(lambda: FakeApiClient()))
+
+    job = JobState("pp-live-token-sync", {
+        "source": {
+            "provider": "pikpak",
+            "accountId": "0e54be42aaf0a2f0",
+            "credentials": {
+                "account_id": "0e54be42aaf0a2f0",
+                "access_token": "STALE_AT_FROM_START",
+                "refresh_token": "STALE_RT_ROTATED_BY_DESKTOP",
+                "aud": WEB_CLIENT_ID,
+                "source": "direct browser login",
+            },
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+    _track_pikpak_job(job)
+
+    async def _simulate_desktop_push():
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            req = job.view().get("authRefreshRequest")
+            if isinstance(req, dict) and req.get("accountId") == "0e54be42aaf0a2f0":
+                apply_live_credentials_sync(job, {
+                    "provider": "pikpak",
+                    "accountId": "0e54be42aaf0a2f0",
+                    "credentials": {
+                        "account_id": "0e54be42aaf0a2f0",
+                        "access_token": "DESKTOP_FRESH_AT",
+                        "refresh_token": "DESKTOP_FRESH_RT",
+                        "aud": WEB_CLIENT_ID,
+                    },
+                })
+                return True
+        return False
+
+    async def _run():
+        pusher = asyncio.create_task(_simulate_desktop_push())
+        s = PikPakSession(job.payload["source"]["credentials"])
+        res = await s.req("GET", "https://api-drive.mypikpak.com/drive/v1/about")
+        pushed = await pusher
+        assert pushed is True
+        assert res == {"ok": True, "files": []}
+        assert job.view().get("authRefreshRequest") is None
+        # Web aud tried WEB_CLIENT_ID first, then fallback CLIENT_ID, before seamlessly pulling from Desktop!
+        assert seen_client_ids[0] == WEB_CLIENT_ID
+        assert len(seen_client_ids) == 2
+
+    asyncio.run(_run())
+    _LIVE_PIKPAK_TOKENS.clear()
+
+
 
 
 

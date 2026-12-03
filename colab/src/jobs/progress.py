@@ -67,6 +67,7 @@ class JobState:
     failed_files: list[dict[str, Any]] = field(default_factory=list)
     item_timings: dict[str, dict[str, Any]] = field(default_factory=dict)
     upscale_progress: dict[str, Any] = field(default_factory=dict)
+    auth_refresh_request: dict[str, Any] | None = None
     _last_item_end_time: float | None = field(default=None, compare=False, hash=False)
 
     def __post_init__(self) -> None:
@@ -537,6 +538,7 @@ class JobState:
                 for k, v in list(self.item_timings.items())
             },
             "upscaleProgress": dict(self.upscale_progress) if isinstance(self.upscale_progress, dict) else {},
+            "authRefreshRequest": dict(self.auth_refresh_request) if isinstance(self.auth_refresh_request, dict) else None,
             "confirmAction": self.confirm_action,
             # Source item list, so the app can rebuild the per-item queue view after a
             # restart or when it reconnects to a job it did not start itself.
