@@ -8464,6 +8464,192 @@ def test_auto_skip_record_uploaded_does_not_skip_case_variant_in_same_run(tmp_pa
     assert job.files_skipped == 0
 
 
+def test_pikpak_relay_does_not_permanently_ban_on_transient_internal_error(tmp_path, monkeypatch):
+    """Transient PikPak 'Internal service error' rotates within the file without banning the relay for later files."""
+    from src.providers.pikpak import PikPakProvider, PikPakSession
+    from src.providers.base import ProviderFailure
+
+    prov = PikPakProvider()
+    job = JobState("pp-transient-err", {
+        "source": {
+            "provider": "pikpak",
+            "credentials": {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+            "relayConfig": {
+                "enabled": True,
+                "mode": "vaultbox_server",
+                "api_base_url": "https://relay.example",
+                "credentials": {"access_token": "LIC", "device_id": "d1"},
+            },
+            "items": [{"id": "f1", "name": "f1.mp4", "size": 1000}],
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+
+    attempts = []
+
+    async def fake_share(self, s, fid):
+        return "share1", ""
+
+    async def fake_acquire(self, relay_cfg, file_id, file_size, share_id, pass_code, attempt_idx=0):
+        excluded = set(relay_cfg.get("_exclude_account_ids") or [])
+        chosen = "acc_ok" if "acc_transient" in excluded else "acc_transient"
+        attempts.append((attempt_idx, chosen, sorted(excluded)))
+        sess = PikPakSession({"access_token": "AT", "refresh_token": "RT", "device_id": "dev"})
+        sess.relay_account_id = chosen
+        return sess, chosen
+
+    async def fake_restore(self, relay_s, share_id, pass_code, fid, progress, *, timeout=90.0):
+        if getattr(relay_s, "relay_account_id", "") == "acc_transient":
+            raise ProviderFailure("DOWNLOAD_FAILED", "Internal service error, please try again later")
+        return "rf_1"
+
+    async def fake_file_info(self, s, fid):
+        return {"id": fid, "name": "f1.mp4", "size": 1000, "links": {"application/octet-stream": {"url": "https://cdn.example/f1.mp4"}}}
+
+    async def fake_dl(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"ok")
+        return dest
+
+    async def fake_cleanup(self, relay_s, ids):
+        return True
+
+    monkeypatch.setattr(PikPakProvider, "_create_share", fake_share)
+    monkeypatch.setattr(PikPakProvider, "_acquire_relay_session", fake_acquire)
+    monkeypatch.setattr(PikPakProvider, "_restore_to_relay", fake_restore)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_dl)
+    monkeypatch.setattr(PikPakProvider, "_cleanup_relay_files", fake_cleanup)
+    monkeypatch.setattr(PikPakProvider, "_has_custom_single_relay_hooks", lambda self: False)
+
+    out = asyncio.run(prov._download_via_relay(
+        {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+        {"id": "f1", "name": "f1.mp4", "size": 1000},
+        tmp_path,
+        job,
+        job.payload["source"]["relayConfig"],
+    ))
+    assert out.read_bytes() == b"ok"
+    assert attempts[0][1] == "acc_transient"
+    assert attempts[1][1] == "acc_ok"
+    assert "acc_transient" in attempts[1][2]
+    assert "acc_transient" not in (getattr(job, "_excluded_pikpak_relay_ids", None) or set())
+
+
+def test_pikpak_relay_stops_loop_on_server_no_space_409(tmp_path, monkeypatch):
+    """When single-file relay gets 409 relay_no_account_with_enough_space and no leases are active, do not loop 5x."""
+    import pytest
+    from src.providers.pikpak import PikPakProvider
+    from src.providers.base import ProviderFailure
+
+    prov = PikPakProvider()
+    job = JobState("pp-no-space-409", {
+        "source": {
+            "provider": "pikpak",
+            "credentials": {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+            "relayConfig": {
+                "enabled": True,
+                "mode": "vaultbox_server",
+                "api_base_url": "https://relay.example",
+                "credentials": {"access_token": "LIC", "device_id": "d1"},
+            },
+            "items": [{"id": "f1", "name": "huge.mp4", "size": 7_000_000_000}],
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+
+    calls = 0
+
+    async def fake_share(self, s, fid):
+        return "share1", ""
+
+    async def fail_no_space(self, relay_cfg, file_id, file_size, share_id, pass_code, attempt_idx=0):
+        nonlocal calls
+        calls += 1
+        raise ProviderFailure(
+            "DOWNLOAD_FAILED",
+            "No pikpak relay account has enough free space for this item.",
+            {"error_code": "relay_no_account_with_enough_space", "status_code": 409},
+        )
+
+    monkeypatch.setattr(PikPakProvider, "_create_share", fake_share)
+    monkeypatch.setattr(PikPakProvider, "_acquire_relay_session", fail_no_space)
+    monkeypatch.setattr(PikPakProvider, "_has_custom_single_relay_hooks", lambda self: False)
+
+    with pytest.raises(ProviderFailure, match="No pikpak relay account"):
+        asyncio.run(prov._download_via_relay(
+            {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+            {"id": "f1", "name": "huge.mp4", "size": 7_000_000_000},
+            tmp_path,
+            job,
+            job.payload["source"]["relayConfig"],
+        ))
+    assert calls == 1
+
+
+def test_pikpak_rolling_coordinator_flushes_large_delete_immediately_and_syncs_quota(monkeypatch):
+    """Large downloaded files (>= 512 MB) flush batchDelete immediately and report live relay quota on bucket finish."""
+    from src.providers.pikpak import PikPakProvider, _PikPakRollingRelayCoordinator, _RelayBucketLease, _StagedRelayEntry, PikPakSession
+
+    prov = PikPakProvider()
+    coord = _PikPakRollingRelayCoordinator()
+    relay_cfg = {
+        "enabled": True,
+        "mode": "vaultbox_server",
+        "api_base_url": "https://relay.example",
+        "cleanup_after_download": True,
+        "credentials": {"access_token": "LIC", "device_id": "d1"},
+    }
+    deletes = []
+    quota_calls = []
+
+    async def fake_cleanup(self, relay_s, ids):
+        deletes.append(list(ids))
+        return True
+
+    async def fake_probe(self, relay_s, acc_id):
+        return {"relay_account_id": acc_id, "storage_used_bytes": 123, "storage_limit_bytes": 6_442_450_944}
+
+    async def fake_release(self, relay_cfg, *, task_ids=None, reservation_ids=None, partial_releases=None, account_reports=None):
+        quota_calls.append({
+            "task_ids": list(task_ids or []),
+            "reservation_ids": list(reservation_ids or []),
+            "partial_releases": list(partial_releases or []),
+            "account_reports": list(account_reports or []),
+        })
+
+    monkeypatch.setattr(PikPakProvider, "_cleanup_relay_files", fake_cleanup)
+    monkeypatch.setattr(PikPakProvider, "_probe_relay_quota", fake_probe)
+    monkeypatch.setattr(PikPakProvider, "_release_server_quota", fake_release)
+
+    sess = PikPakSession({"access_token": "R_AT", "refresh_token": "R_RT", "device_id": "d_r"})
+    lease = _RelayBucketLease(
+        relay_session=sess,
+        relay_label="Storage 1",
+        relay_account_id="acc_1",
+        task_id="task_1",
+        reservation_id="res_1",
+        cleanup_after_download=True,
+        active_source_fids={"f1", "f2"},
+        source_names_by_fid={"f1": "a.mp4", "f2": "b.mp4"},
+    )
+    coord._leases.append(lease)
+    coord._staged["f1"] = _StagedRelayEntry(source_fid="f1", relay_fid="rf1", relay_session=sess, relay_label="Storage 1", lease=lease, relay_account_id="acc_1", file_size=700_000_000)
+    coord._staged["f2"] = _StagedRelayEntry(source_fid="f2", relay_fid="rf2", relay_session=sess, relay_label="Storage 1", lease=lease, relay_account_id="acc_1", file_size=700_000_000)
+
+    async def _run():
+        await coord.release_entry(prov, "f1", relay_cfg)
+        await coord.release_entry(prov, "f2", relay_cfg)
+
+    asyncio.run(_run())
+    assert deletes == [["rf1"], ["rf2"]]
+    assert quota_calls[0]["partial_releases"] == [{"task_id": "task_1", "reservation_id": "res_1", "released_bytes": 700_000_000}]
+    assert quota_calls[1]["task_ids"] == ["task_1"]
+    assert quota_calls[1]["account_reports"] == [{"relay_account_id": "acc_1", "storage_used_bytes": 123, "storage_limit_bytes": 6_442_450_944}]
+
+
 
 
 

@@ -24,6 +24,66 @@ from ..jobs.progress import JobState
 RELAY_MICRO_BATCH_MAX_FILES = 32
 RELAY_MICRO_BATCH_MAX_BYTES = 3 * 1024 * 1024 * 1024
 RELAY_DELETE_FLUSH_THRESHOLD = 8
+RELAY_DELETE_FLUSH_BYTES = 512 * 1024 * 1024
+
+
+def _is_transient_pikpak_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
+    status = int(details.get("status") or details.get("status_code") or 0)
+    if status in {429, 500, 502, 503, 504}:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "internal service error",
+            "try again later",
+            "too many requests",
+            "rate limit",
+            "temporarily",
+            "timeout",
+            "timed out",
+        )
+    )
+
+
+def _is_quota_or_space_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
+    err_code = str(details.get("error_code") or "").lower()
+    if any(k in err_code for k in ("space", "quota", "storage", "exceeded")):
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "enough free space",
+            "enough space",
+            "do not fit any pikpak",
+            "space_not_enough",
+            "not enough space",
+            "storage_exceeded",
+            "quota exceeded",
+            "insufficient storage",
+            "file_space_not_enough",
+        )
+    )
+
+
+def _is_account_fatal_relay_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    code = str(getattr(exc, "code", "") or "").upper()
+    if code == "INVALID_PROVIDER_CREDENTIALS":
+        return True
+    details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
+    if details.get("pikpak_throttled"):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in ("auth_expired", "invalid refresh token", "unauthenticated", "disabled", "captcha_required"))
 
 
 def _fmt_exc(exc: BaseException) -> str:
@@ -710,16 +770,21 @@ class PikPakProvider(BaseProvider):
         url = f"{API}{path}"
         last: Exception | None = None
         for action in ("", f"{method.upper()}:{url}", f"{method.upper()}:{path}"):
-            try:
-                if action:
-                    s.captcha = await s.captcha_init(action)
-                return await s.req(method, url, **kw)
-            except ProviderFailure as exc:
-                last = exc
-                if exc.code == "INVALID_PROVIDER_CREDENTIALS":
-                    raise
-            finally:
-                s.captcha = ""
+            for transient_try in range(2):
+                try:
+                    if action:
+                        s.captcha = await s.captcha_init(action)
+                    return await s.req(method, url, **kw)
+                except ProviderFailure as exc:
+                    last = exc
+                    if exc.code == "INVALID_PROVIDER_CREDENTIALS":
+                        raise
+                    if transient_try == 0 and _is_transient_pikpak_error(exc):
+                        await asyncio.sleep(0.8)
+                        continue
+                    break
+                finally:
+                    s.captcha = ""
         raise last or ProviderFailure("DOWNLOAD_FAILED", f"PikPak {path} failed")
 
     async def _create_share(self, s: PikPakSession, file_id: str) -> tuple[str, str]:
@@ -762,18 +827,90 @@ class PikPakProvider(BaseProvider):
         }
         return api_base, headers
 
+    async def _probe_relay_quota(self, relay_s: PikPakSession, relay_account_id: str) -> dict[str, Any] | None:
+        clean_id = str(relay_account_id or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        if not clean_id:
+            return None
+        try:
+            about = await relay_s.req("GET", f"{API}/drive/v1/about")
+            quota = about.get("quota") if isinstance(about.get("quota"), dict) else about
+            used = max(0, int(quota.get("usage") or quota.get("used") or 0))
+            limit = max(0, int(quota.get("limit") or quota.get("total") or 0))
+            if limit <= 0:
+                return None
+            return {
+                "relay_account_id": clean_id,
+                "storage_used_bytes": used,
+                "storage_limit_bytes": limit,
+            }
+        except Exception:
+            return None
+
+    async def _cleanup_relay_files(self, relay_s: PikPakSession, ids: list[str]) -> bool:
+        clean_ids = [str(x).strip() for x in (ids or []) if str(x or "").strip()]
+        if not clean_ids:
+            return True
+        for attempt in range(2):
+            try:
+                await self._batch(relay_s, "batchDelete", clean_ids)
+                return True
+            except Exception:
+                if attempt == 0:
+                    await asyncio.sleep(0.4)
+        return False
+
+    def _supports_extended_quota_sync(self) -> bool:
+        try:
+            import inspect
+
+            sig = inspect.signature(self._release_server_quota)
+            params = sig.parameters
+            return "account_reports" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except Exception:
+            return False
+
+    async def _sync_server_quota(
+        self,
+        relay_cfg: dict[str, Any],
+        *,
+        task_ids: list[str] | None = None,
+        reservation_ids: list[str] | None = None,
+        partial_releases: list[dict[str, Any]] | None = None,
+        account_reports: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if self._supports_extended_quota_sync():
+            await self._release_server_quota(
+                relay_cfg,
+                task_ids=task_ids,
+                reservation_ids=reservation_ids,
+                partial_releases=partial_releases,
+                account_reports=account_reports,
+            )
+        elif task_ids or reservation_ids:
+            await self._release_server_quota(
+                relay_cfg,
+                task_ids=task_ids,
+                reservation_ids=reservation_ids,
+            )
+
     async def _release_server_quota(
         self,
         relay_cfg: dict[str, Any],
         *,
         task_ids: list[str] | None = None,
         reservation_ids: list[str] | None = None,
+        partial_releases: list[dict[str, Any]] | None = None,
+        account_reports: list[dict[str, Any]] | None = None,
     ) -> None:
         if str(relay_cfg.get("mode") or "").lower() != "vaultbox_server":
             return
         t_ids = [str(x).strip() for x in (task_ids or []) if str(x or "").strip()]
         r_ids = [str(x).strip() for x in (reservation_ids or []) if str(x or "").strip()]
-        if not t_ids and not r_ids:
+        p_rels = [dict(x) for x in (partial_releases or []) if isinstance(x, dict)]
+        a_reps = [dict(x) for x in (account_reports or []) if isinstance(x, dict) and x.get("relay_account_id")]
+        if not t_ids and not r_ids and not p_rels and not a_reps:
             return
         try:
             api_base, headers = self._relay_server_headers(relay_cfg)
@@ -782,10 +919,15 @@ class PikPakProvider(BaseProvider):
                 timeout=httpx.Timeout(15.0, connect=5.0),
                 follow_redirects=True,
             )
+            payload: dict[str, Any] = {"task_ids": t_ids, "reservation_ids": r_ids}
+            if p_rels:
+                payload["partial_releases"] = p_rels
+            if a_reps:
+                payload["account_reports"] = a_reps
             await client.post(
                 f"{api_base}/api/pikpak-relay/quota/release",
                 headers=headers,
-                json={"task_ids": t_ids, "reservation_ids": r_ids},
+                json=payload,
             )
         except Exception:
             pass
@@ -926,7 +1068,12 @@ class PikPakProvider(BaseProvider):
             )
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400 or not data.get("ok"):
-                raise ProviderFailure("DOWNLOAD_FAILED", str(data.get("message") or data.get("reason") or data.get("error") or f"HTTP {resp.status_code}"))
+                err_code = str(data.get("error") or data.get("code") or "")
+                raise ProviderFailure(
+                    "DOWNLOAD_FAILED",
+                    str(data.get("message") or data.get("reason") or err_code or f"HTTP {resp.status_code}"),
+                    {"error_code": err_code, "status_code": resp.status_code},
+                )
             client_relay = data.get("client_relay") if isinstance(data.get("client_relay"), dict) else {}
             session_dict = client_relay.get("session") if isinstance(client_relay.get("session"), dict) else {}
             if not session_dict:
@@ -1114,9 +1261,18 @@ class PikPakProvider(BaseProvider):
         excluded.add(clean)
 
     @staticmethod
-    def _with_excluded_relays(progress: JobState | None, relay_cfg: dict[str, Any]) -> dict[str, Any]:
-        excluded = getattr(progress, "_excluded_pikpak_relay_ids", None) if progress is not None else None
-        if not isinstance(excluded, set) or not excluded:
+    def _with_excluded_relays(
+        progress: JobState | None,
+        relay_cfg: dict[str, Any],
+        extra: set[str] | list[str] | None = None,
+    ) -> dict[str, Any]:
+        excluded = set(getattr(progress, "_excluded_pikpak_relay_ids", None) or ()) if progress is not None else set()
+        if extra:
+            for raw in extra:
+                clean = str(raw or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+                if clean:
+                    excluded.add(clean)
+        if not excluded:
             return relay_cfg
         return {**relay_cfg, "_exclude_account_ids": sorted(excluded)}
 
@@ -1190,9 +1346,11 @@ class PikPakProvider(BaseProvider):
         src_session = PikPakSession(credentials)
         share_id, pass_code = await self._create_share(src_session, fid)
         last_exc: Exception | None = None
+        local_excluded: set[str] = set()
+        waited_for_space = False
         max_rotations = 5
         for rot_idx in range(max_rotations):
-            eff_cfg = self._with_excluded_relays(progress, relay_cfg)
+            eff_cfg = self._with_excluded_relays(progress, relay_cfg, extra=local_excluded)
             relay_session: PikPakSession | None = None
             relay_label = "Relay"
             relay_acc_id = ""
@@ -1209,6 +1367,7 @@ class PikPakProvider(BaseProvider):
                 dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
                 if self._all_urls_rate_limited(urls) and relay_acc_id and rot_idx < max_rotations - 1:
                     self._record_excluded_relay(progress, relay_acc_id)
+                    local_excluded.add(relay_acc_id)
                     progress.log(f"[PikPak-Relay] Tài khoản {relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay tiếp theo ({rot_idx + 1}/{max_rotations - 1})...")
                     continue
                 progress.set(step="downloading", current_file=dest.name)
@@ -1218,8 +1377,24 @@ class PikPakProvider(BaseProvider):
                 if exc.__class__.__name__ == "JobCancelled":
                     raise
                 last_exc = exc
+                err_code = str(((exc.details or {}) if isinstance(getattr(exc, "details", None), dict) else {}).get("error_code") or "").lower()
+                is_pool_no_space = err_code in {"relay_no_account_with_enough_space", "relay_unavailable", "relay_quota_unavailable"} and not relay_acc_id
+                if is_pool_no_space:
+                    if not waited_for_space and not self._has_custom_single_relay_hooks():
+                        coord = _get_or_create_relay_coordinator(progress)
+                        if coord._has_active_leases():
+                            waited_for_space = True
+                            await coord.wait_for_space_release(self, relay_cfg, timeout=15.0)
+                            continue
+                    raise
                 if relay_acc_id:
-                    self._record_excluded_relay(progress, relay_acc_id)
+                    local_excluded.add(relay_acc_id)
+                    if _is_account_fatal_relay_error(exc):
+                        self._record_excluded_relay(progress, relay_acc_id)
+                    elif _is_quota_or_space_error(exc) and relay_session is not None:
+                        report = await self._probe_relay_quota(relay_session, relay_acc_id)
+                        if report:
+                            await self._sync_server_quota(relay_cfg, account_reports=[report])
                 if dest is not None:
                     self._clean_partial_dest(dest)
                 if rot_idx < max_rotations - 1:
@@ -1230,10 +1405,7 @@ class PikPakProvider(BaseProvider):
                 raise
             finally:
                 if relay_session is not None and relay_fid and relay_cfg.get("cleanup_after_download", True):
-                    try:
-                        await self._batch(relay_session, "batchDelete", [relay_fid])
-                    except Exception:
-                        pass
+                    await self._cleanup_relay_files(relay_session, [relay_fid])
         raise last_exc or ProviderFailure("DOWNLOAD_FAILED", f"PikPak relay exhausted retries for {file_name}")
 
     async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
@@ -1546,6 +1718,7 @@ class _RelayBucketLease:
         *,
         relay_session: PikPakSession,
         relay_label: str,
+        relay_account_id: str = "",
         task_id: str,
         reservation_id: str,
         cleanup_after_download: bool,
@@ -1554,12 +1727,14 @@ class _RelayBucketLease:
     ) -> None:
         self.relay_session = relay_session
         self.relay_label = relay_label
+        self.relay_account_id = relay_account_id
         self.task_id = task_id
         self.reservation_id = reservation_id
         self.cleanup_after_download = cleanup_after_download
         self.active_source_fids = set(active_source_fids)
         self.source_names_by_fid = dict(source_names_by_fid or {})
         self.pending_delete_fids: list[str] = []
+        self.pending_delete_bytes: int = 0
         self.pending_delete_names: set[str] = set()
         self.quota_released = False
 
@@ -1574,6 +1749,7 @@ class _StagedRelayEntry:
         relay_label: str,
         lease: _RelayBucketLease,
         relay_account_id: str = "",
+        file_size: int = 0,
     ) -> None:
         self.source_fid = source_fid
         self.relay_fid = relay_fid
@@ -1581,6 +1757,7 @@ class _StagedRelayEntry:
         self.relay_label = relay_label
         self.lease = lease
         self.relay_account_id = relay_account_id
+        self.file_size = max(0, int(file_size or 0))
 
 
 class _PikPakRollingRelayCoordinator:
@@ -1722,6 +1899,7 @@ class _PikPakRollingRelayCoordinator:
                     continue
                 ids = list(lease.pending_delete_fids)
                 lease.pending_delete_fids.clear()
+                lease.pending_delete_bytes = 0
                 lease.pending_delete_names.clear()
                 release_q = not lease.active_source_fids and not lease.quota_released
                 if release_q:
@@ -1729,17 +1907,29 @@ class _PikPakRollingRelayCoordinator:
                 to_delete.append((lease, ids, release_q))
         for lease, ids, release_q in to_delete:
             if lease.cleanup_after_download and ids:
-                try:
-                    await provider._batch(lease.relay_session, "batchDelete", ids)
-                except Exception:
-                    pass
+                await provider._cleanup_relay_files(lease.relay_session, ids)
             if release_q:
-                await provider._release_server_quota(
+                report = (
+                    await provider._probe_relay_quota(lease.relay_session, lease.relay_account_id)
+                    if (lease.relay_account_id and provider._supports_extended_quota_sync())
+                    else None
+                )
+                await provider._sync_server_quota(
                     relay_cfg,
                     task_ids=[lease.task_id] if lease.task_id else None,
                     reservation_ids=[lease.reservation_id] if lease.reservation_id else None,
+                    account_reports=[report] if report else None,
                 )
             freed_event.set()
+
+    async def wait_for_space_release(self, provider: PikPakProvider, relay_cfg: dict[str, Any], *, timeout: float = 15.0) -> None:
+        _, _, freed_event = self._ensure_sync_primitives()
+        freed_event.clear()
+        await self._flush_pending_deletes_only(provider, relay_cfg)
+        try:
+            await asyncio.wait_for(freed_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
 
     async def acquire_entry(
         self,
@@ -1753,6 +1943,7 @@ class _PikPakRollingRelayCoordinator:
     ) -> _StagedRelayEntry:
         lock, _, freed_event = self._ensure_sync_primitives()
         target_norm = _norm_relay_name(file_name or fid)
+        local_excluded: set[str] = set()
         for attempt in range(3):
             wait_for_space = False
             async with lock:
@@ -1767,7 +1958,7 @@ class _PikPakRollingRelayCoordinator:
                     batch_items = self._select_micro_batch_candidates(fid, file_size, file_name)
                     src_session = PikPakSession(credentials)
                     await provider._ensure_batch_item_sizes(src_session, batch_items)
-                    live_cfg = provider._with_excluded_relays(progress, relay_cfg)
+                    live_cfg = provider._with_excluded_relays(progress, relay_cfg, extra=local_excluded)
                     try:
                         plan = await provider._plan_relay_micro_batch(live_cfg, batch_items, round_idx=self._batch_round)
                     except ProviderFailure as exc:
@@ -1783,6 +1974,11 @@ class _PikPakRollingRelayCoordinator:
                     staged_now = 0
                     staged_bytes = 0
                     buckets = plan.get("batches") or []
+                    unassigned_ids = {
+                        str(u.get("file_id") or u.get("source_item_key") or "").strip()
+                        for u in (plan.get("unassigned_items") or [])
+                        if isinstance(u, dict)
+                    }
                     by_id = {str(it["id"]): it for it in batch_items}
 
                     async def _stage_one_bucket(bucket: dict[str, Any]) -> tuple[dict[str, str], PikPakSession | None, str, str, str, str]:
@@ -1807,21 +2003,27 @@ class _PikPakRollingRelayCoordinator:
                             r_acc_id = str(client_relay.get("relay_account_id") or (bucket.get("relay") or {}).get("relay_account_id") or "")
                         t_id = str(bucket.get("task_id") or "")
                         res_id = str(bucket.get("reservation_id") or "")
+                        stage_exc: Exception | None = None
                         try:
                             mapping = await provider._share_and_restore_items(src_session, r_session, b_items, progress)
                         except Exception as b_exc:
                             if b_exc.__class__.__name__ == "JobCancelled":
                                 raise
-                            if r_acc_id:
-                                provider._record_excluded_relay(progress, r_acc_id)
+                            stage_exc = b_exc
                             mapping = {}
                         if not mapping:
+                            report = None
                             if r_acc_id:
-                                provider._record_excluded_relay(progress, r_acc_id)
-                            await provider._release_server_quota(
+                                local_excluded.add(r_acc_id)
+                                if _is_account_fatal_relay_error(stage_exc):
+                                    provider._record_excluded_relay(progress, r_acc_id)
+                                elif _is_quota_or_space_error(stage_exc):
+                                    report = await provider._probe_relay_quota(r_session, r_acc_id)
+                            await provider._sync_server_quota(
                                 relay_cfg,
                                 task_ids=[t_id] if t_id else None,
                                 reservation_ids=[res_id] if res_id else None,
+                                account_reports=[report] if report else None,
                             )
                             return {}, None, "", "", "", ""
                         return mapping, r_session, r_label, r_acc_id, t_id, res_id
@@ -1839,6 +2041,7 @@ class _PikPakRollingRelayCoordinator:
                         lease = _RelayBucketLease(
                             relay_session=relay_session,
                             relay_label=relay_label,
+                            relay_account_id=relay_account_id,
                             task_id=task_id,
                             reservation_id=reservation_id,
                             cleanup_after_download=cleanup_on,
@@ -1847,6 +2050,7 @@ class _PikPakRollingRelayCoordinator:
                         )
                         self._leases.append(lease)
                         for src_fid, relay_fid in mapping.items():
+                            item_sz = max(0, int((by_id.get(src_fid) or {}).get("size") or 0))
                             self._staged[src_fid] = _StagedRelayEntry(
                                 source_fid=src_fid,
                                 relay_fid=relay_fid,
@@ -1854,9 +2058,10 @@ class _PikPakRollingRelayCoordinator:
                                 relay_label=relay_label,
                                 lease=lease,
                                 relay_account_id=relay_account_id,
+                                file_size=item_sz,
                             )
                             staged_now += 1
-                            staged_bytes += max(0, int((by_id.get(src_fid) or {}).get("size") or 0))
+                            staged_bytes += item_sz
                     if staged_now:
                         self._pending_order = [k for k in self._pending_order if k not in self._staged and k not in self._consumed]
                         progress.log(
@@ -1865,9 +2070,14 @@ class _PikPakRollingRelayCoordinator:
                         )
                     if fid in self._staged:
                         return self._staged[fid]
-                    # If target bucket failed (e.g., bad/captcha relay account excluded), retry immediately on next attempt!
+                    if fid in unassigned_ids and not self._has_active_leases():
+                        raise ProviderFailure(
+                            "DOWNLOAD_FAILED",
+                            f"Some files do not fit any PikPak relay account ({file_name}).",
+                            {"error_code": "relay_no_account_with_enough_space"},
+                        )
                     if attempt < 2:
-                        if self._has_active_leases() and not getattr(progress, "_excluded_pikpak_relay_ids", None):
+                        if self._has_active_leases() and not local_excluded:
                             freed_event.clear()
                             wait_for_space = True
                         else:
@@ -1886,7 +2096,9 @@ class _PikPakRollingRelayCoordinator:
         _, lease_lock, freed_event = self._ensure_sync_primitives()
         ids_to_delete: list[str] = []
         should_release_quota = False
+        released_bytes = 0
         lease: _RelayBucketLease | None = None
+        released_norm = ""
         async with lease_lock:
             entry = self._staged.pop(fid, None)
             self._consumed.add(fid)
@@ -1894,33 +2106,53 @@ class _PikPakRollingRelayCoordinator:
             if entry is None:
                 return
             lease = entry.lease
+            released_bytes = int(entry.file_size or 0)
             lease.active_source_fids.discard(fid)
             released_norm = lease.source_names_by_fid.pop(fid, "")
             if lease.cleanup_after_download and entry.relay_fid:
                 lease.pending_delete_fids.append(entry.relay_fid)
+                lease.pending_delete_bytes += released_bytes
                 if released_norm:
                     lease.pending_delete_names.add(released_norm)
-            if len(lease.pending_delete_fids) >= RELAY_DELETE_FLUSH_THRESHOLD or not lease.active_source_fids:
+            if (
+                len(lease.pending_delete_fids) >= RELAY_DELETE_FLUSH_THRESHOLD
+                or lease.pending_delete_bytes >= RELAY_DELETE_FLUSH_BYTES
+                or not lease.active_source_fids
+            ):
                 ids_to_delete = list(lease.pending_delete_fids)
                 lease.pending_delete_fids.clear()
+                lease.pending_delete_bytes = 0
                 lease.pending_delete_names.clear()
             if not lease.active_source_fids and not lease.quota_released:
                 lease.quota_released = True
                 should_release_quota = True
 
         if lease is not None and ids_to_delete and lease.cleanup_after_download:
-            try:
-                await provider._batch(lease.relay_session, "batchDelete", ids_to_delete)
-            except Exception:
-                pass
+            await provider._cleanup_relay_files(lease.relay_session, ids_to_delete)
             freed_event.set()
         elif released_norm:
             freed_event.set()
         if lease is not None and should_release_quota:
-            await provider._release_server_quota(
+            report = (
+                await provider._probe_relay_quota(lease.relay_session, lease.relay_account_id)
+                if (lease.relay_account_id and provider._supports_extended_quota_sync())
+                else None
+            )
+            await provider._sync_server_quota(
                 relay_cfg,
                 task_ids=[lease.task_id] if lease.task_id else None,
                 reservation_ids=[lease.reservation_id] if lease.reservation_id else None,
+                account_reports=[report] if report else None,
+            )
+            freed_event.set()
+        elif lease is not None and released_bytes > 0 and (lease.task_id or lease.reservation_id) and provider._supports_extended_quota_sync():
+            await provider._sync_server_quota(
+                relay_cfg,
+                partial_releases=[{
+                    "task_id": lease.task_id,
+                    "reservation_id": lease.reservation_id,
+                    "released_bytes": released_bytes,
+                }],
             )
             freed_event.set()
 
@@ -1938,6 +2170,7 @@ class _PikPakRollingRelayCoordinator:
             for lease in self._leases:
                 ids = list(lease.pending_delete_fids)
                 lease.pending_delete_fids.clear()
+                lease.pending_delete_bytes = 0
                 lease.pending_delete_names.clear()
                 lease.source_names_by_fid.clear()
                 release_q = not lease.quota_released
@@ -1947,15 +2180,18 @@ class _PikPakRollingRelayCoordinator:
                     actions.append((lease, ids, release_q))
         for lease, ids, release_q in actions:
             if lease.cleanup_after_download and ids:
-                try:
-                    await provider._batch(lease.relay_session, "batchDelete", ids)
-                except Exception:
-                    pass
+                await provider._cleanup_relay_files(lease.relay_session, ids)
             if release_q:
-                await provider._release_server_quota(
+                report = (
+                    await provider._probe_relay_quota(lease.relay_session, lease.relay_account_id)
+                    if (lease.relay_account_id and provider._supports_extended_quota_sync())
+                    else None
+                )
+                await provider._sync_server_quota(
                     relay_cfg,
                     task_ids=[lease.task_id] if lease.task_id else None,
                     reservation_ids=[lease.reservation_id] if lease.reservation_id else None,
+                    account_reports=[report] if report else None,
                 )
         freed_event.set()
 
