@@ -1214,8 +1214,13 @@ class LinksProvider(BaseProvider):
         thread_count = max(1, min(thread_count, 64))
         for one in urls:
             out_name = name or safe_name(unquote(Path(urlparse(one).path).name) or "download")
+            eff_threads = (
+                min(thread_count, 4 if ("x_limited=1" in one or "x_limited%3D1" in one) else 6)
+                if self._is_pikpak_cdn_url(one)
+                else thread_count
+            )
             try:
-                progress.log(f"Starting browser-compatible download ({thread_count} threads): {out_name}")
+                progress.log(f"Starting browser-compatible download ({eff_threads} threads): {out_name}")
                 if use_parallel:
                     try:
                         downloaded = [await self._download_parallel_ranges(
@@ -1224,7 +1229,7 @@ class LinksProvider(BaseProvider):
                             progress,
                             headers=self._http_headers(headers, cookies=cookies),
                             proxy=proxy,
-                            num_connections=thread_count,
+                            num_connections=eff_threads,
                         )]
                     except Exception as range_exc:
                         if isinstance(range_exc, ProviderFailure) and self._is_ip_bound_token_error(range_exc.message):
@@ -1274,8 +1279,9 @@ class LinksProvider(BaseProvider):
         thread_count = int(options.get("download_threads") or options.get("threads_per_item") or options.get("downloadThreads") or DOWNLOAD_THREADS)
         thread_count = max(1, min(thread_count, 64))
         is_pikpak_dl = bool(urls) and any(self._is_pikpak_cdn_url(u) for u in urls)
-        max_conn = min(thread_count, 8 if is_pikpak_dl else 16)
-        split_conn = min(thread_count, 16) if is_pikpak_dl else thread_count
+        is_pikpak_limited = is_pikpak_dl and all(("x_limited=1" in u or "x_limited%3D1" in u) for u in urls)
+        max_conn = min(thread_count, 4 if is_pikpak_limited else (8 if is_pikpak_dl else 16))
+        split_conn = min(thread_count, 4 if is_pikpak_limited else 16) if is_pikpak_dl else thread_count
 
         cmd = [
             "aria2c", 
@@ -1291,7 +1297,7 @@ class LinksProvider(BaseProvider):
             "--retry-wait=2",
             "--uri-selector=adaptive",
         ]
-        if is_pikpak_dl:
+        if is_pikpak_dl and not is_pikpak_limited:
             # Cut off stalled/throttled PikPak Free-tier sockets (<128 KB/s) instead of hanging at 5-50 KB/s
             cmd.extend([
                 "--lowest-speed-limit=128K",
@@ -7036,7 +7042,8 @@ class LinksProvider(BaseProvider):
         else:
             opt = (progress.payload or {}).get("options", {}) if hasattr(progress, "payload") else {}
             tc = int(opt.get("download_threads") or opt.get("threads_per_item") or opt.get("downloadThreads") or DOWNLOAD_THREADS)
-            progress.log(f"Downloading via aria2c ({tc} threads)...")
+            eff_tc = min(tc, 16) if (urls and any(self._is_pikpak_cdn_url(u) for u in urls)) else tc
+            progress.log(f"Downloading via aria2c ({eff_tc} threads)...")
             try:
                 try:
                     if proxy or cookies:

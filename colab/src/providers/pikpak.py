@@ -20,8 +20,13 @@ from ..config import PIKPAK_UPLOAD_CONCURRENCY
 from ..jobs.progress import JobState
 
 RELAY_MICRO_BATCH_MAX_FILES = 32
-RELAY_MICRO_BATCH_MAX_BYTES = 20 * 1024 * 1024 * 1024
+RELAY_MICRO_BATCH_MAX_BYTES = 3 * 1024 * 1024 * 1024
 RELAY_DELETE_FLUSH_THRESHOLD = 8
+
+
+def _fmt_exc(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 API = "https://api-drive.mypikpak.com"
 USER = "https://user.mypikpak.com"
@@ -497,7 +502,7 @@ class PikPakProvider(BaseProvider):
             api_base, headers = self._relay_server_headers(relay_cfg)
             client = shared_client(
                 "pikpak:relay_server",
-                timeout=httpx.Timeout(25.0, connect=5.0),
+                timeout=httpx.Timeout(45.0, connect=10.0),
                 follow_redirects=True,
             )
             payload: dict[str, Any] = {
@@ -516,7 +521,18 @@ class PikPakProvider(BaseProvider):
             }
             if excluded:
                 payload["exclude_account_ids"] = excluded
-            resp = await client.post(f"{api_base}/api/pikpak-relay/download/batch-plan", headers=headers, json=payload)
+            resp: httpx.Response | None = None
+            last_net_exc: Exception | None = None
+            for net_try in range(2):
+                try:
+                    resp = await client.post(f"{api_base}/api/pikpak-relay/download/batch-plan", headers=headers, json=payload)
+                    break
+                except (httpx.TransportError, asyncio.TimeoutError) as net_exc:
+                    last_net_exc = net_exc
+                    if net_try == 0:
+                        await asyncio.sleep(1.0)
+            if resp is None:
+                raise ProviderFailure("DOWNLOAD_FAILED", f"Relay batch-plan request failed ({_fmt_exc(last_net_exc or RuntimeError('timeout'))})")
             data = resp.json() if resp.content else {}
             if resp.status_code == 404 and str(data.get("message") or data.get("error") or "").lower() in {"route not found", "not_found"}:
                 total_sz = sum(max(1, int(it.get("size") or 1)) for it in items)
@@ -830,34 +846,43 @@ class PikPakProvider(BaseProvider):
             coordinator.enqueue_items([file_ref])
             await asyncio.sleep(0)
             if coordinator.should_use_micro_batch(fid):
-                eff_cfg = self._with_excluded_relays(progress, relay_cfg)
-                entry = await coordinator.acquire_entry(self, credentials, fid, file_size, file_name, progress, eff_cfg)
                 rotated_to_single = False
+                entry: _StagedRelayEntry | None = None
                 try:
-                    info = await self._file_info(entry.relay_session, entry.relay_fid)
-                    urls = self._extract_download_urls(info)
-                    if not urls:
-                        raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
-                    dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
-                    if self._all_urls_rate_limited(urls) and entry.relay_account_id:
-                        self._record_excluded_relay(progress, entry.relay_account_id)
-                        progress.log(f"[PikPak-Relay] Tài khoản {entry.relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay mới cho {dest.name}...")
-                        rotated_to_single = True
-                    else:
-                        progress.set(step="downloading", current_file=dest.name)
-                        progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
-                        try:
-                            return await self._download_urls(urls, dest, progress, active_file_ref)
-                        except ProviderFailure as dl_exc:
-                            if (dl_exc.details or {}).get("pikpak_throttled") and entry.relay_account_id:
-                                self._record_excluded_relay(progress, entry.relay_account_id)
-                                self._clean_partial_dest(dest)
-                                progress.log(f"[PikPak-Relay] Tốc độ qua {entry.relay_label} tụt dưới 128 KB/s, tự động đổi sang Relay khác cho {dest.name}...")
-                                rotated_to_single = True
-                            else:
-                                raise
-                finally:
-                    await coordinator.release_entry(self, fid, relay_cfg)
+                    eff_cfg = self._with_excluded_relays(progress, relay_cfg)
+                    entry = await coordinator.acquire_entry(self, credentials, fid, file_size, file_name, progress, eff_cfg)
+                except Exception as mb_exc:
+                    if mb_exc.__class__.__name__ == "JobCancelled":
+                        raise
+                    progress.log(f"[PikPak-Relay] Micro-batch staging notice for {file_name} ({_fmt_exc(mb_exc)}), switching to single-file relay...")
+                    rotated_to_single = True
+
+                if entry is not None:
+                    try:
+                        info = await self._file_info(entry.relay_session, entry.relay_fid)
+                        urls = self._extract_download_urls(info)
+                        if not urls:
+                            raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
+                        dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
+                        if self._all_urls_rate_limited(urls) and entry.relay_account_id:
+                            self._record_excluded_relay(progress, entry.relay_account_id)
+                            progress.log(f"[PikPak-Relay] Tài khoản {entry.relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay mới cho {dest.name}...")
+                            rotated_to_single = True
+                        else:
+                            progress.set(step="downloading", current_file=dest.name)
+                            progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
+                            try:
+                                return await self._download_urls(urls, dest, progress, active_file_ref)
+                            except ProviderFailure as dl_exc:
+                                if (dl_exc.details or {}).get("pikpak_throttled") and entry.relay_account_id:
+                                    self._record_excluded_relay(progress, entry.relay_account_id)
+                                    self._clean_partial_dest(dest)
+                                    progress.log(f"[PikPak-Relay] Tốc độ qua {entry.relay_label} tụt dưới 128 KB/s, tự động đổi sang Relay khác cho {dest.name}...")
+                                    rotated_to_single = True
+                                else:
+                                    raise
+                    finally:
+                        await coordinator.release_entry(self, fid, relay_cfg)
                 if not rotated_to_single:
                     raise ProviderFailure("DOWNLOAD_FAILED", f"PikPak micro-batch download failed for {file_name}")
 
@@ -914,7 +939,7 @@ class PikPakProvider(BaseProvider):
             except Exception as exc:
                 if exc.__class__.__name__ == "JobCancelled":
                     raise
-                progress.log(f"[PikPak-Relay] Fallback to direct source for {file_ref.get('name') or fid}: {exc}")
+                progress.log(f"[PikPak-Relay] Fallback to direct source for {file_ref.get('name') or fid}: {_fmt_exc(exc)}")
 
         s = PikPakSession(credentials)
         info = await self._file_info(s, fid)
@@ -1430,8 +1455,9 @@ class _PikPakRollingRelayCoordinator:
                     batch_items = self._select_micro_batch_candidates(fid, file_size, file_name)
                     src_session = PikPakSession(credentials)
                     await provider._ensure_batch_item_sizes(src_session, batch_items)
+                    live_cfg = provider._with_excluded_relays(progress, relay_cfg)
                     try:
-                        plan = await provider._plan_relay_micro_batch(relay_cfg, batch_items, round_idx=self._batch_round)
+                        plan = await provider._plan_relay_micro_batch(live_cfg, batch_items, round_idx=self._batch_round)
                     except ProviderFailure as exc:
                         err_code = str((exc.details or {}).get("error_code") or "").lower()
                         if attempt < 2 and ("enough_space" in err_code or "enough free space" in exc.message.lower()) and self._has_active_leases():
@@ -1446,36 +1472,54 @@ class _PikPakRollingRelayCoordinator:
                     staged_bytes = 0
                     buckets = plan.get("batches") or []
                     by_id = {str(it["id"]): it for it in batch_items}
-                    for bucket in buckets:
+
+                    async def _stage_one_bucket(bucket: dict[str, Any]) -> tuple[dict[str, str], PikPakSession | None, str, str, str, str]:
                         b_items = [
                             by_id[str(raw.get("file_id") or raw.get("source_item_key") or "")]
                             for raw in (bucket.get("items") or [])
                             if str(raw.get("file_id") or raw.get("source_item_key") or "") in by_id
                         ]
                         if not b_items:
-                            continue
+                            return {}, None, "", "", "", ""
                         if bucket.get("local_credentials"):
-                            relay_session = PikPakSession(bucket["local_credentials"])
-                            relay_label = str(bucket.get("local_label") or "Local Relay")
-                            relay_account_id = str((bucket["local_credentials"] or {}).get("account_id") or "")
+                            r_session = PikPakSession(bucket["local_credentials"])
+                            r_label = str(bucket.get("local_label") or "Local Relay")
+                            r_acc_id = str((bucket["local_credentials"] or {}).get("account_id") or "")
                         else:
                             client_relay = bucket.get("client_relay") if isinstance(bucket.get("client_relay"), dict) else {}
                             session_dict = client_relay.get("session") if isinstance(client_relay.get("session"), dict) else {}
                             if not session_dict:
-                                continue
-                            relay_session = PikPakSession(session_dict)
-                            relay_label = str(client_relay.get("label") or (bucket.get("relay") or {}).get("label") or "VaultBox Server Relay")
-                            relay_account_id = str(client_relay.get("relay_account_id") or (bucket.get("relay") or {}).get("relay_account_id") or "")
-                        task_id = str(bucket.get("task_id") or "")
-                        reservation_id = str(bucket.get("reservation_id") or "")
-                        mapping = await provider._share_and_restore_items(src_session, relay_session, b_items, progress)
+                                return {}, None, "", "", "", ""
+                            r_session = PikPakSession(session_dict)
+                            r_label = str(client_relay.get("label") or (bucket.get("relay") or {}).get("label") or "VaultBox Server Relay")
+                            r_acc_id = str(client_relay.get("relay_account_id") or (bucket.get("relay") or {}).get("relay_account_id") or "")
+                        t_id = str(bucket.get("task_id") or "")
+                        res_id = str(bucket.get("reservation_id") or "")
+                        try:
+                            mapping = await provider._share_and_restore_items(src_session, r_session, b_items, progress)
+                        except Exception as b_exc:
+                            if b_exc.__class__.__name__ == "JobCancelled":
+                                raise
+                            if r_acc_id:
+                                provider._record_excluded_relay(progress, r_acc_id)
+                            mapping = {}
                         if not mapping:
+                            if r_acc_id:
+                                provider._record_excluded_relay(progress, r_acc_id)
                             await provider._release_server_quota(
                                 relay_cfg,
-                                task_ids=[task_id] if task_id else None,
-                                reservation_ids=[reservation_id] if reservation_id else None,
+                                task_ids=[t_id] if t_id else None,
+                                reservation_ids=[res_id] if res_id else None,
                             )
+                            return {}, None, "", "", "", ""
+                        return mapping, r_session, r_label, r_acc_id, t_id, res_id
+
+                    bucket_results = await asyncio.gather(*(_stage_one_bucket(b) for b in buckets))
+                    used_bucket_count = 0
+                    for mapping, relay_session, relay_label, relay_account_id, task_id, reservation_id in bucket_results:
+                        if not mapping or relay_session is None:
                             continue
+                        used_bucket_count += 1
                         names_map = {
                             src_fid: _norm_relay_name((by_id.get(src_fid) or {}).get("name") or src_fid)
                             for src_fid in mapping.keys()
@@ -1505,13 +1549,17 @@ class _PikPakRollingRelayCoordinator:
                         self._pending_order = [k for k in self._pending_order if k not in self._staged and k not in self._consumed]
                         progress.log(
                             f"[PikPak-Relay] Pre-staged micro-batch: {staged_now} file(s) "
-                            f"({staged_bytes / (1024 * 1024):.1f} MB) across {len(buckets)} relay bucket(s)"
+                            f"({staged_bytes / (1024 * 1024):.1f} MB) across {used_bucket_count} relay bucket(s)"
                         )
                     if fid in self._staged:
                         return self._staged[fid]
-                    if attempt < 2 and self._has_active_leases():
-                        freed_event.clear()
-                        wait_for_space = True
+                    # If target bucket failed (e.g., bad/captcha relay account excluded), retry immediately on next attempt!
+                    if attempt < 2:
+                        if self._has_active_leases() and not getattr(progress, "_excluded_pikpak_relay_ids", None):
+                            freed_event.clear()
+                            wait_for_space = True
+                        else:
+                            continue
                     else:
                         raise ProviderFailure("DOWNLOAD_FAILED", f"PikPak micro-batch relay could not stage {file_name}")
             if wait_for_space:

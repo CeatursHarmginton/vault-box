@@ -8154,6 +8154,86 @@ def test_pikpak_extract_download_urls_prefers_unpaced_raw_links_and_rotates_on_t
     assert excluded_seen == [["34e000cb6755a1c8"]]
 
 
+def test_pikpak_micro_batch_failure_switches_to_single_relay_before_direct_source(tmp_path, monkeypatch):
+    from src.providers.pikpak import PikPakProvider, PikPakSession
+
+    prov = PikPakProvider()
+    single_relay_used = []
+    direct_source_used = []
+
+    async def fail_plan(self, relay_cfg, items, *, round_idx=0):
+        raise ProviderFailure("DOWNLOAD_FAILED", "Relay batch-plan request failed (ReadTimeout)")
+
+    async def fake_create_share(self, s, fid):
+        return "sh_single", ""
+
+    async def fake_acquire_single(self, relay_cfg, fid, fsize, sh_id, pw, attempt_idx=0):
+        single_relay_used.append(fid)
+        sess = PikPakSession({"access_token": "SINGLE_RELAY_AT", "refresh_token": "SINGLE_RELAY_RT"})
+        setattr(sess, "relay_account_id", "relay_single_1")
+        return sess, "Single Relay #1"
+
+    async def fake_restore_single(self, relay_s, sh_id, pw, fid, progress, *, timeout=90.0):
+        return f"rf_single_{fid}"
+
+    async def fake_file_info(self, s, file_id):
+        if not str(file_id).startswith("rf_"):
+            direct_source_used.append(file_id)
+        return {
+            "id": file_id,
+            "name": f"{file_id}.mp4",
+            "size": 1024,
+            "links": {"application/octet-stream": {"url": f"https://dl-z01a-0050.mypikpak.com/download/?fid={file_id}"}},
+        }
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"RELAYED_OK")
+        return dest
+
+    async def fake_batch_op(self, s, op, ids, body=None):
+        return {}
+
+    monkeypatch.setattr(PikPakProvider, "_plan_relay_micro_batch", fail_plan)
+    monkeypatch.setattr(PikPakProvider, "_create_share", fake_create_share)
+    monkeypatch.setattr(PikPakProvider, "_acquire_relay_session", fake_acquire_single)
+    monkeypatch.setattr(PikPakProvider, "_restore_to_relay", fake_restore_single)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+    monkeypatch.setattr(PikPakProvider, "_batch", fake_batch_op)
+
+    job = JobState("pp-mb-to-single", {
+        "source": {
+            "provider": "pikpak",
+            "credentials": {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+            "relayConfig": {
+                "enabled": True,
+                "mode": "vaultbox_server",
+                "api_base_url": "https://relay.example",
+                "credentials": {"access_token": "LIC", "device_id": "d1"},
+            },
+            "items": [
+                {"id": "f1", "name": "a.mp4", "size": 500_000_000},
+                {"id": "f2", "name": "b.mp4", "size": 500_000_000},
+            ],
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+    # Reset custom hook check by ensuring _create_share/_acquire_relay_session/_restore_to_relay on class don't bypass coordinator:
+    monkeypatch.setattr(PikPakProvider, "_has_custom_single_relay_hooks", lambda self: False)
+
+    out = asyncio.run(prov.download_file(
+        {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+        {"id": "f1", "name": "a.mp4", "size": 500_000_000},
+        tmp_path,
+        job,
+    ))
+    assert out.read_bytes() == b"RELAYED_OK"
+    assert single_relay_used == ["f1"]
+    assert direct_source_used == []
+
+
 
 
 
