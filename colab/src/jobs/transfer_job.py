@@ -135,6 +135,38 @@ def _norm_check_name(name: str) -> str:
     return unicodedata.normalize("NFC", str(name or "").strip()).casefold()
 
 
+def _norm_check_file_name(name: str, *, case_sensitive: bool = True) -> str:
+    cleaned = unicodedata.normalize("NFC", str(name or "").strip())
+    return cleaned if case_sensitive else cleaned.casefold()
+
+
+def _parse_optional_size(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        val = int(raw)
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _matches_target_size(
+    target_sizes: list[int | None],
+    expected_size: int | None,
+    *,
+    transforms_size: bool = False,
+) -> bool:
+    if not target_sizes:
+        return False
+    if expected_size is not None and expected_size > 0:
+        if transforms_size:
+            return any(sz is None or sz > 0 for sz in target_sizes)
+        return any(sz is None or sz == expected_size for sz in target_sizes)
+    return any(sz is None or sz > 0 for sz in target_sizes)
+
+
 class _TargetFileChecker:
     """Lazily lists and caches target directories to check whether individual files already exist at destination."""
 
@@ -143,9 +175,9 @@ class _TargetFileChecker:
         self.target = target
         self.options = options or {}
         self.job = job
-        self._dir_cache: dict[str, tuple[set[str], dict[str, list[str]]]] = {}
+        self._dir_cache: dict[str, tuple[dict[str, list[int | None]], dict[str, list[str]]]] = {}
         self._dir_locks: dict[str, asyncio.Lock] = {}
-        self._uploaded_rel_keys: set[str] = set()
+        self._uploaded_rel_sizes: dict[str, list[int | None]] = {}
 
     def _live_target(self) -> dict[str, Any]:
         if self.job is not None and isinstance(getattr(self.job, "payload", None), dict):
@@ -153,6 +185,11 @@ class _TargetFileChecker:
             if isinstance(live_t, dict) and live_t:
                 return live_t
         return self.target
+
+    def _case_sensitive_files(self) -> bool:
+        live_t = self._live_target()
+        provider = str(live_t.get("provider") or self.target.get("provider") or "").strip().lower()
+        return not (provider == "local" and os.name == "nt")
 
     @staticmethod
     def _add_sub_id(mapping: dict[str, list[str]], key: str, sub_id: str) -> None:
@@ -162,7 +199,15 @@ class _TargetFileChecker:
         if sub_id not in bucket:
             bucket.append(sub_id)
 
-    async def _list_dir(self, folder_id: str) -> tuple[set[str], dict[str, list[str]]]:
+    @staticmethod
+    def _add_file_size(mapping: dict[str, list[int | None]], key: str, size: int | None) -> None:
+        if not key:
+            return
+        bucket = mapping.setdefault(key, [])
+        if size not in bucket:
+            bucket.append(size)
+
+    async def _list_dir(self, folder_id: str) -> tuple[dict[str, list[int | None]], dict[str, list[str]]]:
         norm_id = str(folder_id or "/").strip() or "/"
         if norm_id.startswith("id:"):
             norm_id = norm_id[3:].strip() or "/"
@@ -173,7 +218,8 @@ class _TargetFileChecker:
                 return self._dir_cache[norm_id]
             live_t = self._live_target()
             active_dst = PROVIDERS.get(str(live_t.get("provider") or self.target.get("provider") or "").lower(), self.dst)
-            files_set: set[str] = set()
+            case_sensitive = self._case_sensitive_files()
+            files_map: dict[str, list[int | None]] = {}
             subfolders_map: dict[str, list[str]] = {}
             list_succeeded = True
             if hasattr(active_dst, "list_files"):
@@ -216,19 +262,32 @@ class _TargetFileChecker:
                         else:
                             if base_name.lower().endswith(("__backup_resume", "__upscale_resume")) or base_name.lower().startswith("_resume_manifest"):
                                 continue
-                            files_set.add(_norm_check_name(base_name))
-                            files_set.add(_norm_check_name(safe_name(base_name)))
+                            item_size = _parse_optional_size(it.get("size"))
+                            self._add_file_size(files_map, _norm_check_file_name(base_name, case_sensitive=case_sensitive), item_size)
+                            self._add_file_size(files_map, _norm_check_file_name(safe_name(base_name), case_sensitive=case_sensitive), item_size)
             if list_succeeded:
-                self._dir_cache[norm_id] = (files_set, subfolders_map)
-            return files_set, subfolders_map
+                self._dir_cache[norm_id] = (files_map, subfolders_map)
+            return files_map, subfolders_map
 
-    async def _exists_in_dir_path(self, root_id: str, dir_parts: list[str], candidate_names: set[str]) -> bool:
+    async def _exists_in_dir_path(
+        self,
+        root_id: str,
+        dir_parts: list[str],
+        candidate_names: set[str],
+        *,
+        expected_size: int | None = None,
+        transforms_size: bool = False,
+    ) -> bool:
         clean_parts = [p for p in dir_parts if p and p not in (".", "..")]
 
         async def _walk(curr_id: str, depth: int) -> bool:
             if depth >= len(clean_parts):
-                files_set, _ = await self._list_dir(curr_id)
-                return any(cand in files_set for cand in candidate_names)
+                files_map, _ = await self._list_dir(curr_id)
+                for cand in candidate_names:
+                    target_sizes = files_map.get(cand)
+                    if target_sizes and _matches_target_size(target_sizes, expected_size, transforms_size=transforms_size):
+                        return True
+                return False
             part = clean_parts[depth]
             _, subfolders = await self._list_dir(curr_id)
             matched_ids: list[str] = []
@@ -249,7 +308,7 @@ class _TargetFileChecker:
 
     def _normalize_full_rel_key(self, dir_parts: list[str], file_name: str) -> str:
         norm_dirs = [_norm_check_name(safe_name(p, is_dir=True)) for p in dir_parts if p and p not in (".", "..")]
-        norm_file = _norm_check_name(safe_name(file_name))
+        norm_file = _norm_check_file_name(safe_name(file_name), case_sensitive=self._case_sensitive_files())
         return "/".join([*norm_dirs, norm_file])
 
     def record_uploaded(
@@ -257,6 +316,7 @@ class _TargetFileChecker:
         rel_path: str,
         options: dict[str, Any] | None = None,
         *,
+        size: int | None = None,
         already_prefixed: bool = False,
     ) -> None:
         opts = options if options is not None else self.options
@@ -269,7 +329,9 @@ class _TargetFileChecker:
         if not parts:
             return
         dir_parts, file_name = parts[:-1], parts[-1]
-        self._uploaded_rel_keys.add(self._normalize_full_rel_key(dir_parts, file_name))
+        case_sensitive = self._case_sensitive_files()
+        norm_size = _parse_optional_size(size)
+        self._add_file_size(self._uploaded_rel_sizes, self._normalize_full_rel_key(dir_parts, file_name), norm_size)
         # Also update root dir cache immediately when uploading directly to root_id
         if not dir_parts:
             live_t = self._live_target()
@@ -278,15 +340,16 @@ class _TargetFileChecker:
             if root_id.startswith("id:"):
                 root_id = root_id[3:].strip() or "/"
             if root_id in self._dir_cache:
-                files_set, _ = self._dir_cache[root_id]
-                files_set.add(_norm_check_name(file_name))
-                files_set.add(_norm_check_name(safe_name(file_name)))
+                files_map, _ = self._dir_cache[root_id]
+                self._add_file_size(files_map, _norm_check_file_name(file_name, case_sensitive=case_sensitive), norm_size)
+                self._add_file_size(files_map, _norm_check_file_name(safe_name(file_name), case_sensitive=case_sensitive), norm_size)
 
     async def relative_path_exists(
         self,
         rel_path: str,
         options: dict[str, Any] | None = None,
         *,
+        expected_size: int | None = None,
         already_prefixed: bool = False,
     ) -> bool:
         opts = options if options is not None else self.options
@@ -299,19 +362,28 @@ class _TargetFileChecker:
         if not parts:
             return False
         dir_parts, file_name = parts[:-1], parts[-1]
-        if self._normalize_full_rel_key(dir_parts, file_name) in self._uploaded_rel_keys:
+        norm_expected = _parse_optional_size(expected_size)
+        uploaded_sizes = self._uploaded_rel_sizes.get(self._normalize_full_rel_key(dir_parts, file_name))
+        if uploaded_sizes and _matches_target_size(uploaded_sizes, norm_expected, transforms_size=False):
             return True
         live_t = self._live_target()
         target_folder_obj = live_t.get("folder") or {}
         root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip() or "/"
+        case_sensitive = self._case_sensitive_files()
         cand_names = {
-            _norm_check_name(file_name),
-            _norm_check_name(safe_name(file_name)),
+            _norm_check_file_name(file_name, case_sensitive=case_sensitive),
+            _norm_check_file_name(safe_name(file_name), case_sensitive=case_sensitive),
         }
         cand_names.discard("")
         if not cand_names:
             return False
-        return await self._exists_in_dir_path(root_id, dir_parts, cand_names)
+        return await self._exists_in_dir_path(
+            root_id,
+            dir_parts,
+            cand_names,
+            expected_size=norm_expected,
+            transforms_size=False,
+        )
 
     async def item_exists(
         self,
@@ -323,6 +395,7 @@ class _TargetFileChecker:
         live_t = self._live_target()
         target_folder_obj = live_t.get("folder") or {}
         root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip() or "/"
+        case_sensitive = self._case_sensitive_files()
 
         raw_item_name = str(item.get("name") or item.get("server_filename") or "").strip()
         if not raw_item_name:
@@ -333,45 +406,64 @@ class _TargetFileChecker:
         dir_parts = parts[:-1]
 
         cand_names = {
-            _norm_check_name(file_name),
-            _norm_check_name(safe_name(file_name)),
+            _norm_check_file_name(file_name, case_sensitive=case_sensitive),
+            _norm_check_file_name(safe_name(file_name), case_sensitive=case_sensitive),
         }
         for raw_cand in (raw_item_name, str(item.get("raw_name") or "").strip()):
             if raw_cand:
                 base_raw = PurePosixPath(raw_cand.replace("\\", "/")).name
                 if base_raw:
-                    cand_names.add(_norm_check_name(base_raw))
-                    cand_names.add(_norm_check_name(safe_name(base_raw)))
+                    cand_names.add(_norm_check_file_name(base_raw, case_sensitive=case_sensitive))
+                    cand_names.add(_norm_check_file_name(safe_name(base_raw), case_sensitive=case_sensitive))
 
         mime_str = str(item.get("mimeType") or (item.get("meta") or {}).get("mimeType") or "").lower()
-        if mime_str.startswith("application/vnd.google-apps."):
+        is_google_doc = mime_str.startswith("application/vnd.google-apps.")
+        if is_google_doc:
             stem = PurePosixPath(file_name).stem or file_name
             for ext in (".pdf", ".docx", ".xlsx", ".pptx"):
-                cand_names.add(_norm_check_name(f"{stem}{ext}"))
-                cand_names.add(_norm_check_name(safe_name(f"{stem}{ext}")))
+                cand_names.add(_norm_check_file_name(f"{stem}{ext}", case_sensitive=case_sensitive))
+                cand_names.add(_norm_check_file_name(safe_name(f"{stem}{ext}"), case_sensitive=case_sensitive))
 
         item_url = str(item.get("path") or item.get("id") or item.get("url") or "").lower()
         item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or "").lower()
-        if any(k in item_url for k in (".m3u8", ".mpd", "/hls/", "stream")) or item_prov == "links" or file_name.lower().endswith((".m3u8", ".mpd", ".ts")):
+        is_stream_like = (
+            any(k in item_url for k in (".m3u8", ".mpd", "/hls/", "stream"))
+            or item_prov == "links"
+            or file_name.lower().endswith((".m3u8", ".mpd", ".ts"))
+        )
+        if is_stream_like:
             try:
                 from .hls_backup_pipeline import generate_final_video_name
                 final_vid = generate_final_video_name(file_name)
-                cand_names.add(_norm_check_name(final_vid))
-                cand_names.add(_norm_check_name(safe_name(final_vid)))
+                cand_names.add(_norm_check_file_name(final_vid, case_sensitive=case_sensitive))
+                cand_names.add(_norm_check_file_name(safe_name(final_vid), case_sensitive=case_sensitive))
             except Exception:
                 pass
 
+        transforms_size = bool(
+            is_auto_convert_enabled(opts)
+            or opts.get("ai_upscale")
+            or opts.get("upscale")
+            or opts.get("optimize_image")
+        )
         if is_auto_convert_enabled(opts):
             conv_target = resolve_conversion_target(item, opts) or resolve_conversion_target(file_name, opts)
             if conv_target:
                 stem = PurePosixPath(file_name).stem or file_name
                 conv_name = f"{stem}.{conv_target}"
-                cand_names.add(_norm_check_name(conv_name))
-                cand_names.add(_norm_check_name(safe_name(conv_name)))
+                cand_names.add(_norm_check_file_name(conv_name, case_sensitive=case_sensitive))
+                cand_names.add(_norm_check_file_name(safe_name(conv_name), case_sensitive=case_sensitive))
 
         cand_names.discard("")
         if not cand_names:
             return False
+
+        raw_size = _parse_optional_size(item.get("size"))
+        expected_size: int | None = None
+        if raw_size is not None and raw_size > 0 and not is_google_doc and not (
+            is_stream_like and file_name.lower().endswith((".m3u8", ".mpd", ".ts"))
+        ):
+            expected_size = raw_size
 
         upload_prefix = str(opts.get("upload_prefix") or "").replace("\\", "/").strip("/")
         parent_prefix = str(item.get("_parent_prefix") or "").replace("\\", "/").strip("/")
@@ -400,9 +492,17 @@ class _TargetFileChecker:
             candidate_dir_paths.append([])
 
         for d_path in candidate_dir_paths:
-            if any(self._normalize_full_rel_key(d_path, cn) in self._uploaded_rel_keys for cn in (file_name, *cand_names)):
-                return True
-            if await self._exists_in_dir_path(root_id, d_path, cand_names):
+            for cn in (file_name, *cand_names):
+                uploaded_sizes = self._uploaded_rel_sizes.get(self._normalize_full_rel_key(d_path, cn))
+                if uploaded_sizes and _matches_target_size(uploaded_sizes, expected_size, transforms_size=transforms_size):
+                    return True
+            if await self._exists_in_dir_path(
+                root_id,
+                d_path,
+                cand_names,
+                expected_size=expected_size,
+                transforms_size=transforms_size,
+            ):
                 return True
         return False
 
@@ -2334,7 +2434,7 @@ async def _run_file_pipeline_batches(
             if _is_auto_skip_enabled(live_opts):
                 checker = _get_target_checker(job, dst, target, live_opts)
                 parent_folder = item.get("_parent_folder") or {}
-                f_name = safe_name(PurePosixPath(str(parent_folder.get("name") or parent_folder.get("path") or "")).name) if parent_folder else ""
+                f_name = safe_name(PurePosixPath(str(parent_folder.get("name") or parent_folder.get("path") or "")).name, is_dir=True) if parent_folder else ""
                 if await checker.item_exists(item, live_opts, folder_name=f_name):
                     job.files_skipped += 1
                     job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua tải: {rel_path}")
@@ -3200,9 +3300,10 @@ async def _recover_upload(
 
 async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options: dict[str, Any], dst: Any, path: Path, rel: str, item: dict[str, Any], gate: _UploadGate | None = None) -> None:
     live_opts = _live_options(job, options)
+    file_sz = path.stat().st_size if path.exists() else None
     if _is_auto_skip_enabled(live_opts) and not live_opts.get("replace"):
         checker = _get_target_checker(job, dst, target, live_opts)
-        if await checker.relative_path_exists(rel, live_opts):
+        if await checker.relative_path_exists(rel, live_opts, expected_size=file_sz):
             job.files_skipped += 1
             job._upload_log_done = getattr(job, "_upload_log_done", 0) + 1
             job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua upload: {rel}")
@@ -3228,7 +3329,7 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
                 await active_dst.upload_file(target.get("credentials") or {}, path, target_ref, job)
                 cur_checker = getattr(job, "_target_checker", None)
                 if isinstance(cur_checker, _TargetFileChecker):
-                    cur_checker.record_uploaded(rel, options)
+                    cur_checker.record_uploaded(rel, options, size=file_sz)
             job.files_uploaded += 1
             if not getattr(job, "_waiting_for_account", False):
                 job.error = None
@@ -3287,7 +3388,7 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
     live_opts = _live_options(job, options)
     if _is_auto_skip_enabled(live_opts) and not live_opts.get("replace"):
         checker = _get_target_checker(job, dst, target, live_opts)
-        if await checker.relative_path_exists(path.name, live_opts):
+        if await checker.relative_path_exists(path.name, live_opts, expected_size=file_sz if path.exists() else None):
             job.files_skipped += 1
             job.finish_file(path.name, phase="upload")
             job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua upload: {path.name}")
@@ -3309,7 +3410,7 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
                 if not source_ref:
                     cur_checker = getattr(job, "_target_checker", None)
                     if isinstance(cur_checker, _TargetFileChecker):
-                        cur_checker.record_uploaded(path.name, options)
+                        cur_checker.record_uploaded(path.name, options, size=file_sz if path.exists() else None)
                 job.files_uploaded = 1
                 job.uploaded_files.add(path.name)
                 job.save_state()

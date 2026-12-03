@@ -8320,6 +8320,151 @@ def test_pikpak_rotated_refresh_token_recovers_via_desktop_live_sync(monkeypatch
     _LIVE_PIKPAK_TOKENS.clear()
 
 
+def test_auto_skip_case_sensitive_and_size_aware_for_cloud_targets(tmp_path, monkeypatch):
+    """Cloud targets (e.g. Drive/PikPak) must distinguish case-only filename variants like
+    2(1).MP4 vs 2(1).mp4 and must not skip 0-byte or size-mismatched target files."""
+    dirs = {
+        "input": tmp_path / "input",
+        "work": tmp_path / "work",
+        "output": tmp_path / "output",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    downloaded_ids = []
+    uploaded_names = []
+
+    class FakeSource:
+        async def list_files(self, credentials, path_or_id):
+            return {
+                "items": [
+                    {"id": "f_upper", "name": "2(1).MP4", "type": "file", "size": 15},
+                    {"id": "f_lower", "name": "2(1).mp4", "type": "file", "size": 58},
+                    {"id": "f_zero", "name": "broken.mp4", "type": "file", "size": 30},
+                    {"id": "f_mismatch", "name": "partial.mp4", "type": "file", "size": 40},
+                    {"id": "f_done", "name": "exact.mp4", "type": "file", "size": 25},
+                ]
+            }
+
+        async def download_file(self, credentials, file_ref, dest_dir: Path, progress: JobState):
+            downloaded_ids.append(file_ref["id"])
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            out = dest_dir / file_ref["name"]
+            out.write_bytes(b"x" * int(file_ref["size"]))
+            return out
+
+    class FakeDriveTarget:
+        async def list_files(self, credentials, path_or_id):
+            if path_or_id in ("/", "dest_root"):
+                return {
+                    "items": [
+                        {"id": "t_upper", "name": "2(1).MP4", "type": "file", "size": 15},
+                        {"id": "t_zero", "name": "broken.mp4", "type": "file", "size": 0},
+                        {"id": "t_mismatch", "name": "partial.mp4", "type": "file", "size": 12},
+                        {"id": "t_done", "name": "exact.mp4", "type": "file", "size": 25},
+                    ]
+                }
+            return {"items": []}
+
+        async def upload_file(self, credentials, local_path: Path, target_ref, progress: JobState):
+            uploaded_names.append(local_path.name)
+            return {"ok": True}
+
+    monkeypatch.setattr(transfer_job_mod, "job_dirs", lambda job_id: dirs)
+    monkeypatch.setitem(transfer_job_mod.PROVIDERS, "pikpak", FakeSource())
+    monkeypatch.setitem(transfer_job_mod.PROVIDERS, "drive", FakeDriveTarget())
+
+    payload = {
+        "source": {
+            "provider": "pikpak",
+            "items": [{"id": "src_root", "name": "RootFolder", "type": "folder", "is_folder": True}],
+        },
+        "target": {"provider": "drive", "folder": {"id": "dest_root", "path": "/Dest"}},
+        "options": {
+            "transfer_strategy": "file_by_file",
+            "auto_skip": True,
+            "preserveFolderStructure": False,
+            "cleanupAfterFinish": True,
+            "download_concurrency": 1,
+            "upload_concurrency": 1,
+        },
+    }
+    job = JobState("test-auto-skip-case-and-size", payload)
+    asyncio.run(run_transfer(job))
+
+    assert job.status == "completed"
+    # 2(1).MP4 (15B) and exact.mp4 (25B) match -> skipped.
+    # 2(1).mp4 (58B), broken.mp4 (0B at target), partial.mp4 (size mismatch 12 vs 40) -> NOT skipped!
+    assert sorted(downloaded_ids) == ["f_lower", "f_mismatch", "f_zero"]
+    assert sorted(uploaded_names) == ["2(1).mp4", "broken.mp4", "partial.mp4"]
+    assert job.files_skipped == 2
+    assert job.files_uploaded == 3
+
+
+def test_auto_skip_record_uploaded_does_not_skip_case_variant_in_same_run(tmp_path, monkeypatch):
+    """Uploading 2(1).MP4 in file_by_file must not cause pre-upload Auto-Skip to skip 2(1).mp4."""
+    dirs = {
+        "input": tmp_path / "input",
+        "work": tmp_path / "work",
+        "output": tmp_path / "output",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    uploaded_names = []
+
+    class FakeSource:
+        async def list_files(self, credentials, path_or_id):
+            return {
+                "items": [
+                    {"id": "f_upper", "name": "2(1).MP4", "type": "file", "size": 15},
+                    {"id": "f_lower", "name": "2(1).mp4", "type": "file", "size": 58},
+                ]
+            }
+
+        async def download_file(self, credentials, file_ref, dest_dir: Path, progress: JobState):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            out = dest_dir / file_ref["name"]
+            out.write_bytes(b"y" * int(file_ref["size"]))
+            return out
+
+    class FakeDriveTarget:
+        async def list_files(self, credentials, path_or_id):
+            return {"items": []}
+
+        async def upload_file(self, credentials, local_path: Path, target_ref, progress: JobState):
+            uploaded_names.append(local_path.name)
+            return {"ok": True}
+
+    monkeypatch.setattr(transfer_job_mod, "job_dirs", lambda job_id: dirs)
+    monkeypatch.setitem(transfer_job_mod.PROVIDERS, "pikpak", FakeSource())
+    monkeypatch.setitem(transfer_job_mod.PROVIDERS, "drive", FakeDriveTarget())
+
+    payload = {
+        "source": {
+            "provider": "pikpak",
+            "items": [{"id": "src_root", "name": "RootFolder", "type": "folder", "is_folder": True}],
+        },
+        "target": {"provider": "drive", "folder": {"id": "dest_root", "path": "/Dest"}},
+        "options": {
+            "transfer_strategy": "file_by_file",
+            "auto_skip": True,
+            "preserveFolderStructure": False,
+            "cleanupAfterFinish": True,
+            "download_concurrency": 1,
+            "upload_concurrency": 1,
+        },
+    }
+    job = JobState("test-auto-skip-same-run-case-variant", payload)
+    asyncio.run(run_transfer(job))
+
+    assert job.status == "completed"
+    assert uploaded_names == ["2(1).MP4", "2(1).mp4"]
+    assert job.files_uploaded == 2
+    assert job.files_skipped == 0
+
+
+
 
 
 

@@ -1037,16 +1037,18 @@ async def _run_resumable_backup_pipeline_core(
     is_auto_skip = bool(options.get("auto_skip") or options.get("autoSkip"))
     if is_auto_skip and hasattr(_live_dst_provider(), "list_files"):
         try:
-            from .transfer_job import wait_for_retry_gate
+            from .transfer_job import _norm_check_file_name, _parse_optional_size, wait_for_retry_gate
             await wait_for_retry_gate(job)
+            dst_prov_name = str((target or {}).get("provider") or "").strip().lower()
+            case_sensitive_files = not (dst_prov_name == "local" and os.name == "nt")
             remote_target_listing = await _live_dst_provider().list_files(_live_target_creds(), _live_target_folder())
             remote_target_items = remote_target_listing.get("items") or remote_target_listing.get("files") or []
             target_cand_names = {
-                final_video_name.lower(),
-                safe_name(final_video_name).lower(),
+                _norm_check_file_name(final_video_name, case_sensitive=case_sensitive_files),
+                _norm_check_file_name(safe_name(final_video_name), case_sensitive=case_sensitive_files),
             }
-            raw_clean = safe_name(raw_name).lower()
-            if raw_clean and not raw_clean.endswith("__backup_resume") and not raw_clean.endswith((".m3u8", ".mpd")):
+            raw_clean = _norm_check_file_name(safe_name(raw_name), case_sensitive=case_sensitive_files)
+            if raw_clean and not raw_clean.lower().endswith("__backup_resume") and not raw_clean.lower().endswith((".m3u8", ".mpd")):
                 target_cand_names.add(raw_clean)
             existing_complete_video = None
             has_incomplete_backup = False
@@ -1060,7 +1062,13 @@ async def _run_resumable_backup_pipeline_core(
                     continue
                 if r_base.lower().endswith("__backup_resume") or r_base.lower().startswith("_resume_manifest"):
                     continue
-                if r_base.lower() in target_cand_names or safe_name(r_base).lower() in target_cand_names:
+                r_size = _parse_optional_size(r_it.get("size"))
+                if r_size == 0:
+                    continue
+                if (
+                    _norm_check_file_name(r_base, case_sensitive=case_sensitive_files) in target_cand_names
+                    or _norm_check_file_name(safe_name(r_base), case_sensitive=case_sensitive_files) in target_cand_names
+                ):
                     existing_complete_video = r_it
                     break
             if existing_complete_video is not None:
