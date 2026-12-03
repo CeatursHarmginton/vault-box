@@ -344,7 +344,22 @@ class PikPakSession:
     def headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         if not self.access_token:
             raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "PikPak access token missing")
-        h = {"Authorization": f"Bearer {self.access_token}", "User-Agent": _ua(self.device_id, self.user_id), "X-Device-Id": self.device_id, "Content-Type": "application/json; charset=utf-8"}
+        c = self.credentials if isinstance(self.credentials, dict) else {}
+        ua = str(c.get("user_agent") or "").strip()
+        if not ua:
+            ua = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                if self._is_web_session()
+                else _ua(self.device_id, self.user_id)
+            )
+        h = {
+            "Authorization": f"Bearer {self.access_token}",
+            "User-Agent": ua,
+            "X-Device-Id": self.device_id,
+            "Origin": "https://mypikpak.com",
+            "Referer": "https://mypikpak.com/",
+            "Content-Type": "application/json; charset=utf-8",
+        }
         if self.captcha:
             h["X-Captcha-Token"] = self.captcha
         h.update(extra or {})
@@ -556,7 +571,7 @@ class PikPakSession:
 
     async def captcha_init(self, action: str) -> str:
         variants = [(CLIENT_ID, CLIENT_VERSION, PACKAGE, self.device_id, _captcha_sign)]
-        if str(self.device_id).startswith("wdi"):
+        if self._is_web_session():
             variants.insert(0, (WEB_CLIENT_ID, WEB_CLIENT_VERSION, WEB_PACKAGE, _web_device_id(self.device_id), _web_captcha_sign))
         last: Exception | None = None
         for client_id, version, package, device_id, signer in variants:
@@ -1175,37 +1190,46 @@ class PikPakProvider(BaseProvider):
         src_session = PikPakSession(credentials)
         share_id, pass_code = await self._create_share(src_session, fid)
         last_exc: Exception | None = None
-        for rot_idx in range(3):
+        max_rotations = 5
+        for rot_idx in range(max_rotations):
             eff_cfg = self._with_excluded_relays(progress, relay_cfg)
-            relay_session, relay_label = await self._acquire_relay_session(eff_cfg, fid, file_size, share_id, pass_code, attempt_idx=rot_idx)
-            relay_acc_id = str(getattr(relay_session, "relay_account_id", "") or "")
+            relay_session: PikPakSession | None = None
+            relay_label = "Relay"
+            relay_acc_id = ""
             relay_fid = ""
             dest: Path | None = None
             try:
+                relay_session, relay_label = await self._acquire_relay_session(eff_cfg, fid, file_size, share_id, pass_code, attempt_idx=rot_idx)
+                relay_acc_id = str(getattr(relay_session, "relay_account_id", "") or "")
                 relay_fid = await self._restore_to_relay(relay_session, share_id, pass_code, fid, progress)
                 info = await self._file_info(relay_session, relay_fid)
                 urls = self._extract_download_urls(info)
                 if not urls:
                     raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
                 dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
-                if self._all_urls_rate_limited(urls) and relay_acc_id and rot_idx < 2:
+                if self._all_urls_rate_limited(urls) and relay_acc_id and rot_idx < max_rotations - 1:
                     self._record_excluded_relay(progress, relay_acc_id)
-                    progress.log(f"[PikPak-Relay] Tài khoản {relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay tiếp theo ({rot_idx + 1}/2)...")
+                    progress.log(f"[PikPak-Relay] Tài khoản {relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay tiếp theo ({rot_idx + 1}/{max_rotations - 1})...")
                     continue
                 progress.set(step="downloading", current_file=dest.name)
                 progress.log(f"[PikPak-Relay] Downloading via {relay_label}: {dest.name}")
                 return await self._download_urls(urls, dest, progress, active_file_ref)
-            except ProviderFailure as exc:
+            except Exception as exc:
+                if exc.__class__.__name__ == "JobCancelled":
+                    raise
                 last_exc = exc
-                if (exc.details or {}).get("pikpak_throttled") and relay_acc_id and rot_idx < 2:
+                if relay_acc_id:
                     self._record_excluded_relay(progress, relay_acc_id)
-                    if dest is not None:
-                        self._clean_partial_dest(dest)
-                    progress.log(f"[PikPak-Relay] Tốc độ qua {relay_label} tụt dưới 128 KB/s, đổi sang Relay tiếp theo ({rot_idx + 1}/2)...")
+                if dest is not None:
+                    self._clean_partial_dest(dest)
+                if rot_idx < max_rotations - 1:
+                    is_throttle = isinstance(exc, ProviderFailure) and bool((exc.details or {}).get("pikpak_throttled"))
+                    reason_lbl = "tốc độ dưới 128 KB/s" if is_throttle else _fmt_exc(exc)
+                    progress.log(f"[PikPak-Relay] {relay_label} gặp sự cố ({reason_lbl}), tự động đổi sang Relay tiếp theo ({rot_idx + 1}/{max_rotations - 1}) cho {file_name}...")
                     continue
                 raise
             finally:
-                if relay_fid and relay_cfg.get("cleanup_after_download", True):
+                if relay_session is not None and relay_fid and relay_cfg.get("cleanup_after_download", True):
                     try:
                         await self._batch(relay_session, "batchDelete", [relay_fid])
                     except Exception:
