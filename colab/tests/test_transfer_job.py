@@ -8076,6 +8076,85 @@ def test_colab_relayed_multi_folder_optimize_splits_upload_targets_per_folder():
     assert t1["accountId"] == "src_1" and t1["folder"]["id"] == "FOLDER_B"
 
 
+def test_pikpak_extract_download_urls_prefers_unpaced_raw_links_and_rotates_on_throttle(tmp_path, monkeypatch):
+    from src.providers.pikpak import PikPakProvider
+
+    info = {
+        "name": "video.480p.mp4",
+        "web_content_link": "https://dl-z01a-0050.mypikpak.com/download/?fid=raw_web",
+        "links": {
+            "application/octet-stream": {
+                "url": "https://dl-z01a-0050.mypikpak.com/download/?fid=raw_octet",
+            }
+        },
+        "medias": [
+            {"media_name": "480P", "is_origin": False, "link": {"url": "https://dl-z01a-0050.mypikpak.com/download/?fid=transcoded_480p"}},
+            {"media_name": "Original", "is_origin": True, "link": {"url": "https://dl-z01a-0050.mypikpak.com/download/?fid=paced_origin&x_limited=1"}},
+        ],
+    }
+    urls = PikPakProvider._extract_download_urls(info)
+    # Must prefer octet-stream & web_content_link, drop non-origin 480P transcode, and drop x_limited=1 URLs!
+    assert urls == [
+        "https://dl-z01a-0050.mypikpak.com/download/?fid=raw_octet",
+        "https://dl-z01a-0050.mypikpak.com/download/?fid=raw_web",
+    ]
+
+    # Verify automatic relay account failover when a pre-relayed links item stalls (<128 KB/s)
+    from src.providers.links import LinksProvider
+
+    links_prov = LinksProvider()
+    excluded_seen: list[list[str]] = []
+
+    async def fail_aria2(*args, **kwargs):
+        raise ProviderFailure("DOWNLOAD_FAILED", "aria2c exited with code 23: speed was too slow")
+
+    async def fake_download_via_relay(self, credentials, file_ref, local_path, progress, relay_cfg):
+        eff = self._with_excluded_relays(progress, relay_cfg)
+        excluded_seen.append(list(eff.get("_exclude_account_ids") or []))
+        out_p = local_path if local_path.suffix else (local_path / file_ref["name"])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"FAST_RELAY_2_BYTES")
+        return out_p
+
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr(LinksProvider, "_download_aria2", fail_aria2)
+    monkeypatch.setattr(PikPakProvider, "_download_via_relay", fake_download_via_relay)
+
+    job = JobState("pp-stall-rotate", {
+        "source": {
+            "provider": "pikpak",
+            "credentials": {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+            "relayConfig": {
+                "enabled": True,
+                "mode": "vaultbox_server",
+                "api_base_url": "https://relay.example",
+                "credentials": {"access_token": "LIC", "device_id": "d1"},
+            },
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+    stalled_item = {
+        "id": "https://dl-z01a-0050.mypikpak.com/download/?fid=stalled_1",
+        "path": "https://dl-z01a-0050.mypikpak.com/download/?fid=stalled_1",
+        "name": "dungeonsex.480p.mp4",
+        "size": 346_800_000,
+        "provider": "links",
+        "urls": ["https://dl-z01a-0050.mypikpak.com/download/?fid=stalled_1"],
+        "relay": {
+            "used": True,
+            "provider": "pikpak",
+            "accountId": "34e000cb6755a1c8",
+            "fileId": "rf_1",
+            "sourceId": "orig_f1",
+        },
+    }
+    saved = asyncio.run(links_prov.download_file({}, stalled_item, tmp_path / "dungeonsex.480p.mp4", job))
+    assert saved.read_bytes() == b"FAST_RELAY_2_BYTES"
+    assert excluded_seen == [["34e000cb6755a1c8"]]
+
+
+
 
 
 

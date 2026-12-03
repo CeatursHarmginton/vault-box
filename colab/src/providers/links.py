@@ -1257,6 +1257,13 @@ class LinksProvider(BaseProvider):
             raise last
         raise ProviderFailure("DOWNLOAD_FAILED", "No URL provided")
 
+    @staticmethod
+    def _is_pikpak_cdn_url(raw_url: str) -> bool:
+        host = (urlparse(str(raw_url or "")).netloc or "").split(":")[0].lower().rstrip(".")
+        if not host:
+            return False
+        return any(host == dom or host.endswith("." + dom) for dom in ("mypikpak.com", "mypikpak.net", "pikpak.io", "pikpakdrive.com", "pikpak.me"))
+
     async def _download_aria2(self, url: str | list[str], dest_dir: Path, name: str | None, progress: JobState, headers: dict[str, str] | None = None, proxy: str | None = None, cookies: str | None = None) -> list[Path]:
         if proxy and str(proxy).startswith("socks"):
             return await self._download_http_stream(url, dest_dir, name, progress, headers=headers, proxy=proxy, cookies=cookies)
@@ -1266,8 +1273,9 @@ class LinksProvider(BaseProvider):
         options = (progress.payload or {}).get("options", {}) if hasattr(progress, "payload") else {}
         thread_count = int(options.get("download_threads") or options.get("threads_per_item") or options.get("downloadThreads") or DOWNLOAD_THREADS)
         thread_count = max(1, min(thread_count, 64))
-        max_conn = min(thread_count, 16)
-        split_conn = thread_count
+        is_pikpak_dl = bool(urls) and any(self._is_pikpak_cdn_url(u) for u in urls)
+        max_conn = min(thread_count, 8 if is_pikpak_dl else 16)
+        split_conn = min(thread_count, 16) if is_pikpak_dl else thread_count
 
         cmd = [
             "aria2c", 
@@ -1283,6 +1291,14 @@ class LinksProvider(BaseProvider):
             "--retry-wait=2",
             "--uri-selector=adaptive",
         ]
+        if is_pikpak_dl:
+            # Cut off stalled/throttled PikPak Free-tier sockets (<128 KB/s) instead of hanging at 5-50 KB/s
+            cmd.extend([
+                "--lowest-speed-limit=128K",
+                "--connect-timeout=10",
+                "--timeout=15",
+                "--max-file-not-found=3",
+            ])
         if proxy:
             cmd.append(f"--all-proxy={proxy}")
 
@@ -7035,6 +7051,16 @@ class LinksProvider(BaseProvider):
                     except TypeError:
                         return await self._download_aria2(urls, dest_dir, name, progress)
             except Exception as exc:
+                if exc.__class__.__name__ == "JobCancelled":
+                    raise
+                relay_obj = (file_ref or {}).get("relay") if isinstance((file_ref or {}).get("relay"), dict) else {}
+                is_pikpak_relay = bool((file_ref or {}).get("_pikpak_relay_active") or str(relay_obj.get("provider") or "").lower() == "pikpak")
+                if is_pikpak_relay:
+                    raise ProviderFailure(
+                        "DOWNLOAD_FAILED",
+                        f"PikPak relay download stalled or failed ({exc})",
+                        {"pikpak_throttled": True},
+                    )
                 if isinstance(exc, ProviderFailure) and self._is_ip_bound_token_error(exc.message):
                     progress.log(f"[IP-Guard] Stopped direct HTTP fallback because URL token is IP-bound or expired ({exc.message}).")
                     raise
@@ -7225,7 +7251,7 @@ class LinksProvider(BaseProvider):
         headers = file_ref.get("headers") or (file_ref.get("meta") or {}).get("headers") or {}
         if not isinstance(headers, dict):
             headers = {}
-        if expected_size and len(urls) > 1:
+        if expected_size and len(urls) > 1 and not all(self._is_pikpak_cdn_url(u) for u in urls):
             urls = await self._filter_urls_by_size(urls, expected_size, headers)
 
         is_existing_dir = local_path.exists() and local_path.is_dir()
@@ -7334,6 +7360,37 @@ class LinksProvider(BaseProvider):
                 page_url=page_url, credentials=credentials,
             )
         except ProviderFailure as exc:
+            relay_info = (file_ref or {}).get("relay") if isinstance((file_ref or {}).get("relay"), dict) else {}
+            if (
+                str(relay_info.get("provider") or "").lower() == "pikpak"
+                and relay_info.get("sourceId")
+                and isinstance(getattr(progress, "payload", None), dict)
+            ):
+                payload_src = progress.payload.get("source") or {}
+                relay_cfg = (file_ref or {}).get("relayConfig") or payload_src.get("relayConfig") or {}
+                src_creds = (
+                    payload_src.get("credentials")
+                    or (relay_cfg.get("source_credentials") if isinstance(relay_cfg, dict) else None)
+                    or {}
+                )
+                if isinstance(relay_cfg, dict) and relay_cfg.get("enabled") and isinstance(src_creds, dict) and src_creds:
+                    from .pikpak import PikPakProvider
+
+                    pp_prov = PikPakProvider()
+                    stalled_acc = str(relay_info.get("accountId") or relay_info.get("account_id") or "")
+                    pp_prov._record_excluded_relay(progress, stalled_acc)
+                    if name:
+                        pp_prov._clean_partial_dest(dest_dir / name)
+                    progress.log(f"[PikPak-Relay] Link tải sẵn bị nghẽn tốc độ (<128 KB/s), tự động đổi sang tài khoản Relay khác trên Colab cho {name or relay_info.get('sourceId')}...")
+                    fallback_dest = (dest_dir / name) if name else local_path
+                    return await pp_prov._download_via_relay(
+                        src_creds,
+                        {"id": str(relay_info["sourceId"]), "name": raw_name or name or str(relay_info["sourceId"]), "size": expected_size},
+                        fallback_dest,
+                        progress,
+                        relay_cfg,
+                    )
+
             msg = str(exc.message).lower()
             is_blocked = (
                 exc.code in ("DOWNLOAD_FAILED",)

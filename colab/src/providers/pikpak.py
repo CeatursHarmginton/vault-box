@@ -336,20 +336,44 @@ class PikPakProvider(BaseProvider):
 
     @staticmethod
     def _extract_download_urls(info: dict[str, Any]) -> list[str]:
-        urls: list[str] = []
-        for media in info.get("medias") or []:
-            if not isinstance(media, dict) or media.get("is_visible") is False:
+        """Prioritize unpaced raw download links (octet-stream / web_content_link) over bitrate-paced player medias."""
+        ranked: list[tuple[int, int, str]] = []
+        seen: set[str] = set()
+
+        def _add(raw_u: Any, src_rank: int) -> None:
+            u = str(raw_u or "").strip()
+            if not u.startswith(("http://", "https://")) or u in seen:
+                return
+            if ".m3u8" in u.lower():
+                return
+            seen.add(u)
+            lim_rank = 1 if ("x_limited=1" in u or "x_limited%3D1" in u) else 0
+            ranked.append((lim_rank, src_rank, u))
+
+        links_obj = info.get("links") if isinstance(info.get("links"), dict) else {}
+        octet_obj = links_obj.get("application/octet-stream") if isinstance(links_obj.get("application/octet-stream"), dict) else {}
+        _add(octet_obj.get("url"), 0)
+        _add(info.get("web_content_link"), 1)
+        medias = [m for m in (info.get("medias") or []) if isinstance(m, dict) and m.get("is_visible") is not False]
+        has_origin_flag = any("is_origin" in m for m in medias)
+        for media in medias:
+            if has_origin_flag and not media.get("is_origin"):
                 continue
-            link_url = str(((media.get("link") or {}).get("url") or "")).strip()
-            if link_url.startswith(("http://", "https://")) and link_url not in urls:
-                urls.append(link_url)
-        web_url = str(info.get("web_content_link") or "").strip()
-        if web_url.startswith(("http://", "https://")) and web_url not in urls:
-            urls.append(web_url)
-        return urls
+            link_obj = media.get("link") if isinstance(media.get("link"), dict) else {}
+            _add(link_obj.get("url"), 2)
+            for fb in link_obj.get("fallbacks") or []:
+                _add(fb, 3)
+        ranked.sort(key=lambda t: (t[0], t[1]))
+        has_unlimited = any(t[0] == 0 for t in ranked)
+        return [t[2] for t in ranked if (t[0] == 0 or not has_unlimited)]
+
+    @staticmethod
+    def _all_urls_rate_limited(urls: list[str]) -> bool:
+        return bool(urls) and all(("x_limited=1" in u or "x_limited%3D1" in u) for u in urls)
 
     async def _download_urls(self, urls: list[str], dest: Path, progress: JobState, file_ref: dict[str, Any]) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
+        is_relay = bool(file_ref.get("_pikpak_relay_active"))
         try:
             from .links import LinksProvider
             from ..jobs.progress import JobCancelled
@@ -371,6 +395,8 @@ class PikPakProvider(BaseProvider):
                 return valid[0]
         except Exception as exc:
             if exc.__class__.__name__ == "JobCancelled":
+                raise
+            if is_relay and isinstance(exc, ProviderFailure) and (exc.details or {}).get("pikpak_throttled"):
                 raise
         return await stream_download(str(urls[0]), dest, progress)
 
@@ -466,6 +492,7 @@ class PikPakProvider(BaseProvider):
         round_idx: int = 0,
     ) -> dict[str, Any]:
         mode = str(relay_cfg.get("mode") or "").lower()
+        excluded = [str(x).strip() for x in (relay_cfg.get("_exclude_account_ids") or []) if str(x or "").strip()]
         if mode == "vaultbox_server":
             api_base, headers = self._relay_server_headers(relay_cfg)
             client = shared_client(
@@ -473,7 +500,7 @@ class PikPakProvider(BaseProvider):
                 timeout=httpx.Timeout(25.0, connect=5.0),
                 follow_redirects=True,
             )
-            payload = {
+            payload: dict[str, Any] = {
                 "source_account_id": str(relay_cfg.get("source_account_id") or ""),
                 "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
                 "allow_partial": True,
@@ -487,6 +514,8 @@ class PikPakProvider(BaseProvider):
                     for item in items
                 ],
             }
+            if excluded:
+                payload["exclude_account_ids"] = excluded
             resp = await client.post(f"{api_base}/api/pikpak-relay/download/batch-plan", headers=headers, json=payload)
             data = resp.json() if resp.content else {}
             if resp.status_code == 404 and str(data.get("message") or data.get("error") or "").lower() in {"route not found", "not_found"}:
@@ -554,6 +583,7 @@ class PikPakProvider(BaseProvider):
         attempt_idx: int = 0,
     ) -> tuple[PikPakSession, str]:
         mode = str(relay_cfg.get("mode") or "").lower()
+        excluded = [str(x).strip() for x in (relay_cfg.get("_exclude_account_ids") or []) if str(x or "").strip()]
         if mode == "vaultbox_server":
             api_base, headers = self._relay_server_headers(relay_cfg)
             client = shared_client(
@@ -561,18 +591,21 @@ class PikPakProvider(BaseProvider):
                 timeout=httpx.Timeout(20.0, connect=5.0),
                 follow_redirects=True,
             )
+            req_body: dict[str, Any] = {
+                "file_id": file_id,
+                "source_account_id": str(relay_cfg.get("source_account_id") or ""),
+                "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
+                "action": "download",
+                "file_size": int(file_size or 0),
+                "allow_mutation": True,
+                "source_share": {"share_id": share_id, "pass_code": pass_code},
+            }
+            if excluded:
+                req_body["exclude_account_ids"] = excluded
             resp = await client.post(
                 f"{api_base}/api/pikpak-relay/download",
                 headers=headers,
-                json={
-                    "file_id": file_id,
-                    "source_account_id": str(relay_cfg.get("source_account_id") or ""),
-                    "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
-                    "action": "download",
-                    "file_size": int(file_size or 0),
-                    "allow_mutation": True,
-                    "source_share": {"share_id": share_id, "pass_code": pass_code},
-                },
+                json=req_body,
             )
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400 or not data.get("ok"):
@@ -581,9 +614,16 @@ class PikPakProvider(BaseProvider):
             session_dict = client_relay.get("session") if isinstance(client_relay.get("session"), dict) else {}
             if not session_dict:
                 raise ProviderFailure("DOWNLOAD_FAILED", "Relay server did not return client_relay session")
-            return PikPakSession(session_dict), str(client_relay.get("label") or "VaultBox Server Relay")
+            sess = PikPakSession(session_dict)
+            setattr(sess, "relay_account_id", str(client_relay.get("relay_account_id") or ""))
+            return sess, str(client_relay.get("label") or "VaultBox Server Relay")
 
-        accounts = [a for a in (relay_cfg.get("accounts") or []) if isinstance(a, dict) and isinstance(a.get("credentials"), dict)]
+        accounts = [
+            a for a in (relay_cfg.get("accounts") or [])
+            if isinstance(a, dict)
+            and isinstance(a.get("credentials"), dict)
+            and str(a.get("account_id") or "") not in excluded
+        ] or [a for a in (relay_cfg.get("accounts") or []) if isinstance(a, dict) and isinstance(a.get("credentials"), dict)]
         if not accounts:
             raise ProviderFailure("DOWNLOAD_FAILED", "No local PikPak relay accounts available")
         chosen = accounts[attempt_idx % len(accounts)]
@@ -745,6 +785,32 @@ class PikPakProvider(BaseProvider):
             or cls._restore_to_relay is not PikPakProvider._restore_to_relay
         )
 
+    @staticmethod
+    def _record_excluded_relay(progress: JobState | None, relay_account_id: str) -> None:
+        clean = str(relay_account_id or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        if not clean or progress is None:
+            return
+        excluded = getattr(progress, "_excluded_pikpak_relay_ids", None)
+        if not isinstance(excluded, set):
+            excluded = set()
+            setattr(progress, "_excluded_pikpak_relay_ids", excluded)
+        excluded.add(clean)
+
+    @staticmethod
+    def _with_excluded_relays(progress: JobState | None, relay_cfg: dict[str, Any]) -> dict[str, Any]:
+        excluded = getattr(progress, "_excluded_pikpak_relay_ids", None) if progress is not None else None
+        if not isinstance(excluded, set) or not excluded:
+            return relay_cfg
+        return {**relay_cfg, "_exclude_account_ids": sorted(excluded)}
+
+    @staticmethod
+    def _clean_partial_dest(dest: Path) -> None:
+        try:
+            dest.unlink(missing_ok=True)
+            Path(f"{dest}.aria2").unlink(missing_ok=True)
+        except Exception:
+            pass
+
     async def _download_via_relay(
         self,
         credentials: dict[str, Any],
@@ -756,6 +822,7 @@ class PikPakProvider(BaseProvider):
         fid = str(file_ref.get("id") or "")
         file_size = int(file_ref.get("size") or 0)
         file_name = str(file_ref.get("name") or fid)
+        active_file_ref = {**file_ref, "_pikpak_relay_active": True}
 
         if not self._has_custom_single_relay_hooks():
             coordinator = _get_or_create_relay_coordinator(progress)
@@ -763,39 +830,76 @@ class PikPakProvider(BaseProvider):
             coordinator.enqueue_items([file_ref])
             await asyncio.sleep(0)
             if coordinator.should_use_micro_batch(fid):
-                entry = await coordinator.acquire_entry(self, credentials, fid, file_size, file_name, progress, relay_cfg)
+                eff_cfg = self._with_excluded_relays(progress, relay_cfg)
+                entry = await coordinator.acquire_entry(self, credentials, fid, file_size, file_name, progress, eff_cfg)
+                rotated_to_single = False
                 try:
                     info = await self._file_info(entry.relay_session, entry.relay_fid)
                     urls = self._extract_download_urls(info)
                     if not urls:
                         raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
                     dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
-                    progress.set(step="downloading", current_file=dest.name)
-                    progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
-                    return await self._download_urls(urls, dest, progress, file_ref)
+                    if self._all_urls_rate_limited(urls) and entry.relay_account_id:
+                        self._record_excluded_relay(progress, entry.relay_account_id)
+                        progress.log(f"[PikPak-Relay] Tài khoản {entry.relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay mới cho {dest.name}...")
+                        rotated_to_single = True
+                    else:
+                        progress.set(step="downloading", current_file=dest.name)
+                        progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
+                        try:
+                            return await self._download_urls(urls, dest, progress, active_file_ref)
+                        except ProviderFailure as dl_exc:
+                            if (dl_exc.details or {}).get("pikpak_throttled") and entry.relay_account_id:
+                                self._record_excluded_relay(progress, entry.relay_account_id)
+                                self._clean_partial_dest(dest)
+                                progress.log(f"[PikPak-Relay] Tốc độ qua {entry.relay_label} tụt dưới 128 KB/s, tự động đổi sang Relay khác cho {dest.name}...")
+                                rotated_to_single = True
+                            else:
+                                raise
                 finally:
                     await coordinator.release_entry(self, fid, relay_cfg)
+                if not rotated_to_single:
+                    raise ProviderFailure("DOWNLOAD_FAILED", f"PikPak micro-batch download failed for {file_name}")
 
         src_session = PikPakSession(credentials)
         share_id, pass_code = await self._create_share(src_session, fid)
-        relay_session, relay_label = await self._acquire_relay_session(relay_cfg, fid, file_size, share_id, pass_code)
-        relay_fid = ""
-        try:
-            relay_fid = await self._restore_to_relay(relay_session, share_id, pass_code, fid, progress)
-            info = await self._file_info(relay_session, relay_fid)
-            urls = self._extract_download_urls(info)
-            if not urls:
-                raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
-            dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
-            progress.set(step="downloading", current_file=dest.name)
-            progress.log(f"[PikPak-Relay] Downloading via {relay_label}: {dest.name}")
-            return await self._download_urls(urls, dest, progress, file_ref)
-        finally:
-            if relay_fid and relay_cfg.get("cleanup_after_download", True):
-                try:
-                    await self._batch(relay_session, "batchDelete", [relay_fid])
-                except Exception:
-                    pass
+        last_exc: Exception | None = None
+        for rot_idx in range(3):
+            eff_cfg = self._with_excluded_relays(progress, relay_cfg)
+            relay_session, relay_label = await self._acquire_relay_session(eff_cfg, fid, file_size, share_id, pass_code, attempt_idx=rot_idx)
+            relay_acc_id = str(getattr(relay_session, "relay_account_id", "") or "")
+            relay_fid = ""
+            dest: Path | None = None
+            try:
+                relay_fid = await self._restore_to_relay(relay_session, share_id, pass_code, fid, progress)
+                info = await self._file_info(relay_session, relay_fid)
+                urls = self._extract_download_urls(info)
+                if not urls:
+                    raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
+                dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
+                if self._all_urls_rate_limited(urls) and relay_acc_id and rot_idx < 2:
+                    self._record_excluded_relay(progress, relay_acc_id)
+                    progress.log(f"[PikPak-Relay] Tài khoản {relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay tiếp theo ({rot_idx + 1}/2)...")
+                    continue
+                progress.set(step="downloading", current_file=dest.name)
+                progress.log(f"[PikPak-Relay] Downloading via {relay_label}: {dest.name}")
+                return await self._download_urls(urls, dest, progress, active_file_ref)
+            except ProviderFailure as exc:
+                last_exc = exc
+                if (exc.details or {}).get("pikpak_throttled") and relay_acc_id and rot_idx < 2:
+                    self._record_excluded_relay(progress, relay_acc_id)
+                    if dest is not None:
+                        self._clean_partial_dest(dest)
+                    progress.log(f"[PikPak-Relay] Tốc độ qua {relay_label} tụt dưới 128 KB/s, đổi sang Relay tiếp theo ({rot_idx + 1}/2)...")
+                    continue
+                raise
+            finally:
+                if relay_fid and relay_cfg.get("cleanup_after_download", True):
+                    try:
+                        await self._batch(relay_session, "batchDelete", [relay_fid])
+                    except Exception:
+                        pass
+        raise last_exc or ProviderFailure("DOWNLOAD_FAILED", f"PikPak relay exhausted retries for {file_name}")
 
     async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
         fid = str(file_ref.get("id") or "")
@@ -1132,12 +1236,14 @@ class _StagedRelayEntry:
         relay_session: PikPakSession,
         relay_label: str,
         lease: _RelayBucketLease,
+        relay_account_id: str = "",
     ) -> None:
         self.source_fid = source_fid
         self.relay_fid = relay_fid
         self.relay_session = relay_session
         self.relay_label = relay_label
         self.lease = lease
+        self.relay_account_id = relay_account_id
 
 
 class _PikPakRollingRelayCoordinator:
@@ -1351,6 +1457,7 @@ class _PikPakRollingRelayCoordinator:
                         if bucket.get("local_credentials"):
                             relay_session = PikPakSession(bucket["local_credentials"])
                             relay_label = str(bucket.get("local_label") or "Local Relay")
+                            relay_account_id = str((bucket["local_credentials"] or {}).get("account_id") or "")
                         else:
                             client_relay = bucket.get("client_relay") if isinstance(bucket.get("client_relay"), dict) else {}
                             session_dict = client_relay.get("session") if isinstance(client_relay.get("session"), dict) else {}
@@ -1358,6 +1465,7 @@ class _PikPakRollingRelayCoordinator:
                                 continue
                             relay_session = PikPakSession(session_dict)
                             relay_label = str(client_relay.get("label") or (bucket.get("relay") or {}).get("label") or "VaultBox Server Relay")
+                            relay_account_id = str(client_relay.get("relay_account_id") or (bucket.get("relay") or {}).get("relay_account_id") or "")
                         task_id = str(bucket.get("task_id") or "")
                         reservation_id = str(bucket.get("reservation_id") or "")
                         mapping = await provider._share_and_restore_items(src_session, relay_session, b_items, progress)
@@ -1389,6 +1497,7 @@ class _PikPakRollingRelayCoordinator:
                                 relay_session=relay_session,
                                 relay_label=relay_label,
                                 lease=lease,
+                                relay_account_id=relay_account_id,
                             )
                             staged_now += 1
                             staged_bytes += max(0, int((by_id.get(src_fid) or {}).get("size") or 0))
