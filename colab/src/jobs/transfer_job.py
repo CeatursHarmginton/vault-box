@@ -758,17 +758,21 @@ async def run_transfer(job: JobState) -> None:
                         _finish_items(job, source, [item])
                         return []
 
+                rel_parts = _item_rel_dir_parts(item, live_opts)
+                dl_dir = dirs["input"].joinpath(*rel_parts) if rel_parts else dirs["input"]
+                dl_dir.mkdir(parents=True, exist_ok=True)
+
                 if item_name:
                     safe_cand = safe_name(item_name)
-                    cand_paths = [dirs["input"] / safe_cand]
+                    cand_paths = [dl_dir / safe_cand]
                     if not safe_cand.lower().endswith((".mp4", ".mkv", ".webm", ".ts")):
-                        cand_paths.append(dirs["input"] / f"{safe_cand}.mp4")
+                        cand_paths.append(dl_dir / f"{safe_cand}.mp4")
                     for existing in cand_paths:
                         if existing.is_file() and existing.stat().st_size > 0:
                             prev_ref = (getattr(job, "_source_refs", None) or {}).get(str(existing.resolve()))
                             if prev_ref and _queue_item_key(source, prev_ref) != item_k:
                                 continue
-                            part_files = list(dirs["input"].glob(f"{existing.name}*.part*")) + list(dirs["input"].glob(f".tmp_ytdlp_*{existing.stem[:8]}*"))
+                            part_files = list(dl_dir.glob(f"{existing.name}*.part*")) + list(dl_dir.glob(f".tmp_ytdlp_*{existing.stem[:8]}*"))
                             if not part_files:
                                 job.log(f"[Cache-Hit] File already downloaded in workspace: {existing.name} ({existing.stat().st_size} bytes). Skipping re-download.")
                                 job.start_file(item_name, phase="download", size=existing.stat().st_size, key=item_k)
@@ -786,7 +790,7 @@ async def run_transfer(job: JobState) -> None:
                 item_creds = item.get("credentials") or source.get("credentials") or {}
                 try:
                     path = await download_with_retry(
-                        lambda: item_src.download_file(item_creds, item, dirs["input"], job),
+                        lambda: item_src.download_file(item_creds, item, dl_dir, job),
                         progress=job, label=item_name,
                     )
                     actual_size = path.stat().st_size if (path and path.exists()) else item_size
@@ -815,7 +819,12 @@ async def run_transfer(job: JobState) -> None:
             if item_type == "folder":
                 has_folder_source = True
                 raw_name = str(item.get("name") or item.get("path") or item.get("id") or "folder").replace("\\", "/")
-                folder_dir = dirs["input"] / safe_name(PurePosixPath(raw_name).name or raw_name)
+                pfx_parts = [
+                    safe_name(p, is_dir=True)
+                    for p in str(item.get("_parent_prefix") or "").replace("\\", "/").strip("/").split("/")
+                    if p and p not in (".", "..")
+                ] if options.get("preserveFolderStructure") is not False else []
+                folder_dir = dirs["input"].joinpath(*pfx_parts, safe_name(PurePosixPath(raw_name).name or raw_name))
                 folder_dir.mkdir(parents=True, exist_ok=True)
                 failed_before = job.files_failed
                 item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider") or "").lower()
@@ -846,6 +855,8 @@ async def run_transfer(job: JobState) -> None:
             file_items = missing_file_items
             job.files_to_download = len(file_items)
         if file_items:
+            from ..providers.pikpak import register_pikpak_relay_candidates
+            register_pikpak_relay_candidates(job, file_items)
             effective_concurrency = max(1, min(concurrency, len(file_items)))
             job.log(f"Downloading {len(file_items)} file(s), up to {effective_concurrency} in parallel")
             if str(source.get("provider") or "").lower() == "links":
@@ -998,7 +1009,8 @@ async def run_transfer(job: JobState) -> None:
         if options.get("optimize_image") and items and isinstance(items[0], dict):
             await _ensure_item_parent_resolved(job, source, target, _live_options(job, options), src, items[0])
             eff_target, eff_dst = _item_upload_target(source, target, dst, items[0], _live_options(job, options))
-        preserve_tree = bool(options.get("preserveFolderStructure") or has_folder_source)
+        has_subpath_outputs = any(p.is_file() and p.parent != out_root for p in outputs)
+        preserve_tree = bool(options.get("preserveFolderStructure") or has_folder_source or has_subpath_outputs)
         if len(outputs) == 1 and outputs[0].is_file() and not preserve_tree:
             job.files_to_upload = 1
             result = await _upload_one_with_retry(job, eff_target, options, eff_dst, outputs[0])
@@ -1059,6 +1071,12 @@ async def run_transfer(job: JobState) -> None:
         # Nested finally: an await here can be interrupted by cancellation, and the credential
         # scrubbing below must run either way.
         try:
+            from ..providers.pikpak import flush_pikpak_relay_coordinator
+            saved_relay_cfg = (payload.get("source") or {}).get("relayConfig") if isinstance(payload, dict) else None
+            try:
+                await flush_pikpak_relay_coordinator(job, saved_relay_cfg)
+            except Exception:
+                pass
             await close_shared_clients()
         finally:
             try:
@@ -1604,6 +1622,8 @@ async def _run_plain_file_batches(job: JobState, dirs: dict[str, Path], source: 
             job.log("[Auto-Skip] Toàn bộ file riêng lẻ đã tồn tại ở đích. Bỏ qua tải!")
             return
     job.files_to_download = len(file_items)
+    from ..providers.pikpak import register_pikpak_relay_candidates
+    register_pikpak_relay_candidates(job, file_items)
     if not options.get("extract") and (not job.files_to_upload or not getattr(job, "_pipeline_preallocated", False)):
         job.files_to_upload = max(job.files_to_upload, len(file_items))
         job._pipeline_preallocated = True
@@ -1643,11 +1663,9 @@ async def _run_plain_file_batches(job: JobState, dirs: dict[str, Path], source: 
                     _finish_items(job, source, [item])
                     return []
 
-            dl_dir = batch_input
-            parent_pf = str(item.get("_parent_prefix") or "").strip("/")
-            if parent_pf:
-                dl_dir = batch_input / parent_pf
-                dl_dir.mkdir(parents=True, exist_ok=True)
+            rel_parts = _item_rel_dir_parts(item, live_opts)
+            dl_dir = batch_input.joinpath(*rel_parts) if rel_parts else batch_input
+            dl_dir.mkdir(parents=True, exist_ok=True)
 
             if item_name:
                 safe_cand = safe_name(item_name)
@@ -1829,13 +1847,24 @@ async def _expand_all_items_to_files(
         if item_type == "folder":
             raw_name = str(item.get("name") or item.get("path") or item.get("id") or "folder").replace("\\", "/")
             folder_name = safe_name(PurePosixPath(raw_name).name or raw_name, is_dir=True)
-            folder_files = await _expand_folder_files(item_src, item_creds, item, folder_name, job)
+            job_opts = (job.payload.get("options") if job and isinstance(getattr(job, "payload", None), dict) else None) or {}
+            pfx_parts = [
+                safe_name(p, is_dir=True)
+                for p in str(item.get("_parent_prefix") or "").replace("\\", "/").strip("/").split("/")
+                if p and p not in (".", "..")
+            ] if job_opts.get("preserveFolderStructure") is not False else []
+            folder_rel_root = "/".join([*pfx_parts, folder_name]) if pfx_parts else folder_name
+            folder_files = await _expand_folder_files(item_src, item_creds, item, folder_rel_root, job)
             if job and folder_files:
-                job.log(f"[Pipeline] Đã quét xong thư mục '{folder_name}': tổng cộng {len(folder_files)} file.")
+                job.log(f"[Pipeline] Đã quét xong thư mục '{folder_rel_root}': tổng cộng {len(folder_files)} file.")
             all_files.extend(folder_files)
         else:
             file_copy = dict(item)
-            if "_relative_path" not in file_copy:
+            job_opts = (job.payload.get("options") if job and isinstance(getattr(job, "payload", None), dict) else None) or {}
+            rel_parts = _item_rel_dir_parts(file_copy, job_opts)
+            if rel_parts:
+                file_copy["_relative_path"] = "/".join([*rel_parts, _item_name(item)])
+            elif "_relative_path" not in file_copy:
                 file_copy["_relative_path"] = _item_name(item)
             all_files.append(file_copy)
     return all_files
@@ -2014,6 +2043,8 @@ async def _run_smart_folder_batches(
 
             for b_idx, b_files in enumerate(file_batches, 1):
                 job.check_cancelled()
+                from ..providers.pikpak import register_pikpak_relay_candidates
+                register_pikpak_relay_candidates(job, b_files)
                 if len(file_batches) > 1:
                     job.log(f"[Smart Folder {idx}/{total_groups}] Đợt {b_idx}/{len(file_batches)}: Đang tải {len(b_files)} file của thư mục {f_name}...")
 
@@ -2043,7 +2074,7 @@ async def _run_smart_folder_batches(
                         job.start_file(it_name, phase="download", size=it_size, key=it_k)
                         it_prov = str(it.get("provider") or (it.get("meta") or {}).get("provider") or f_prov).lower()
                         it_src = PROVIDERS.get(it_prov, f_src)
-                        it_creds = it.get("credentials") if isinstance(it.get("credentials"), dict) else f_creds
+                        it_creds = it.get("credentials") if (isinstance(it.get("credentials"), dict) and (it.get("credentials") or it_prov == "links")) else f_creds
                         try:
                             p = await download_with_retry(
                                 lambda: it_src.download_file(it_creds, it, target_dir, job),
@@ -2248,6 +2279,8 @@ async def _run_file_pipeline_batches(
 
     job.files_to_download = len(file_items)
     job.files_to_upload = len(file_items)
+    from ..providers.pikpak import register_pikpak_relay_candidates
+    register_pikpak_relay_candidates(job, file_items)
     job._pipeline_preallocated = True
     job._upload_log_total = len(file_items)
     job._upload_log_done = 0
@@ -2687,10 +2720,43 @@ def _finish_items(job: JobState, source: dict[str, Any], items: list[dict[str, A
             seen_completed.add(key)
     job.save_state()
 
+def _item_rel_dir_parts(item: dict[str, Any], options: dict[str, Any] | None = None) -> list[str]:
+    opts = options or {}
+    if opts.get("preserveFolderStructure") is False or opts.get("preserve_folder_structure") is False:
+        return []
+    rel = str(item.get("_relative_path") or item.get("relative_path") or "").replace("\\", "/").strip("/")
+    if rel and "/" in rel:
+        raw_dir = PurePosixPath(rel).parent.as_posix()
+    else:
+        raw_dir = str(item.get("relative_dir") or item.get("_parent_prefix") or "").replace("\\", "/").strip("/")
+    if not raw_dir or raw_dir == ".":
+        return []
+    return [safe_name(p, is_dir=True) for p in raw_dir.split("/") if p and p not in (".", "..")]
+
+
 def _item_scope(source: dict[str, Any], item: dict[str, Any]) -> tuple[str, str]:
     provider = str(item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider") or "").lower()
     account = str(item.get("accountId") or item.get("account_id") or (item.get("meta") or {}).get("accountId") or (item.get("meta") or {}).get("account_id") or source.get("accountId") or source.get("account_id") or "")
     return provider, account
+
+
+def _logical_item_scope(source: dict[str, Any], item: dict[str, Any]) -> tuple[str, str]:
+    provider, account = _item_scope(source, item)
+    relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
+    if relay.get("used"):
+        orig_prov = str(relay.get("provider") or "").lower() or provider
+        relay_acc = str(relay.get("accountId") or relay.get("account_id") or "")
+        orig_acc = str(relay.get("sourceAccountId") or "").strip()
+        if not orig_acc:
+            if provider != "links" and account and account != relay_acc:
+                orig_acc = account
+            else:
+                src_acc = str(source.get("accountId") or source.get("account_id") or "")
+                if src_acc and src_acc != relay_acc:
+                    orig_acc = src_acc
+        return orig_prov, orig_acc
+    return provider, account
+
 
 def _record_optimized_skip(job: JobState, item: dict[str, Any], status: str) -> None:
     name = str(item.get("name") or item.get("path") or item.get("id") or "file").replace("\\", "/")
@@ -2716,16 +2782,24 @@ def _should_use_source_item_folder(
         return False
 
     provider, account = _item_scope(source, item)
+    orig_prov, orig_acc = _logical_item_scope(source, item)
     source_provider, source_account = _item_scope({}, source)
     target_provider = str(target.get("provider") or "").lower()
     target_account = str(target.get("accountId") or target.get("account_id") or "")
     relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
-    relay_orig_prov = str(relay.get("provider") or "").lower() if relay.get("used") else ""
+    src_relay = source.get("relay") if isinstance(source.get("relay"), dict) else {}
 
-    if dest_mode == "source" and provider == "links" and relay_orig_prov and relay_orig_prov == target_provider:
-        return True
+    if relay.get("used") or (src_relay.get("used") and source_provider == "links"):
+        if orig_prov and orig_prov == target_provider and (not orig_acc or orig_acc == target_account):
+            if dest_mode == "source":
+                return True
+            if opts.get("optimize_image"):
+                t_folder = target.get("folder") if isinstance(target.get("folder"), dict) else {}
+                raw_tf = str(t_folder.get("id") or t_folder.get("path") or "").strip()
+                if raw_tf in {"", "/", "root", "id:root"}:
+                    return True
 
-    mixed_source_scope = len({_item_scope(source, it) for it in (source.get("items") or []) if isinstance(it, dict)}) > 1
+    mixed_source_scope = len({_logical_item_scope(source, it) for it in (source.get("items") or []) if isinstance(it, dict)}) > 1
     if target_provider != source_provider or target_account != source_account:
         return False
     if mixed_source_scope or dest_mode == "source":
@@ -2764,8 +2838,8 @@ async def _ensure_item_parent_resolved(
     lookup_prov = provider
     lookup_creds = item.get("credentials") or source.get("credentials") or {}
     lookup_item = item
-    if provider == "links" and relay.get("used") and relay.get("provider") and relay.get("sourceId"):
-        lookup_prov = str(relay.get("provider") or "").lower()
+    if relay.get("used") and relay.get("sourceId"):
+        lookup_prov = str(relay.get("provider") or provider).lower()
         if lookup_prov == str(target.get("provider") or "").lower():
             lookup_creds = target.get("credentials") or lookup_creds
         lookup_item = {**item, "id": relay.get("sourceId")}
@@ -2803,14 +2877,16 @@ def _item_upload_target(
     options: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Any]:
     provider, account = _item_scope(source, item)
+    orig_prov, orig_acc = _logical_item_scope(source, item)
     source_provider, source_account = _item_scope({}, source)
     target_provider = str(target.get("provider") or "").lower()
     target_account = str(target.get("accountId") or target.get("account_id") or "")
     use_item_folder = _should_use_source_item_folder(source, target, options, item)
     relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
-    relay_orig_prov = str(relay.get("provider") or "").lower() if relay.get("used") else ""
-    if use_item_folder and provider == "links" and relay_orig_prov and relay_orig_prov == target_provider:
-        return {**target, "folder": _item_target_folder(target.get("folder") or {}, item)}, dst
+    if relay.get("used"):
+        if use_item_folder and orig_prov == target_provider and (not orig_acc or orig_acc == target_account):
+            return {**target, "folder": _item_target_folder(target.get("folder") or {}, item)}, dst
+        return target, dst
     if target_provider != source_provider or target_account != source_account:
         return target, dst
     if use_item_folder and provider == target_provider and account == target_account:

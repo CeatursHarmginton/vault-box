@@ -15,9 +15,13 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
-from .base import BaseProvider, ProviderFailure, safe_name, stream_download
+from .base import BaseProvider, ProviderFailure, _loop_store, dict_lock, safe_name, shared_client, stream_download
 from ..config import PIKPAK_UPLOAD_CONCURRENCY
 from ..jobs.progress import JobState
+
+RELAY_MICRO_BATCH_MAX_FILES = 32
+RELAY_MICRO_BATCH_MAX_BYTES = 20 * 1024 * 1024 * 1024
+RELAY_DELETE_FLUSH_THRESHOLD = 8
 
 API = "https://api-drive.mypikpak.com"
 USER = "https://user.mypikpak.com"
@@ -38,6 +42,69 @@ def _task_id(data: dict[str, Any]) -> str:
 
 def _file_id(data: dict[str, Any]) -> str:
     return str((data.get("file") or data).get("id") or "")
+
+
+def _norm_pikpak_parent_id(raw: Any) -> str:
+    val = str(raw or "").strip()
+    if val.startswith("id:"):
+        val = val[3:].strip()
+    if val in {"", "/", "root", "*"}:
+        return ""
+    return val
+
+
+def _norm_relay_name(name: Any) -> str:
+    return str(name or "").strip().casefold()
+
+
+def _extract_item_parent_hint(item: dict[str, Any]) -> str:
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    parent_folder = item.get("_parent_folder") if isinstance(item.get("_parent_folder"), dict) else {}
+    explicit = _norm_pikpak_parent_id(
+        item.get("real_parent_id")
+        or item.get("parent_id")
+        or item.get("parentId")
+        or meta.get("real_parent_id")
+        or meta.get("parent_id")
+        or meta.get("parentId")
+        or ""
+    )
+    if explicit:
+        return explicit
+    rel = str(item.get("_relative_path") or "").replace("\\", "/").strip("/")
+    if rel and "/" in rel:
+        parent_dir = str(Path(rel).parent.as_posix()).strip("/")
+        if parent_dir and parent_dir != ".":
+            return f"rel:{parent_dir}"
+    pf_id = _norm_pikpak_parent_id(parent_folder.get("id") or "")
+    if pf_id:
+        return pf_id
+    pf_pfx = str(item.get("_parent_prefix") or item.get("relative_dir") or "").replace("\\", "/").strip("/")
+    if pf_pfx:
+        return f"rel:{pf_pfx}"
+    return ""
+
+
+def _partition_share_item_chunks(items: list[dict[str, Any]]) -> list[list[str]]:
+    """Group items so each PikPak share/restore call has a uniform parent hint and unique filenames."""
+    chunks: list[tuple[str, set[str], list[str]]] = []
+    for it in items:
+        fid = str(it.get("id") or "").strip()
+        if not fid:
+            continue
+        p_hint = str(it.get("parent_id") or "")
+        n_key = _norm_relay_name(it.get("name") or fid)
+        placed = False
+        for ch_parent, ch_names, ch_fids in chunks:
+            if ch_parent == p_hint and (not n_key or n_key not in ch_names):
+                ch_fids.append(fid)
+                if n_key:
+                    ch_names.add(n_key)
+                placed = True
+                break
+        if not placed:
+            chunks.append((p_hint, {n_key} if n_key else set(), [fid]))
+    return [ch_fids for _, _, ch_fids in chunks if ch_fids]
 
 def _token(c: dict[str, Any]) -> tuple[str, str]:
     if c.get("encoded_token"):
@@ -106,6 +173,11 @@ class PikPakSession:
         self.user_id = str(c.get("user_id") or c.get("sub") or "")
         self.captcha = ""
 
+    def account_key(self) -> str:
+        c = self.credentials if isinstance(self.credentials, dict) else {}
+        raw = str(c.get("account_id") or c.get("accountId") or self.user_id or self.refresh_token or self.device_id or "")
+        return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16] if raw else str(id(self.credentials))
+
     def headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         if not self.access_token:
             raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "PikPak access token missing")
@@ -115,35 +187,72 @@ class PikPakSession:
         h.update(extra or {})
         return h
 
+    @staticmethod
+    def _api_client() -> httpx.AsyncClient:
+        return shared_client(
+            "pikpak:api",
+            timeout=httpx.Timeout(60.0, connect=20.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+
+    def _persist_tokens_to_credentials(self) -> None:
+        if not isinstance(self.credentials, dict):
+            return
+        self.credentials["access_token"] = self.access_token
+        if self.refresh_token:
+            self.credentials["refresh_token"] = self.refresh_token
+        if self.user_id:
+            self.credentials["user_id"] = self.user_id
+        if self.access_token and self.refresh_token:
+            self.credentials["encoded_token"] = base64.b64encode(
+                json.dumps({"access_token": self.access_token, "refresh_token": self.refresh_token}).encode("utf-8")
+            ).decode("ascii")
+
     async def refresh(self) -> bool:
         if not self.refresh_token:
             return False
-        body: dict[str, Any] = {
-            "client_id": WEB_CLIENT_ID if str(self.device_id).startswith("wdi") else CLIENT_ID,
-            "refresh_token": self.refresh_token,
-            "grant_type": "refresh_token",
-        }
-        if not str(self.device_id).startswith("wdi"):
-            body["client_secret"] = CLIENT_SECRET
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.post(f"{USER}/v1/auth/token", json=body, headers={"Content-Type": "application/json", "Accept": "application/json"})
-        if resp.status_code >= 400:
-            return False
-        data = resp.json() if resp.text else {}
-        if not data.get("access_token"):
-            return False
-        self.access_token = str(data["access_token"])
-        self.refresh_token = str(data.get("refresh_token") or self.refresh_token)
-        if data.get("sub") or data.get("user_id"):
-            self.user_id = str(data.get("sub") or data.get("user_id"))
-        return True
+        locks = _loop_store("pikpak:refresh_locks")
+        failed_tok = self.access_token
+        async with dict_lock(locks, self.refresh_token):
+            if isinstance(self.credentials, dict):
+                cur_access, cur_refresh = _token(self.credentials)
+                if cur_access and cur_access != failed_tok:
+                    self.access_token = cur_access
+                    if cur_refresh:
+                        self.refresh_token = cur_refresh
+                    return True
+            body: dict[str, Any] = {
+                "client_id": WEB_CLIENT_ID if str(self.device_id).startswith("wdi") else CLIENT_ID,
+                "refresh_token": self.refresh_token,
+                "grant_type": "refresh_token",
+            }
+            if not str(self.device_id).startswith("wdi"):
+                body["client_secret"] = CLIENT_SECRET
+            resp = await self._api_client().post(
+                f"{USER}/v1/auth/token",
+                json=body,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                timeout=20.0,
+            )
+            if resp.status_code >= 400:
+                return False
+            data = resp.json() if resp.text else {}
+            if not data.get("access_token"):
+                return False
+            self.access_token = str(data["access_token"])
+            self.refresh_token = str(data.get("refresh_token") or self.refresh_token)
+            if data.get("sub") or data.get("user_id"):
+                self.user_id = str(data.get("sub") or data.get("user_id"))
+            self._persist_tokens_to_credentials()
+            return True
 
     async def req(self, method: str, url: str, **kw: Any) -> dict[str, Any]:
         extra_headers = kw.pop("headers", None)
-        async with httpx.AsyncClient(timeout=None, follow_redirects=True) as client:
+        client = self._api_client()
+        resp = await client.request(method, url, headers=self.headers(extra_headers), **kw)
+        if resp.status_code == 401 and self.refresh_token and await self.refresh():
             resp = await client.request(method, url, headers=self.headers(extra_headers), **kw)
-            if resp.status_code == 401 and self.refresh_token and await self.refresh():
-                resp = await client.request(method, url, headers=self.headers(extra_headers), **kw)
         if resp.status_code == 401:
             raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "PikPak token expired or revoked")
         try:
@@ -188,11 +297,12 @@ class PikPakProvider(BaseProvider):
 
     async def list_files(self, credentials: dict[str, Any], path_or_id: str) -> dict[str, Any]:
         s = PikPakSession(credentials)
+        norm_pid = _norm_pikpak_parent_id(path_or_id)
         items: list[dict[str, Any]] = []
         page_token: str | None = None
         while True:
             params: dict[str, Any] = {
-                "parent_id": path_or_id or None,
+                "parent_id": norm_pid or None,
                 "thumbnail_size": "SIZE_SMALL",
                 "limit": "1000",
                 "filters": json.dumps({"trashed": {"eq": False}, "phase": {"eq": "PHASE_TYPE_COMPLETE"}}),
@@ -208,12 +318,16 @@ class PikPakProvider(BaseProvider):
                 finally:
                     s.captcha = ""
             for f in data.get("files") or []:
-                items.append({
+                f_pid = _norm_pikpak_parent_id(f.get("parent_id") or norm_pid)
+                entry: dict[str, Any] = {
                     "id": f.get("id"),
                     "name": f.get("name"),
                     "type": "folder" if f.get("kind") == "drive#folder" else "file",
                     "size": f.get("size"),
-                })
+                }
+                if f_pid:
+                    entry["parent_id"] = f_pid
+                items.append(entry)
             next_token = str(data.get("next_page_token") or "")
             if not next_token or next_token == page_token:
                 break
@@ -277,12 +391,18 @@ class PikPakProvider(BaseProvider):
         raise last or ProviderFailure("DOWNLOAD_FAILED", f"PikPak {path} failed")
 
     async def _create_share(self, s: PikPakSession, file_id: str) -> tuple[str, str]:
+        return await self._create_share_batch(s, [file_id])
+
+    async def _create_share_batch(self, s: PikPakSession, file_ids: list[str]) -> tuple[str, str]:
+        clean_ids = [str(fid).strip() for fid in file_ids if str(fid or "").strip()]
+        if not clean_ids:
+            raise ProviderFailure("DOWNLOAD_FAILED", "PikPak share requires at least one file_id")
         data = await self._share_req(
             s,
             "POST",
             "/drive/v1/share",
             json={
-                "file_ids": [file_id],
+                "file_ids": clean_ids,
                 "share_to": "publiclink",
                 "pass_code_option": "NOT_REQUIRED",
                 "expiration_days": 1,
@@ -292,6 +412,137 @@ class PikPakProvider(BaseProvider):
         if not share_id:
             raise ProviderFailure("DOWNLOAD_FAILED", "PikPak share did not return share_id")
         return share_id, str(data.get("pass_code") or "")
+
+    @staticmethod
+    def _relay_server_headers(relay_cfg: dict[str, Any]) -> tuple[str, dict[str, str]]:
+        api_base = str(relay_cfg.get("api_base_url") or "").strip().rstrip("/")
+        creds = relay_cfg.get("credentials") if isinstance(relay_cfg.get("credentials"), dict) else {}
+        token = str(creds.get("access_token") or relay_cfg.get("license_key") or "").strip()
+        device_id = str(creds.get("device_id") or "").strip()
+        if not api_base or not token:
+            raise ProviderFailure("DOWNLOAD_FAILED", "Relay server credentials missing")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-VaultBox-Client": "desktop",
+            "X-VaultBox-Device-ID": device_id,
+            "User-Agent": "VaultBox/desktop",
+        }
+        return api_base, headers
+
+    async def _release_server_quota(
+        self,
+        relay_cfg: dict[str, Any],
+        *,
+        task_ids: list[str] | None = None,
+        reservation_ids: list[str] | None = None,
+    ) -> None:
+        if str(relay_cfg.get("mode") or "").lower() != "vaultbox_server":
+            return
+        t_ids = [str(x).strip() for x in (task_ids or []) if str(x or "").strip()]
+        r_ids = [str(x).strip() for x in (reservation_ids or []) if str(x or "").strip()]
+        if not t_ids and not r_ids:
+            return
+        try:
+            api_base, headers = self._relay_server_headers(relay_cfg)
+            client = shared_client(
+                "pikpak:relay_server",
+                timeout=httpx.Timeout(15.0, connect=5.0),
+                follow_redirects=True,
+            )
+            await client.post(
+                f"{api_base}/api/pikpak-relay/quota/release",
+                headers=headers,
+                json={"task_ids": t_ids, "reservation_ids": r_ids},
+            )
+        except Exception:
+            pass
+
+    async def _plan_relay_micro_batch(
+        self,
+        relay_cfg: dict[str, Any],
+        items: list[dict[str, Any]],
+        *,
+        round_idx: int = 0,
+    ) -> dict[str, Any]:
+        mode = str(relay_cfg.get("mode") or "").lower()
+        if mode == "vaultbox_server":
+            api_base, headers = self._relay_server_headers(relay_cfg)
+            client = shared_client(
+                "pikpak:relay_server",
+                timeout=httpx.Timeout(25.0, connect=5.0),
+                follow_redirects=True,
+            )
+            payload = {
+                "source_account_id": str(relay_cfg.get("source_account_id") or ""),
+                "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
+                "allow_partial": True,
+                "source_items": [
+                    {
+                        "file_id": item["id"],
+                        "source_item_key": item["id"],
+                        "size": max(1, int(item.get("size") or 1)),
+                        "source_meta": {"name": item.get("name") or item["id"], "size": max(1, int(item.get("size") or 1))},
+                    }
+                    for item in items
+                ],
+            }
+            resp = await client.post(f"{api_base}/api/pikpak-relay/download/batch-plan", headers=headers, json=payload)
+            data = resp.json() if resp.content else {}
+            if resp.status_code == 404 and str(data.get("message") or data.get("error") or "").lower() in {"route not found", "not_found"}:
+                total_sz = sum(max(1, int(it.get("size") or 1)) for it in items)
+                resp = await client.post(
+                    f"{api_base}/api/pikpak-relay/download",
+                    headers=headers,
+                    json={
+                        "file_id": items[0]["id"],
+                        "source_account_id": str(relay_cfg.get("source_account_id") or ""),
+                        "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
+                        "action": "download",
+                        "file_size": total_sz,
+                        "allow_mutation": True,
+                    },
+                )
+                single = resp.json() if resp.content else {}
+                if resp.status_code >= 400 or not single.get("ok"):
+                    raise ProviderFailure(
+                        "DOWNLOAD_FAILED",
+                        str(single.get("message") or single.get("reason") or single.get("error") or f"HTTP {resp.status_code}"),
+                        {"error_code": single.get("error") or single.get("code") or ""},
+                    )
+                return {
+                    "batches": [{
+                        "task_id": str(single.get("task_id") or ""),
+                        "reservation_id": "",
+                        "client_relay": single.get("client_relay"),
+                        "relay": single.get("relay"),
+                        "items": [{"file_id": it["id"], "size": max(1, int(it.get("size") or 1))} for it in items],
+                    }],
+                    "unassigned_items": [],
+                }
+            if resp.status_code >= 400 or not data.get("ok"):
+                err_code = str(data.get("error") or data.get("code") or "")
+                raise ProviderFailure(
+                    "DOWNLOAD_FAILED",
+                    str(data.get("message") or data.get("reason") or err_code or f"HTTP {resp.status_code}"),
+                    {"error_code": err_code},
+                )
+            return data
+
+        accounts = [a for a in (relay_cfg.get("accounts") or []) if isinstance(a, dict) and isinstance(a.get("credentials"), dict)]
+        if not accounts:
+            raise ProviderFailure("DOWNLOAD_FAILED", "No local PikPak relay accounts available")
+        chosen = accounts[round_idx % len(accounts)]
+        return {
+            "batches": [{
+                "task_id": "",
+                "reservation_id": "",
+                "local_credentials": chosen["credentials"],
+                "local_label": str(chosen.get("label") or chosen.get("account_id") or "Local Relay"),
+                "items": [{"file_id": it["id"], "size": max(1, int(it.get("size") or 1))} for it in items],
+            }],
+            "unassigned_items": [],
+        }
 
     async def _acquire_relay_session(
         self,
@@ -304,33 +555,25 @@ class PikPakProvider(BaseProvider):
     ) -> tuple[PikPakSession, str]:
         mode = str(relay_cfg.get("mode") or "").lower()
         if mode == "vaultbox_server":
-            api_base = str(relay_cfg.get("api_base_url") or "").strip().rstrip("/")
-            creds = relay_cfg.get("credentials") if isinstance(relay_cfg.get("credentials"), dict) else {}
-            token = str(creds.get("access_token") or relay_cfg.get("license_key") or "").strip()
-            device_id = str(creds.get("device_id") or "").strip()
-            if not api_base or not token:
-                raise ProviderFailure("DOWNLOAD_FAILED", "Relay server credentials missing")
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "X-VaultBox-Client": "desktop",
-                "X-VaultBox-Device-ID": device_id,
-                "User-Agent": "VaultBox/desktop",
-            }
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0), follow_redirects=True) as client:
-                resp = await client.post(
-                    f"{api_base}/api/pikpak-relay/download",
-                    headers=headers,
-                    json={
-                        "file_id": file_id,
-                        "source_account_id": str(relay_cfg.get("source_account_id") or ""),
-                        "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
-                        "action": "download",
-                        "file_size": int(file_size or 0),
-                        "allow_mutation": True,
-                        "source_share": {"share_id": share_id, "pass_code": pass_code},
-                    },
-                )
+            api_base, headers = self._relay_server_headers(relay_cfg)
+            client = shared_client(
+                "pikpak:relay_server",
+                timeout=httpx.Timeout(20.0, connect=5.0),
+                follow_redirects=True,
+            )
+            resp = await client.post(
+                f"{api_base}/api/pikpak-relay/download",
+                headers=headers,
+                json={
+                    "file_id": file_id,
+                    "source_account_id": str(relay_cfg.get("source_account_id") or ""),
+                    "source_account_hash": str(relay_cfg.get("source_account_hash") or ""),
+                    "action": "download",
+                    "file_size": int(file_size or 0),
+                    "allow_mutation": True,
+                    "source_share": {"share_id": share_id, "pass_code": pass_code},
+                },
+            )
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400 or not data.get("ok"):
                 raise ProviderFailure("DOWNLOAD_FAILED", str(data.get("message") or data.get("reason") or data.get("error") or f"HTTP {resp.status_code}"))
@@ -346,16 +589,19 @@ class PikPakProvider(BaseProvider):
         chosen = accounts[attempt_idx % len(accounts)]
         return PikPakSession(chosen["credentials"]), str(chosen.get("label") or chosen.get("account_id") or "Local Relay")
 
-    async def _restore_to_relay(
+    async def _restore_batch_to_relay(
         self,
         relay_s: PikPakSession,
         share_id: str,
         pass_code: str,
-        file_id: str,
+        file_ids: list[str],
         progress: JobState,
         *,
-        timeout: float = 90.0,
-    ) -> str:
+        timeout: float = 120.0,
+    ) -> dict[str, str]:
+        clean_ids = [str(fid).strip() for fid in file_ids if str(fid or "").strip()]
+        if not clean_ids:
+            return {}
         params: dict[str, Any] = {"share_id": share_id, "limit": "100", "thumbnail_size": "SIZE_LARGE", "order": "3"}
         if pass_code:
             params["pass_code"] = pass_code
@@ -368,8 +614,8 @@ class PikPakProvider(BaseProvider):
             json={
                 "share_id": share_id,
                 "pass_code_token": pass_code_token,
-                "file_ids": [file_id],
-                "params": {"trace_file_ids": file_id},
+                "file_ids": clean_ids,
+                "params": {"trace_file_ids": ",".join(clean_ids)},
             },
         )
         task_id = str(restore.get("restore_task_id") or restore.get("task_id") or "")
@@ -392,14 +638,112 @@ class PikPakProvider(BaseProvider):
                     mapping = json.loads((task.get("params") or {}).get("trace_file_ids") or "{}")
                 except Exception:
                     mapping = {}
-                relay_fid = str(mapping.get(file_id) or next((v for v in mapping.values() if v), "") or "")
-                if not relay_fid:
+                out: dict[str, str] = {}
+                for fid in clean_ids:
+                    rfid = str(mapping.get(fid) or "")
+                    if rfid:
+                        out[fid] = rfid
+                if not out and len(clean_ids) == 1:
+                    fallback_fid = str(next((v for v in mapping.values() if v), "") or "")
+                    if fallback_fid:
+                        out[clean_ids[0]] = fallback_fid
+                if not out:
                     raise ProviderFailure("DOWNLOAD_FAILED", "PikPak restore returned no relay file id")
-                return relay_fid
+                return out
             if phase == "PHASE_TYPE_ERROR":
                 raise ProviderFailure("DOWNLOAD_FAILED", "PikPak restore task failed", {"task": task})
             await asyncio.sleep(1.5)
         raise ProviderFailure("DOWNLOAD_FAILED", "PikPak restore task timed out")
+
+    async def _restore_to_relay(
+        self,
+        relay_s: PikPakSession,
+        share_id: str,
+        pass_code: str,
+        file_id: str,
+        progress: JobState,
+        *,
+        timeout: float = 90.0,
+    ) -> str:
+        mapping = await self._restore_batch_to_relay(relay_s, share_id, pass_code, [file_id], progress, timeout=timeout)
+        relay_fid = str(mapping.get(file_id) or next(iter(mapping.values()), "") or "")
+        if not relay_fid:
+            raise ProviderFailure("DOWNLOAD_FAILED", "PikPak restore returned no relay file id")
+        return relay_fid
+
+    async def _share_and_restore_chunk(
+        self,
+        src_session: PikPakSession,
+        relay_session: PikPakSession,
+        file_ids: list[str],
+        progress: JobState,
+    ) -> dict[str, str]:
+        if not file_ids:
+            return {}
+        try:
+            share_id, pass_code = await self._create_share_batch(src_session, file_ids)
+            mapping = await self._restore_batch_to_relay(relay_session, share_id, pass_code, file_ids, progress)
+            if len(mapping) < len(file_ids) and len(file_ids) > 1:
+                missing_ids = [fid for fid in file_ids if fid not in mapping]
+                for m_fid in missing_ids:
+                    sub_map = await self._share_and_restore_chunk(src_session, relay_session, [m_fid], progress)
+                    mapping.update(sub_map)
+            return mapping
+        except Exception as exc:
+            if exc.__class__.__name__ == "JobCancelled":
+                raise
+            if isinstance(exc, ProviderFailure) and exc.code == "INVALID_PROVIDER_CREDENTIALS":
+                raise
+            if len(file_ids) <= 1:
+                return {}
+            mid = len(file_ids) // 2
+            left = await self._share_and_restore_chunk(src_session, relay_session, file_ids[:mid], progress)
+            right = await self._share_and_restore_chunk(src_session, relay_session, file_ids[mid:], progress)
+            return {**left, **right}
+
+    async def _share_and_restore_items(
+        self,
+        src_session: PikPakSession,
+        relay_session: PikPakSession,
+        items: list[dict[str, Any]],
+        progress: JobState,
+    ) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for chunk_fids in _partition_share_item_chunks(items):
+            part = await self._share_and_restore_chunk(src_session, relay_session, chunk_fids, progress)
+            out.update(part)
+        return out
+
+    async def _ensure_batch_item_sizes(self, src_session: PikPakSession, items: list[dict[str, Any]]) -> None:
+        missing = [it for it in items if int(it.get("size") or 0) <= 0]
+        if not missing:
+            return
+        sem = asyncio.Semaphore(6)
+
+        async def _probe(it: dict[str, Any]) -> None:
+            async with sem:
+                try:
+                    info = await self._file_info(src_session, str(it["id"]))
+                    sz = int(info.get("size") or 0)
+                    if sz > 0:
+                        it["size"] = sz
+                    if not it.get("name") and info.get("name"):
+                        it["name"] = str(info["name"])
+                    pid = _norm_pikpak_parent_id(info.get("parent_id") or "")
+                    if pid and not it.get("parent_id"):
+                        it["parent_id"] = pid
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(_probe(it) for it in missing))
+
+    def _has_custom_single_relay_hooks(self) -> bool:
+        cls = type(self)
+        return (
+            cls._create_share is not PikPakProvider._create_share
+            or cls._acquire_relay_session is not PikPakProvider._acquire_relay_session
+            or cls._restore_to_relay is not PikPakProvider._restore_to_relay
+        )
 
     async def _download_via_relay(
         self,
@@ -411,17 +755,34 @@ class PikPakProvider(BaseProvider):
     ) -> Path:
         fid = str(file_ref.get("id") or "")
         file_size = int(file_ref.get("size") or 0)
+        file_name = str(file_ref.get("name") or fid)
+
+        if not self._has_custom_single_relay_hooks():
+            coordinator = _get_or_create_relay_coordinator(progress)
+            coordinator.seed_from_job(progress)
+            coordinator.enqueue_items([file_ref])
+            await asyncio.sleep(0)
+            if coordinator.should_use_micro_batch(fid):
+                entry = await coordinator.acquire_entry(self, credentials, fid, file_size, file_name, progress, relay_cfg)
+                try:
+                    info = await self._file_info(entry.relay_session, entry.relay_fid)
+                    urls = self._extract_download_urls(info)
+                    if not urls:
+                        raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
+                    dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
+                    progress.set(step="downloading", current_file=dest.name)
+                    progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
+                    return await self._download_urls(urls, dest, progress, file_ref)
+                finally:
+                    await coordinator.release_entry(self, fid, relay_cfg)
+
         src_session = PikPakSession(credentials)
         share_id, pass_code = await self._create_share(src_session, fid)
         relay_session, relay_label = await self._acquire_relay_session(relay_cfg, fid, file_size, share_id, pass_code)
         relay_fid = ""
         try:
             relay_fid = await self._restore_to_relay(relay_session, share_id, pass_code, fid, progress)
-            relay_session.captcha = await relay_session.captcha_init(f"GET:/drive/v1/files/{relay_fid}")
-            try:
-                info = await relay_session.req("GET", f"{API}/drive/v1/files/{relay_fid}")
-            finally:
-                relay_session.captcha = ""
+            info = await self._file_info(relay_session, relay_fid)
             urls = self._extract_download_urls(info)
             if not urls:
                 raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
@@ -452,11 +813,7 @@ class PikPakProvider(BaseProvider):
                 progress.log(f"[PikPak-Relay] Fallback to direct source for {file_ref.get('name') or fid}: {exc}")
 
         s = PikPakSession(credentials)
-        s.captcha = await s.captcha_init(f"GET:/drive/v1/files/{fid}")
-        try:
-            info = await s.req("GET", f"{API}/drive/v1/files/{fid}")
-        finally:
-            s.captcha = ""
+        info = await self._file_info(s, fid)
         urls = self._extract_download_urls(info)
         if not urls:
             raise ProviderFailure("DOWNLOAD_FAILED", "PikPak did not return download url")
@@ -464,8 +821,18 @@ class PikPakProvider(BaseProvider):
         progress.set(step="downloading", current_file=dest.name)
         return await self._download_urls(urls, dest, progress, file_ref)
 
+    def _folder_bucket(self, s: PikPakSession) -> dict[str, Any]:
+        return _loop_store(f"{self.name}:folders").setdefault(s.account_key(), {})
+
+    def _folder_locks(self, s: PikPakSession) -> dict[Any, asyncio.Lock]:
+        return self._folder_bucket(s).setdefault("locks", {})
+
+    def _folder_cache(self, s: PikPakSession) -> dict[Any, str]:
+        return self._folder_bucket(s).setdefault("cache", {})
+
     async def _create_folder(self, s: PikPakSession, parent_id: str, name: str) -> str:
-        payload = {"kind": "drive#folder", "name": name, "parent_id": parent_id or ""}
+        norm_pid = _norm_pikpak_parent_id(parent_id)
+        payload = {"kind": "drive#folder", "name": name, "parent_id": norm_pid}
         last: Exception | None = None
         data: dict[str, Any] = {}
         for action in ("", f"POST:{API}/drive/v1/files", "POST:/drive/v1/files"):
@@ -483,14 +850,32 @@ class PikPakProvider(BaseProvider):
         return str((data.get("file") or data).get("id") or "")
 
     async def _ensure_relative_parent(self, s: PikPakSession, parent_id: str, relative_path: str) -> str:
-        current = parent_id or ""
-        for part in [p for p in Path(relative_path).parent.as_posix().split("/") if p and p != "."]:
-            try:
-                listing = await self.list_files(s.credentials, current)
-            except ProviderFailure:
-                listing = {"items": []}
-            match = next((i for i in listing.get("items") or [] if i.get("type") == "folder" and i.get("name") == part), None)
-            current = str(match.get("id")) if match else await self._create_folder(s, current, part)
+        cache = self._folder_cache(s)
+        locks = self._folder_locks(s)
+        current = _norm_pikpak_parent_id(parent_id)
+        rel_posix = str(relative_path or "").replace("\\", "/")
+        for part in [p for p in Path(rel_posix).parent.as_posix().split("/") if p and p != "."]:
+            key = (current, part)
+            known = cache.get(key)
+            if known:
+                current = known
+                continue
+            # Single-flight per (parent_id, folder_name): concurrent uploads must never create duplicate folders.
+            async with dict_lock(locks, key):
+                known = cache.get(key)
+                if not known:
+                    try:
+                        listing = await self.list_files(s.credentials, current)
+                    except ProviderFailure:
+                        listing = {"items": []}
+                    match = next(
+                        (i for i in listing.get("items") or [] if i.get("type") == "folder" and i.get("name") == part and i.get("id")),
+                        None,
+                    )
+                    known = str(match.get("id")) if match else await self._create_folder(s, current, part)
+                    if known:
+                        cache[key] = known
+            current = known
         return current
 
     async def _wait_upload_task(self, s: PikPakSession, task_id: str, progress: JobState, timeout: float = 120.0, poll: float = 2.0) -> dict[str, Any]:
@@ -712,3 +1097,428 @@ class PikPakProvider(BaseProvider):
                 except Exception:
                     pass
             raise
+
+
+class _RelayBucketLease:
+    def __init__(
+        self,
+        *,
+        relay_session: PikPakSession,
+        relay_label: str,
+        task_id: str,
+        reservation_id: str,
+        cleanup_after_download: bool,
+        active_source_fids: set[str],
+        source_names_by_fid: dict[str, str] | None = None,
+    ) -> None:
+        self.relay_session = relay_session
+        self.relay_label = relay_label
+        self.task_id = task_id
+        self.reservation_id = reservation_id
+        self.cleanup_after_download = cleanup_after_download
+        self.active_source_fids = set(active_source_fids)
+        self.source_names_by_fid = dict(source_names_by_fid or {})
+        self.pending_delete_fids: list[str] = []
+        self.pending_delete_names: set[str] = set()
+        self.quota_released = False
+
+
+class _StagedRelayEntry:
+    def __init__(
+        self,
+        *,
+        source_fid: str,
+        relay_fid: str,
+        relay_session: PikPakSession,
+        relay_label: str,
+        lease: _RelayBucketLease,
+    ) -> None:
+        self.source_fid = source_fid
+        self.relay_fid = relay_fid
+        self.relay_session = relay_session
+        self.relay_label = relay_label
+        self.lease = lease
+
+
+class _PikPakRollingRelayCoordinator:
+    """Coalesces large PikPak download queues into rolling micro-batches on Colab."""
+
+    def __init__(self) -> None:
+        self._seeded = False
+        self._pending_order: list[str] = []
+        self._pending_meta: dict[str, dict[str, Any]] = {}
+        self._staged: dict[str, _StagedRelayEntry] = {}
+        self._consumed: set[str] = set()
+        self._leases: list[_RelayBucketLease] = []
+        self._batch_round = 0
+        self._lock: asyncio.Lock | None = None
+        self._lease_lock: asyncio.Lock | None = None
+        self._freed_event: asyncio.Event | None = None
+
+    def _ensure_sync_primitives(self) -> tuple[asyncio.Lock, asyncio.Lock, asyncio.Event]:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        if self._lease_lock is None:
+            self._lease_lock = asyncio.Lock()
+        if self._freed_event is None:
+            self._freed_event = asyncio.Event()
+        return self._lock, self._lease_lock, self._freed_event
+
+    def seed_from_job(self, progress: JobState | None) -> None:
+        if self._seeded or progress is None or not isinstance(getattr(progress, "payload", None), dict):
+            return
+        self._seeded = True
+        source = progress.payload.get("source") or {}
+        if str(source.get("provider") or "").lower() != "pikpak":
+            return
+        items = source.get("items") or []
+        if isinstance(items, list) and items:
+            self.enqueue_items(items)
+
+    def enqueue_items(self, items: list[dict[str, Any]] | None) -> None:
+        if not items:
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "folder" or item.get("is_folder") or item.get("isdir"):
+                continue
+            item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or "pikpak").lower()
+            if item_prov != "pikpak":
+                continue
+            if bool((item.get("relay") or {}).get("used")):
+                continue
+            fid = str(item.get("id") or item.get("path") or "").strip()
+            if not fid or fid.startswith(("http://", "https://")):
+                continue
+            if fid in self._consumed or fid in self._staged:
+                continue
+            try:
+                size = max(0, int(item.get("size") or (item.get("meta") or {}).get("size") or 0))
+            except (TypeError, ValueError):
+                size = 0
+            name = str(item.get("name") or item.get("server_filename") or fid)
+            parent_hint = _extract_item_parent_hint(item)
+            existing = self._pending_meta.get(fid)
+            if existing is None:
+                self._pending_meta[fid] = {"id": fid, "size": size, "name": name, "parent_id": parent_hint}
+                self._pending_order.append(fid)
+            else:
+                if size > 0 and int(existing.get("size") or 0) <= 0:
+                    existing["size"] = size
+                if parent_hint and not existing.get("parent_id"):
+                    existing["parent_id"] = parent_hint
+
+    def should_use_micro_batch(self, fid: str) -> bool:
+        if fid in self._staged:
+            return True
+        active_pending = [k for k in self._pending_order if k not in self._staged and k not in self._consumed]
+        return len(active_pending) >= 2
+
+    def _has_active_leases(self) -> bool:
+        return any(
+            (bool(lease.active_source_fids) or bool(lease.pending_delete_fids)) and not lease.quota_released
+            for lease in self._leases
+        )
+
+    def _active_downloading_names(self) -> set[str]:
+        names: set[str] = set()
+        for lease in self._leases:
+            for n in lease.source_names_by_fid.values():
+                if n:
+                    names.add(n)
+        return names
+
+    def _pending_delete_names(self) -> set[str]:
+        names: set[str] = set()
+        for lease in self._leases:
+            names.update(lease.pending_delete_names)
+        return names
+
+    def _select_micro_batch_candidates(self, target_fid: str, file_size: int, file_name: str) -> list[dict[str, Any]]:
+        target_meta = self._pending_meta.get(target_fid) or {
+            "id": target_fid,
+            "size": max(0, int(file_size or 0)),
+            "name": file_name,
+            "parent_id": "",
+        }
+        if int(file_size or 0) > 0 and int(target_meta.get("size") or 0) <= 0:
+            target_meta["size"] = int(file_size)
+        selected: list[dict[str, Any]] = [target_meta]
+        total_bytes = max(0, int(target_meta.get("size") or 0))
+        busy_names = self._active_downloading_names() | self._pending_delete_names()
+        target_norm = _norm_relay_name(target_meta.get("name") or file_name)
+        seen_names: set[str] = {target_norm} if target_norm else set()
+        for cand_fid in self._pending_order:
+            if len(selected) >= RELAY_MICRO_BATCH_MAX_FILES:
+                break
+            if cand_fid == target_fid or cand_fid in self._staged or cand_fid in self._consumed:
+                continue
+            cand_meta = self._pending_meta.get(cand_fid)
+            if not cand_meta:
+                continue
+            cand_norm = _norm_relay_name(cand_meta.get("name") or cand_fid)
+            # Never stage two files with the same filename concurrently in "Pack From Shared"
+            if cand_norm and (cand_norm in seen_names or cand_norm in busy_names):
+                continue
+            cand_sz = max(0, int(cand_meta.get("size") or 0))
+            if selected and total_bytes + cand_sz > RELAY_MICRO_BATCH_MAX_BYTES:
+                continue
+            if cand_norm:
+                seen_names.add(cand_norm)
+            selected.append(cand_meta)
+            total_bytes += cand_sz
+        return selected
+
+    async def _flush_pending_deletes_only(self, provider: PikPakProvider, relay_cfg: dict[str, Any]) -> None:
+        _, lease_lock, freed_event = self._ensure_sync_primitives()
+        to_delete: list[tuple[_RelayBucketLease, list[str], bool]] = []
+        async with lease_lock:
+            for lease in self._leases:
+                if not lease.pending_delete_fids:
+                    continue
+                ids = list(lease.pending_delete_fids)
+                lease.pending_delete_fids.clear()
+                lease.pending_delete_names.clear()
+                release_q = not lease.active_source_fids and not lease.quota_released
+                if release_q:
+                    lease.quota_released = True
+                to_delete.append((lease, ids, release_q))
+        for lease, ids, release_q in to_delete:
+            if lease.cleanup_after_download and ids:
+                try:
+                    await provider._batch(lease.relay_session, "batchDelete", ids)
+                except Exception:
+                    pass
+            if release_q:
+                await provider._release_server_quota(
+                    relay_cfg,
+                    task_ids=[lease.task_id] if lease.task_id else None,
+                    reservation_ids=[lease.reservation_id] if lease.reservation_id else None,
+                )
+            freed_event.set()
+
+    async def acquire_entry(
+        self,
+        provider: PikPakProvider,
+        credentials: dict[str, Any],
+        fid: str,
+        file_size: int,
+        file_name: str,
+        progress: JobState,
+        relay_cfg: dict[str, Any],
+    ) -> _StagedRelayEntry:
+        lock, _, freed_event = self._ensure_sync_primitives()
+        target_norm = _norm_relay_name(file_name or fid)
+        for attempt in range(3):
+            wait_for_space = False
+            async with lock:
+                if fid in self._staged:
+                    return self._staged[fid]
+                if target_norm and target_norm in self._pending_delete_names():
+                    await self._flush_pending_deletes_only(provider, relay_cfg)
+                if attempt == 0 and target_norm and target_norm in self._active_downloading_names():
+                    freed_event.clear()
+                    wait_for_space = True
+                if not wait_for_space:
+                    batch_items = self._select_micro_batch_candidates(fid, file_size, file_name)
+                    src_session = PikPakSession(credentials)
+                    await provider._ensure_batch_item_sizes(src_session, batch_items)
+                    try:
+                        plan = await provider._plan_relay_micro_batch(relay_cfg, batch_items, round_idx=self._batch_round)
+                    except ProviderFailure as exc:
+                        err_code = str((exc.details or {}).get("error_code") or "").lower()
+                        if attempt < 2 and ("enough_space" in err_code or "enough free space" in exc.message.lower()) and self._has_active_leases():
+                            freed_event.clear()
+                            wait_for_space = True
+                        else:
+                            raise
+                if not wait_for_space:
+                    self._batch_round += 1
+                    cleanup_on = bool(relay_cfg.get("cleanup_after_download", True))
+                    staged_now = 0
+                    staged_bytes = 0
+                    buckets = plan.get("batches") or []
+                    by_id = {str(it["id"]): it for it in batch_items}
+                    for bucket in buckets:
+                        b_items = [
+                            by_id[str(raw.get("file_id") or raw.get("source_item_key") or "")]
+                            for raw in (bucket.get("items") or [])
+                            if str(raw.get("file_id") or raw.get("source_item_key") or "") in by_id
+                        ]
+                        if not b_items:
+                            continue
+                        if bucket.get("local_credentials"):
+                            relay_session = PikPakSession(bucket["local_credentials"])
+                            relay_label = str(bucket.get("local_label") or "Local Relay")
+                        else:
+                            client_relay = bucket.get("client_relay") if isinstance(bucket.get("client_relay"), dict) else {}
+                            session_dict = client_relay.get("session") if isinstance(client_relay.get("session"), dict) else {}
+                            if not session_dict:
+                                continue
+                            relay_session = PikPakSession(session_dict)
+                            relay_label = str(client_relay.get("label") or (bucket.get("relay") or {}).get("label") or "VaultBox Server Relay")
+                        task_id = str(bucket.get("task_id") or "")
+                        reservation_id = str(bucket.get("reservation_id") or "")
+                        mapping = await provider._share_and_restore_items(src_session, relay_session, b_items, progress)
+                        if not mapping:
+                            await provider._release_server_quota(
+                                relay_cfg,
+                                task_ids=[task_id] if task_id else None,
+                                reservation_ids=[reservation_id] if reservation_id else None,
+                            )
+                            continue
+                        names_map = {
+                            src_fid: _norm_relay_name((by_id.get(src_fid) or {}).get("name") or src_fid)
+                            for src_fid in mapping.keys()
+                        }
+                        lease = _RelayBucketLease(
+                            relay_session=relay_session,
+                            relay_label=relay_label,
+                            task_id=task_id,
+                            reservation_id=reservation_id,
+                            cleanup_after_download=cleanup_on,
+                            active_source_fids=set(mapping.keys()),
+                            source_names_by_fid=names_map,
+                        )
+                        self._leases.append(lease)
+                        for src_fid, relay_fid in mapping.items():
+                            self._staged[src_fid] = _StagedRelayEntry(
+                                source_fid=src_fid,
+                                relay_fid=relay_fid,
+                                relay_session=relay_session,
+                                relay_label=relay_label,
+                                lease=lease,
+                            )
+                            staged_now += 1
+                            staged_bytes += max(0, int((by_id.get(src_fid) or {}).get("size") or 0))
+                    if staged_now:
+                        self._pending_order = [k for k in self._pending_order if k not in self._staged and k not in self._consumed]
+                        progress.log(
+                            f"[PikPak-Relay] Pre-staged micro-batch: {staged_now} file(s) "
+                            f"({staged_bytes / (1024 * 1024):.1f} MB) across {len(buckets)} relay bucket(s)"
+                        )
+                    if fid in self._staged:
+                        return self._staged[fid]
+                    if attempt < 2 and self._has_active_leases():
+                        freed_event.clear()
+                        wait_for_space = True
+                    else:
+                        raise ProviderFailure("DOWNLOAD_FAILED", f"PikPak micro-batch relay could not stage {file_name}")
+            if wait_for_space:
+                await self._flush_pending_deletes_only(provider, relay_cfg)
+                try:
+                    await asyncio.wait_for(freed_event.wait(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    pass
+        raise ProviderFailure("DOWNLOAD_FAILED", f"PikPak micro-batch relay could not stage {file_name}")
+
+    async def release_entry(self, provider: PikPakProvider, fid: str, relay_cfg: dict[str, Any]) -> None:
+        _, lease_lock, freed_event = self._ensure_sync_primitives()
+        ids_to_delete: list[str] = []
+        should_release_quota = False
+        lease: _RelayBucketLease | None = None
+        async with lease_lock:
+            entry = self._staged.pop(fid, None)
+            self._consumed.add(fid)
+            self._pending_meta.pop(fid, None)
+            if entry is None:
+                return
+            lease = entry.lease
+            lease.active_source_fids.discard(fid)
+            released_norm = lease.source_names_by_fid.pop(fid, "")
+            if lease.cleanup_after_download and entry.relay_fid:
+                lease.pending_delete_fids.append(entry.relay_fid)
+                if released_norm:
+                    lease.pending_delete_names.add(released_norm)
+            if len(lease.pending_delete_fids) >= RELAY_DELETE_FLUSH_THRESHOLD or not lease.active_source_fids:
+                ids_to_delete = list(lease.pending_delete_fids)
+                lease.pending_delete_fids.clear()
+                lease.pending_delete_names.clear()
+            if not lease.active_source_fids and not lease.quota_released:
+                lease.quota_released = True
+                should_release_quota = True
+
+        if lease is not None and ids_to_delete and lease.cleanup_after_download:
+            try:
+                await provider._batch(lease.relay_session, "batchDelete", ids_to_delete)
+            except Exception:
+                pass
+            freed_event.set()
+        elif released_norm:
+            freed_event.set()
+        if lease is not None and should_release_quota:
+            await provider._release_server_quota(
+                relay_cfg,
+                task_ids=[lease.task_id] if lease.task_id else None,
+                reservation_ids=[lease.reservation_id] if lease.reservation_id else None,
+            )
+            freed_event.set()
+
+    async def flush_all(self, provider: PikPakProvider, relay_cfg: dict[str, Any]) -> None:
+        _, lease_lock, freed_event = self._ensure_sync_primitives()
+        actions: list[tuple[_RelayBucketLease, list[str], bool]] = []
+        async with lease_lock:
+            for fid, entry in list(self._staged.items()):
+                self._staged.pop(fid, None)
+                self._consumed.add(fid)
+                entry.lease.active_source_fids.discard(fid)
+                entry.lease.source_names_by_fid.pop(fid, None)
+                if entry.lease.cleanup_after_download and entry.relay_fid:
+                    entry.lease.pending_delete_fids.append(entry.relay_fid)
+            for lease in self._leases:
+                ids = list(lease.pending_delete_fids)
+                lease.pending_delete_fids.clear()
+                lease.pending_delete_names.clear()
+                lease.source_names_by_fid.clear()
+                release_q = not lease.quota_released
+                if release_q:
+                    lease.quota_released = True
+                if ids or release_q:
+                    actions.append((lease, ids, release_q))
+        for lease, ids, release_q in actions:
+            if lease.cleanup_after_download and ids:
+                try:
+                    await provider._batch(lease.relay_session, "batchDelete", ids)
+                except Exception:
+                    pass
+            if release_q:
+                await provider._release_server_quota(
+                    relay_cfg,
+                    task_ids=[lease.task_id] if lease.task_id else None,
+                    reservation_ids=[lease.reservation_id] if lease.reservation_id else None,
+                )
+        freed_event.set()
+
+
+def _get_or_create_relay_coordinator(progress: JobState) -> _PikPakRollingRelayCoordinator:
+    coord = getattr(progress, "_pikpak_relay_coordinator", None)
+    if not isinstance(coord, _PikPakRollingRelayCoordinator):
+        coord = _PikPakRollingRelayCoordinator()
+        setattr(progress, "_pikpak_relay_coordinator", coord)
+    return coord
+
+
+def register_pikpak_relay_candidates(progress: JobState | None, items: list[dict[str, Any]] | None) -> None:
+    if progress is None or not items or not isinstance(getattr(progress, "payload", None), dict):
+        return
+    source = progress.payload.get("source") or {}
+    relay_cfg = source.get("relayConfig")
+    if not (isinstance(relay_cfg, dict) and relay_cfg.get("enabled")):
+        if not any(isinstance(it, dict) and isinstance(it.get("relayConfig"), dict) and it["relayConfig"].get("enabled") for it in items):
+            return
+    coord = _get_or_create_relay_coordinator(progress)
+    coord.enqueue_items(items)
+
+
+async def flush_pikpak_relay_coordinator(progress: JobState | None, relay_cfg: dict[str, Any] | None = None) -> None:
+    if progress is None:
+        return
+    coord = getattr(progress, "_pikpak_relay_coordinator", None)
+    if not isinstance(coord, _PikPakRollingRelayCoordinator):
+        return
+    cfg = relay_cfg
+    if not isinstance(cfg, dict) and isinstance(getattr(progress, "payload", None), dict):
+        cfg = (progress.payload.get("source") or {}).get("relayConfig")
+    await coord.flush_all(PikPakProvider(), cfg if isinstance(cfg, dict) else {})
+    setattr(progress, "_pikpak_relay_coordinator", None)

@@ -250,11 +250,14 @@ class BaseProvider(ABC):
                     progress.files_skipped += 1
                     progress.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua tải: {rel_for_check}")
                     return []
+            if self.name == "pikpak" or str(item.get("provider") or "").lower() == "pikpak":
+                from .pikpak import register_pikpak_relay_candidates
+                register_pikpak_relay_candidates(progress, [item])
             async with sem:
                 from . import PROVIDERS
                 item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or self.name).lower()
                 item_src = PROVIDERS.get(item_prov, self)
-                item_creds = item.get("credentials") if isinstance(item.get("credentials"), dict) else credentials
+                item_creds = item.get("credentials") if (isinstance(item.get("credentials"), dict) and (item.get("credentials") or item_prov == "links")) else credentials
                 dest = target_dir / _safe_name(item.get("name") or item.get("server_filename") or item.get("id") or "file")
                 file_sz = int(item.get("size") or 0)
                 progress.start_file(dest.name, phase="download", size=file_sz)

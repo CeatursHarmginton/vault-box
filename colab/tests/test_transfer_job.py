@@ -7581,6 +7581,503 @@ def test_yandex_disk_429_activates_tor_proxy_and_view_only_falls_back_to_ytdlp(t
     assert ytdlp_calls == ["https://disk.yandex.ru/i/ViewOnlyKey"]
 
 
+def test_pikpak_large_file_count_rolling_micro_batch_relay(tmp_path, monkeypatch):
+    from src.providers.pikpak import PikPakProvider
+
+    uploaded_names: list[str] = []
+
+    class CapturingUploadRecorder(UploadRecorder):
+        async def upload_file(self, creds, local_path, target_ref, progress):
+            uploaded_names.append(local_path.name)
+            return await super().upload_file(creds, local_path, target_ref, progress)
+
+        async def upload_folder(self, creds, local_dir, target_ref, progress):
+            uploaded_names.extend(p.name for p in local_dir.rglob("*") if p.is_file())
+            return await super().upload_folder(creds, local_dir, target_ref, progress)
+
+    dst = CapturingUploadRecorder()
+    prov = PikPakProvider()
+    old = dict(PROVIDERS)
+
+    share_batches: list[list[str]] = []
+    plan_batches: list[list[str]] = []
+    restore_batches: list[list[str]] = []
+    delete_batches: list[list[str]] = []
+    released_tasks: list[tuple[list[str], list[str]]] = []
+
+    async def fake_share_batch(self, s, file_ids):
+        share_batches.append(list(file_ids))
+        return f"share_{len(share_batches)}", ""
+
+    async def fake_plan(self, relay_cfg, items, *, round_idx=0):
+        plan_batches.append([it["id"] for it in items])
+        b_num = len(plan_batches)
+        return {
+            "ok": True,
+            "batches": [{
+                "task_id": f"srv_task_{b_num}",
+                "reservation_id": f"srv_res_{b_num}",
+                "client_relay": {
+                    "relay_account_id": "relay_cf_1",
+                    "label": "VaultBox Server Relay #1",
+                    "session": {"access_token": "RELAY_TOK", "refresh_token": "RELAY_RTOK", "device_id": "dev_cf"},
+                },
+                "items": [{"file_id": it["id"], "size": it["size"]} for it in items],
+            }],
+            "unassigned_items": [],
+        }
+
+    async def fake_restore_batch(self, relay_s, share_id, pass_code, file_ids, progress, *, timeout=120.0):
+        restore_batches.append(list(file_ids))
+        return {fid: f"rf_{fid}" for fid in file_ids}
+
+    async def fake_file_info(self, s, file_id):
+        return {"id": file_id, "name": f"{file_id}.mp4", "size": 1024, "web_content_link": f"https://cdn.relay/{file_id}.mp4", "medias": []}
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"ok-bytes")
+        return dest
+
+    async def fake_batch_op(self, s, op, ids, body=None):
+        if op == "batchDelete":
+            delete_batches.append(list(ids))
+        return {}
+
+    async def fake_release_quota(self, relay_cfg, *, task_ids=None, reservation_ids=None):
+        released_tasks.append((list(task_ids or []), list(reservation_ids or [])))
+
+    monkeypatch.setattr(PikPakProvider, "_create_share_batch", fake_share_batch)
+    monkeypatch.setattr(PikPakProvider, "_plan_relay_micro_batch", fake_plan)
+    monkeypatch.setattr(PikPakProvider, "_restore_batch_to_relay", fake_restore_batch)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+    monkeypatch.setattr(PikPakProvider, "_batch", fake_batch_op)
+    monkeypatch.setattr(PikPakProvider, "_release_server_quota", fake_release_quota)
+
+    total_files = 75
+    items = [{"id": f"src_{i:03d}", "name": f"vid_{i:03d}.mp4", "size": 10_000_000} for i in range(total_files)]
+    PROVIDERS.update({"pikpak": prov, "fake-dst": dst})
+    try:
+        job = JobState("pp-rolling-75", {
+            "source": {
+                "provider": "pikpak",
+                "accountId": "src_acc",
+                "credentials": {"access_token": "SRC_TOK", "refresh_token": "SRC_RTOK"},
+                "relayConfig": {
+                    "enabled": True,
+                    "mode": "vaultbox_server",
+                    "api_base_url": "https://relay.example",
+                    "cleanup_after_download": True,
+                    "credentials": {"access_token": "LIC", "device_id": "dev1"},
+                },
+                "items": items,
+            },
+            "target": {"provider": "fake-dst", "folder": {"id": "/", "path": "/"}},
+            "options": {"download_concurrency": 6, "upload_concurrency": 6, "cleanupAfterFinish": True},
+        })
+        asyncio.run(run_transfer(job))
+    finally:
+        PROVIDERS.clear()
+        PROVIDERS.update(old)
+        __import__("src.utils.temp_storage", fromlist=["cleanup_job"]).cleanup_job("pp-rolling-75")
+
+    assert job.status == "completed", job.error
+    assert job.files_downloaded == total_files
+    assert sorted(uploaded_names) == sorted(f"vid_{i:03d}.mp4" for i in range(total_files))
+    # 75 files coalesced into 3 micro-batches (32 + 32 + 11) instead of 75 per-file calls!
+    assert len(plan_batches) == 3
+    assert len(share_batches) == 3
+    assert len(restore_batches) == 3
+    assert sum(len(b) for b in restore_batches) == total_files
+    # All 75 relay files deleted in batched calls (< 15 calls instead of 75) and all 3 reservations released
+    assert len(delete_batches) <= 12
+    assert sorted(fid for b in delete_batches for fid in b) == sorted(f"rf_src_{i:03d}" for i in range(total_files))
+    assert len(released_tasks) == 3
+
+
+def test_pikpak_large_folder_rolling_micro_batch_relay(tmp_path, monkeypatch):
+    from src.providers.pikpak import PikPakProvider
+
+    dst = UploadRecorder()
+    prov = PikPakProvider()
+    old = dict(PROVIDERS)
+    share_batches: list[list[str]] = []
+    plan_batches: list[list[str]] = []
+
+    async def fake_list_files(self, credentials, path_or_id):
+        return {
+            "items": [
+                {"id": f"fchild_{i:03d}", "name": f"ep_{i:03d}.mp4", "type": "file", "size": 5_000_000}
+                for i in range(50)
+            ]
+        }
+
+    async def fake_share_batch(self, s, file_ids):
+        share_batches.append(list(file_ids))
+        return f"fshare_{len(share_batches)}", ""
+
+    async def fake_plan(self, relay_cfg, items, *, round_idx=0):
+        plan_batches.append([it["id"] for it in items])
+        idx = len(plan_batches)
+        return {
+            "ok": True,
+            "batches": [{
+                "task_id": f"ftask_{idx}",
+                "reservation_id": f"fres_{idx}",
+                "client_relay": {
+                    "relay_account_id": "relay_cf_1",
+                    "label": "VaultBox Server Relay",
+                    "session": {"access_token": "RELAY_TOK", "refresh_token": "RELAY_RTOK"},
+                },
+                "items": [{"file_id": it["id"], "size": it["size"]} for it in items],
+            }],
+        }
+
+    async def fake_restore_batch(self, relay_s, share_id, pass_code, file_ids, progress, *, timeout=120.0):
+        return {fid: f"rf_{fid}" for fid in file_ids}
+
+    async def fake_file_info(self, s, file_id):
+        return {"id": file_id, "name": f"{file_id}.mp4", "size": 1024, "web_content_link": f"https://cdn.relay/{file_id}.mp4", "medias": []}
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"folder-bytes")
+        return dest
+
+    async def fake_batch_op(self, s, op, ids, body=None):
+        return {}
+
+    async def fake_release_quota(self, relay_cfg, *, task_ids=None, reservation_ids=None):
+        return None
+
+    monkeypatch.setattr(PikPakProvider, "list_files", fake_list_files)
+    monkeypatch.setattr(PikPakProvider, "_create_share_batch", fake_share_batch)
+    monkeypatch.setattr(PikPakProvider, "_plan_relay_micro_batch", fake_plan)
+    monkeypatch.setattr(PikPakProvider, "_restore_batch_to_relay", fake_restore_batch)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+    monkeypatch.setattr(PikPakProvider, "_batch", fake_batch_op)
+    monkeypatch.setattr(PikPakProvider, "_release_server_quota", fake_release_quota)
+
+    PROVIDERS.update({"pikpak": prov, "fake-dst": dst})
+    try:
+        job = JobState("pp-folder-rolling-50", {
+            "source": {
+                "provider": "pikpak",
+                "accountId": "src_acc",
+                "credentials": {"access_token": "SRC_TOK", "refresh_token": "SRC_RTOK"},
+                "relayConfig": {
+                    "enabled": True,
+                    "mode": "vaultbox_server",
+                    "api_base_url": "https://relay.example",
+                    "cleanup_after_download": True,
+                    "credentials": {"access_token": "LIC", "device_id": "dev1"},
+                },
+                "items": [{"id": "big_folder_1", "name": "Season1", "type": "folder"}],
+            },
+            "target": {"provider": "fake-dst", "folder": {"id": "/", "path": "/"}},
+            "options": {"transfer_strategy": "smart_folder", "download_concurrency": 6, "cleanupAfterFinish": True},
+        })
+        asyncio.run(run_transfer(job))
+    finally:
+        PROVIDERS.clear()
+        PROVIDERS.update(old)
+        __import__("src.utils.temp_storage", fromlist=["cleanup_job"]).cleanup_job("pp-folder-rolling-50")
+
+    assert job.status == "completed", job.error
+    assert len(dst.target_refs) == 50
+    # 50 files in folder coalesced into 2 micro-batches (32 + 18) instead of 50 individual calls!
+    assert len(plan_batches) == 2
+    assert len(share_batches) == 2
+
+
+def test_pikpak_session_refresh_persists_token_to_shared_credentials(monkeypatch):
+    from src.providers.pikpak import PikPakSession
+
+    refresh_calls = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeApiClient:
+        async def post(self, url, **kwargs):
+            refresh_calls.append(url)
+            return FakeResp(200, {"access_token": "FRESH_AT", "refresh_token": "FRESH_RT", "sub": "u_1"})
+
+        async def request(self, method, url, headers=None, **kwargs):
+            if "OLD_AT" in str((headers or {}).get("Authorization") or ""):
+                return FakeResp(401, {"error": "unauthenticated"})
+            return FakeResp(200, {"ok": True})
+
+    monkeypatch.setattr(PikPakSession, "_api_client", staticmethod(lambda: FakeApiClient()))
+
+    shared_creds = {"access_token": "OLD_AT", "refresh_token": "OLD_RT"}
+
+    async def _scenario():
+        s1 = PikPakSession(shared_creds)
+        res1 = await s1.req("GET", "https://api-drive.mypikpak.com/drive/v1/about")
+        assert res1 == {"ok": True}
+        assert shared_creds["access_token"] == "FRESH_AT"
+        # Next file's session sees FRESH_AT immediately without another 401 or /v1/auth/token call
+        s2 = PikPakSession(shared_creds)
+        res2 = await s2.req("GET", "https://api-drive.mypikpak.com/drive/v1/about")
+        assert res2 == {"ok": True}
+
+    asyncio.run(_scenario())
+    assert len(refresh_calls) == 1
+
+
+def test_pikpak_multi_folder_same_plan_preserves_paths_and_isolates_same_filenames(tmp_path, monkeypatch):
+    from src.providers.pikpak import PikPakProvider
+
+    uploaded_by_rel_path: dict[str, bytes] = {}
+
+    class VerifyingTargetProvider(UploadRecorder):
+        async def upload_file(self, creds, local_path, target_ref, progress):
+            rel = str(target_ref.get("relative_path") or local_path.name)
+            uploaded_by_rel_path[rel] = local_path.read_bytes()
+            return await super().upload_file(creds, local_path, target_ref, progress)
+
+        async def upload_folder(self, creds, local_dir, target_ref, progress):
+            prefix = str(target_ref.get("relative_path") or "").strip("/")
+            for p in sorted(local_dir.rglob("*")):
+                if p.is_file():
+                    sub = p.relative_to(local_dir).as_posix()
+                    rel = f"{prefix}/{sub}".strip("/") if prefix else sub
+                    uploaded_by_rel_path[rel] = p.read_bytes()
+            return await super().upload_folder(creds, local_dir, target_ref, progress)
+
+    dst = VerifyingTargetProvider()
+    prov = PikPakProvider()
+    old = dict(PROVIDERS)
+
+    plan_batches: list[list[str]] = []
+    share_batches: list[list[str]] = []
+    pack_from_shared_active_names: set[str] = set()
+    relay_fid_to_src: dict[str, tuple[str, str]] = {}
+
+    file_catalog = {
+        "fa_1": ("FolderA", "ep01.mp4", b"BYTES_FOLDER_A_EP01"),
+        "fa_2": ("FolderA", "ep02.mp4", b"BYTES_FOLDER_A_EP02"),
+        "fb_1": ("FolderB", "ep01.mp4", b"BYTES_FOLDER_B_EP01"),
+        "fb_2": ("FolderB", "ep03.mp4", b"BYTES_FOLDER_B_EP03"),
+    }
+
+    async def fake_list_files(self, credentials, path_or_id):
+        if path_or_id == "dir_A":
+            return {"items": [
+                {"id": "fa_1", "name": "ep01.mp4", "type": "file", "size": 1024, "parent_id": "dir_A"},
+                {"id": "fa_2", "name": "ep02.mp4", "type": "file", "size": 1024, "parent_id": "dir_A"},
+            ]}
+        if path_or_id == "dir_B":
+            return {"items": [
+                {"id": "fb_1", "name": "ep01.mp4", "type": "file", "size": 2048, "parent_id": "dir_B"},
+                {"id": "fb_2", "name": "ep03.mp4", "type": "file", "size": 2048, "parent_id": "dir_B"},
+            ]}
+        return {"items": []}
+
+    async def fake_plan(self, relay_cfg, items, *, round_idx=0):
+        plan_batches.append([it["id"] for it in items])
+        return {
+            "ok": True,
+            "batches": [{
+                "task_id": f"task_{round_idx}",
+                "reservation_id": f"res_{round_idx}",
+                "client_relay": {
+                    "relay_account_id": "relay_1",
+                    "label": "Server Relay #1",
+                    "session": {"access_token": "RT", "refresh_token": "RRT"},
+                },
+                "items": [{"file_id": it["id"], "size": it["size"]} for it in items],
+            }],
+            "unassigned_items": [],
+        }
+
+    async def fake_share_batch(self, s, file_ids):
+        # Verify cross-folder files are never mixed into a single PikPak /drive/v1/share call
+        parents = {file_catalog[fid][0] for fid in file_ids}
+        assert len(parents) == 1, f"Mixed parent folders in one share call: {file_ids}"
+        share_batches.append(list(file_ids))
+        return f"sh_{len(share_batches)}", ""
+
+    async def fake_restore_batch(self, relay_s, share_id, pass_code, file_ids, progress, *, timeout=120.0):
+        out = {}
+        for fid in file_ids:
+            _, fname, _ = file_catalog[fid]
+            # Verify two identically named files (ep01.mp4) never collide in "Pack From Shared"
+            assert fname.lower() not in pack_from_shared_active_names, f"Duplicate filename collision in Pack From Shared: {fname}"
+            pack_from_shared_active_names.add(fname.lower())
+            rfid = f"rf_{fid}"
+            relay_fid_to_src[rfid] = (fid, fname.lower())
+            out[fid] = rfid
+        return out
+
+    async def fake_file_info(self, s, file_id):
+        orig_fid = file_id.removeprefix("rf_")
+        _, fname, payload_bytes = file_catalog[orig_fid]
+        return {"id": file_id, "name": fname, "size": len(payload_bytes), "web_content_link": f"https://cdn.relay/{orig_fid}", "medias": []}
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        orig_fid = str(urls[0]).rsplit("/", 1)[-1]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(file_catalog[orig_fid][2])
+        return dest
+
+    async def fake_batch_op(self, s, op, ids, body=None):
+        if op == "batchDelete":
+            for rfid in ids:
+                if rfid in relay_fid_to_src:
+                    pack_from_shared_active_names.discard(relay_fid_to_src[rfid][1])
+        return {}
+
+    async def fake_release_quota(self, relay_cfg, *, task_ids=None, reservation_ids=None):
+        return None
+
+    monkeypatch.setattr(PikPakProvider, "list_files", fake_list_files)
+    monkeypatch.setattr(PikPakProvider, "_plan_relay_micro_batch", fake_plan)
+    monkeypatch.setattr(PikPakProvider, "_create_share_batch", fake_share_batch)
+    monkeypatch.setattr(PikPakProvider, "_restore_batch_to_relay", fake_restore_batch)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+    monkeypatch.setattr(PikPakProvider, "_batch", fake_batch_op)
+    monkeypatch.setattr(PikPakProvider, "_release_server_quota", fake_release_quota)
+
+    PROVIDERS.update({"pikpak": prov, "fake-dst": dst})
+    try:
+        job = JobState("pp-two-folders-same-plan", {
+            "source": {
+                "provider": "pikpak",
+                "accountId": "src_acc",
+                "credentials": {"access_token": "SRC_TOK", "refresh_token": "SRC_RTOK"},
+                "relayConfig": {
+                    "enabled": True,
+                    "mode": "vaultbox_server",
+                    "api_base_url": "https://relay.example",
+                    "cleanup_after_download": True,
+                    "credentials": {"access_token": "LIC", "device_id": "dev1"},
+                },
+                "items": [
+                    {"id": "dir_A", "name": "FolderA", "type": "folder"},
+                    {"id": "dir_B", "name": "FolderB", "type": "folder"},
+                ],
+            },
+            "target": {"provider": "fake-dst", "folder": {"id": "/TargetRoot", "path": "/TargetRoot"}},
+            "options": {"transfer_strategy": "file_by_file", "download_concurrency": 4, "upload_concurrency": 4, "cleanupAfterFinish": True},
+        })
+        asyncio.run(run_transfer(job))
+    finally:
+        PROVIDERS.clear()
+        PROVIDERS.update(old)
+        __import__("src.utils.temp_storage", fromlist=["cleanup_job"]).cleanup_job("pp-two-folders-same-plan")
+
+    assert job.status == "completed", job.error
+    # First batch-plan coalesced FolderA (fa_1, fa_2) + FolderB's non-colliding fb_2 into ONE plan,
+    # while holding back FolderB's duplicate-named fb_1 (ep01.mp4) for Wave 2!
+    assert "fa_1" in plan_batches[0] and "fb_2" in plan_batches[0]
+    # Uploaded files preserve their exact respective folders AND exact content bytes (zero path mixup!)
+    assert uploaded_by_rel_path == {
+        "FolderA/ep01.mp4": b"BYTES_FOLDER_A_EP01",
+        "FolderA/ep02.mp4": b"BYTES_FOLDER_A_EP02",
+        "FolderB/ep01.mp4": b"BYTES_FOLDER_B_EP01",
+        "FolderB/ep03.mp4": b"BYTES_FOLDER_B_EP03",
+    }
+
+
+def test_pikpak_ensure_relative_parent_concurrent_singleflight_and_root_norm(monkeypatch):
+    from src.providers.pikpak import PikPakProvider, PikPakSession
+
+    prov = PikPakProvider()
+    created_folders: list[tuple[str, str, str]] = []
+    list_calls: list[str] = []
+
+    async def fake_list_files(self, credentials, path_or_id):
+        list_calls.append(path_or_id)
+        await asyncio.sleep(0.01)
+        return {"items": [
+            {"id": fid, "name": fname, "type": "folder"}
+            for pid, fname, fid in created_folders
+            if pid == (path_or_id or "")
+        ]}
+
+    async def fake_create_folder(self, s, parent_id, name):
+        await asyncio.sleep(0.01)
+        fid = f"id_{parent_id or 'root'}_{name}"
+        created_folders.append((parent_id, name, fid))
+        return fid
+
+    monkeypatch.setattr(PikPakProvider, "list_files", fake_list_files)
+    monkeypatch.setattr(PikPakProvider, "_create_folder", fake_create_folder)
+
+    creds = {"access_token": "TOK_TARGET", "refresh_token": "RTOK_TARGET"}
+
+    async def _run():
+        s = PikPakSession(creds)
+        results = await asyncio.gather(
+            prov._ensure_relative_parent(s, "/", "FolderA/Sub1/a.mp4"),
+            prov._ensure_relative_parent(s, "/", "FolderA/Sub1/b.mp4"),
+            prov._ensure_relative_parent(s, "root", "FolderA/Sub1/c.mp4"),
+            prov._ensure_relative_parent(s, "/", "FolderB/Sub2/d.mp4"),
+            prov._ensure_relative_parent(s, "/", "FolderB/Sub2/e.mp4"),
+        )
+        return results
+
+    out = asyncio.run(_run())
+    assert out[0] == out[1] == out[2] == "id_root_FolderA_Sub1".replace("id_root_FolderA_Sub1", "id_id_root_FolderA_Sub1")
+    assert out[3] == out[4] == "id_id_root_FolderB_Sub2"
+    # Root "/" and "root" normalized to "" (PikPak root), and each folder created AT MOST ONCE!
+    assert sorted((pid, name) for pid, name, _ in created_folders) == sorted([
+        ("", "FolderA"),
+        ("id_root_FolderA", "Sub1"),
+        ("", "FolderB"),
+        ("id_root_FolderB", "Sub2"),
+    ])
+
+
+def test_colab_relayed_multi_folder_optimize_splits_upload_targets_per_folder():
+    from src.jobs.transfer_job import _item_upload_target, _should_use_source_item_folder
+
+    source = {
+        "provider": "links",
+        "accountId": "",
+        "relay": {"used": True, "provider": "pikpak", "mode": "batch"},
+        "items": [
+            {
+                "id": "https://cdn.example/rf_a.jpg",
+                "name": "a.jpg",
+                "provider": "links",
+                "parent_id": "FOLDER_A",
+                "relay": {"used": True, "provider": "pikpak", "accountId": "relay_1", "sourceAccountId": "src_1", "sourceId": "f_a", "parent_id": "FOLDER_A"},
+            },
+            {
+                "id": "https://cdn.example/rf_b.jpg",
+                "name": "b.jpg",
+                "provider": "links",
+                "parent_id": "FOLDER_B",
+                "relay": {"used": True, "provider": "pikpak", "accountId": "relay_1", "sourceAccountId": "src_1", "sourceId": "f_b", "parent_id": "FOLDER_B"},
+            },
+        ],
+    }
+    target = {"provider": "pikpak", "accountId": "src_1", "folder": {"id": "/", "path": "/"}}
+    options = {"optimize_image": True}
+
+    assert _should_use_source_item_folder(source, target, options, source["items"][0]) is True
+    assert _should_use_source_item_folder(source, target, options, source["items"][1]) is True
+
+    t0, _ = _item_upload_target(source, target, None, source["items"][0], options)
+    t1, _ = _item_upload_target(source, target, None, source["items"][1], options)
+    assert t0["accountId"] == "src_1" and t0["folder"]["id"] == "FOLDER_A"
+    assert t1["accountId"] == "src_1" and t1["folder"]["id"] == "FOLDER_B"
+
+
+
+
 
 
 
