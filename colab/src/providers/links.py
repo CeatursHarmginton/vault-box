@@ -1280,30 +1280,28 @@ class LinksProvider(BaseProvider):
         thread_count = max(1, min(thread_count, 64))
         is_pikpak_dl = bool(urls) and any(self._is_pikpak_cdn_url(u) for u in urls)
         is_pikpak_limited = is_pikpak_dl and all(("x_limited=1" in u or "x_limited%3D1" in u) for u in urls)
-        max_conn = min(thread_count, 4 if is_pikpak_limited else (8 if is_pikpak_dl else 16))
-        split_conn = min(thread_count, 4 if is_pikpak_limited else 16) if is_pikpak_dl else thread_count
+        max_conn = min(thread_count, 4 if is_pikpak_limited else (6 if is_pikpak_dl else 16))
+        split_conn = min(thread_count, 4 if is_pikpak_limited else 8) if is_pikpak_dl else thread_count
 
         cmd = [
             "aria2c", 
             f"--dir={dest_dir}",
             f"--max-connection-per-server={max_conn}",
             f"--split={split_conn}",
-            "--min-split-size=1M",
+            f"--min-split-size={'4M' if is_pikpak_dl else '1M'}",
             "--summary-interval=1",
             "--console-log-level=warn",
-            "--auto-file-renaming=true",
+            f"--auto-file-renaming={'false' if (is_pikpak_dl and name) else 'true'}",
             "--allow-overwrite=true",
-            "--max-tries=5",
+            f"--max-tries={'8' if is_pikpak_dl else '5'}",
             "--retry-wait=2",
             "--uri-selector=adaptive",
         ]
-        if is_pikpak_dl and not is_pikpak_limited:
-            # aria2c --lowest-speed-limit applies PER INDIVIDUAL TCP SOCKET (not total file speed!).
-            # Use 20K per socket so dead 5 KB/s hung sockets are cut off while 8 x 100 KB/s = 800 KB/s downloads run smoothly.
+        if is_pikpak_dl:
             cmd.extend([
-                "--lowest-speed-limit=20K",
+                "--continue=true",
                 "--connect-timeout=10",
-                "--timeout=20",
+                "--timeout=25",
                 "--max-file-not-found=3",
             ])
         if proxy:
@@ -1329,8 +1327,22 @@ class LinksProvider(BaseProvider):
         if len(urls) <= 1:
             cmd.extend(urls)
         
+        min_total_bps = (128 * 1024) if (is_pikpak_dl and not is_pikpak_limited) else 0
         try:
-            downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress)
+            try:
+                downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress, min_total_bps=min_total_bps)
+            except ProviderFailure as aria_exc:
+                # If PikPak CDN reset a socket mid-file (not throttled), resume once from .aria2 checkpoint before rotating
+                if (
+                    is_pikpak_dl
+                    and not (aria_exc.details or {}).get("pikpak_throttled")
+                    and name
+                    and (dest_dir / name).exists()
+                    and (dest_dir / name).stat().st_size > 0
+                ):
+                    downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress, min_total_bps=min_total_bps)
+                else:
+                    raise
             expected = dest_dir / name if name else None
             res = [expected] if expected and expected.exists() else downloaded
             self._validate_downloaded_files(res)
@@ -1362,7 +1374,7 @@ class LinksProvider(BaseProvider):
         
         return await self._run_aria2_cmd(cmd, dest_dir, progress)
         
-    async def _run_aria2_cmd(self, cmd: list[str], dest_dir: Path, progress: JobState) -> list[Path]:
+    async def _run_aria2_cmd(self, cmd: list[str], dest_dir: Path, progress: JobState, *, min_total_bps: int = 0) -> list[Path]:
         before = set(dest_dir.iterdir()) if dest_dir.exists() else set()
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1372,25 +1384,74 @@ class LinksProvider(BaseProvider):
 
         last_done = 0
         output_tail: list[str] = []
-        if process.stdout:
-            while True:
-                chunk = await process.stdout.read(1024)
-                if not chunk:
-                    break
-                for line in chunk.decode('utf-8', errors='ignore').replace("\r", "\n").splitlines():
-                    line = line.strip()
-                    if line:
-                        output_tail = (output_tail + [line])[-3:]
-                    progress.check_cancelled()
-                    parsed = self._parse_aria2_progress(line)
-                    if parsed:
-                        done, total = parsed
-                        diff = done - last_done
-                        if diff > 0 and not (total > 0 and total <= 4096):
-                            progress.add_bytes(diff, total)
-                        last_done = done
+        started_t = time.monotonic()
+        speed_samples: list[tuple[float, int]] = [(started_t, 0)]
+        throttled_bps: int | None = None
+
+        def _check_total_speed(now_t: float) -> None:
+            nonlocal throttled_bps
+            if min_total_bps <= 0 or (now_t - started_t) < 18.0:
+                return
+            cutoff_t = now_t - 22.0
+            while len(speed_samples) > 2 and speed_samples[1][0] <= cutoff_t:
+                speed_samples.pop(0)
+            old_t, old_done = speed_samples[0]
+            dt = now_t - old_t
+            if dt >= 18.0:
+                avg_bps = max(0.0, (last_done - old_done) / dt)
+                if avg_bps < min_total_bps:
+                    throttled_bps = int(avg_bps)
+
+        try:
+            if process.stdout:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(process.stdout.read(1024), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        progress.check_cancelled()
+                        now_t = time.monotonic()
+                        speed_samples.append((now_t, last_done))
+                        _check_total_speed(now_t)
+                        if throttled_bps is not None:
+                            process.kill()
+                            break
+                        continue
+                    if not chunk:
+                        break
+                    for line in chunk.decode('utf-8', errors='ignore').replace("\r", "\n").splitlines():
+                        line = line.strip()
+                        if line:
+                            output_tail = (output_tail + [line])[-3:]
+                        progress.check_cancelled()
+                        parsed = self._parse_aria2_progress(line)
+                        if parsed:
+                            done, total = parsed
+                            diff = done - last_done
+                            if diff > 0 and not (total > 0 and total <= 4096):
+                                progress.add_bytes(diff, total)
+                            if done > last_done:
+                                last_done = done
+                    now_t = time.monotonic()
+                    speed_samples.append((now_t, last_done))
+                    _check_total_speed(now_t)
+                    if throttled_bps is not None:
+                        process.kill()
+                        break
+        except BaseException:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+            raise
 
         await process.wait()
+        if throttled_bps is not None:
+            raise ProviderFailure(
+                "DOWNLOAD_FAILED",
+                f"PikPak total speed {throttled_bps // 1024} KB/s (< {min_total_bps // 1024} KB/s for 22s)",
+                {"pikpak_throttled": True, "measured_bps": throttled_bps},
+            )
         if process.returncode != 0:
             detail = f": {' | '.join(output_tail)}" if output_tail else ""
             raise ProviderFailure("DOWNLOAD_FAILED", f"aria2c exited with code {process.returncode}{detail}")
@@ -7043,7 +7104,7 @@ class LinksProvider(BaseProvider):
         else:
             opt = (progress.payload or {}).get("options", {}) if hasattr(progress, "payload") else {}
             tc = int(opt.get("download_threads") or opt.get("threads_per_item") or opt.get("downloadThreads") or DOWNLOAD_THREADS)
-            eff_tc = min(tc, 16) if (urls and any(self._is_pikpak_cdn_url(u) for u in urls)) else tc
+            eff_tc = min(tc, 8) if (urls and any(self._is_pikpak_cdn_url(u) for u in urls)) else tc
             progress.log(f"Downloading via aria2c ({eff_tc} threads)...")
             try:
                 try:
@@ -7064,10 +7125,12 @@ class LinksProvider(BaseProvider):
                 relay_obj = (file_ref or {}).get("relay") if isinstance((file_ref or {}).get("relay"), dict) else {}
                 is_pikpak_relay = bool((file_ref or {}).get("_pikpak_relay_active") or str(relay_obj.get("provider") or "").lower() == "pikpak")
                 if is_pikpak_relay:
+                    if isinstance(exc, ProviderFailure) and (exc.details or {}).get("pikpak_throttled"):
+                        raise
                     raise ProviderFailure(
                         "DOWNLOAD_FAILED",
-                        f"PikPak relay download stalled or failed ({exc})",
-                        {"pikpak_throttled": True},
+                        f"PikPak relay CDN error ({exc})",
+                        {"pikpak_cdn_error": True},
                     )
                 if isinstance(exc, ProviderFailure) and self._is_ip_bound_token_error(exc.message):
                     progress.log(f"[IP-Guard] Stopped direct HTTP fallback because URL token is IP-bound or expired ({exc.message}).")

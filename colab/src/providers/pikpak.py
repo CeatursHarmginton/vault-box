@@ -80,9 +80,6 @@ def _is_account_fatal_relay_error(exc: BaseException | None) -> bool:
     code = str(getattr(exc, "code", "") or "").upper()
     if code == "INVALID_PROVIDER_CREDENTIALS":
         return True
-    details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
-    if details.get("pikpak_throttled"):
-        return True
     msg = str(exc).lower()
     return any(k in msg for k in ("auth_expired", "invalid refresh token", "unauthenticated", "disabled", "captcha_required"))
 
@@ -1442,13 +1439,28 @@ class PikPakProvider(BaseProvider):
         return {**relay_cfg, "_exclude_account_ids": sorted(excluded)}
 
     @staticmethod
+    def _record_throttle_strike(progress: JobState | None, relay_account_id: str) -> int:
+        clean = str(relay_account_id or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        if not clean or progress is None:
+            return 0
+        strikes = getattr(progress, "_pikpak_relay_throttle_strikes", None)
+        if not isinstance(strikes, dict):
+            strikes = {}
+            setattr(progress, "_pikpak_relay_throttle_strikes", strikes)
+        cnt = int(strikes.get(clean, 0)) + 1
+        strikes[clean] = cnt
+        if cnt >= 2:
+            PikPakProvider._record_excluded_relay(progress, clean)
+        return cnt
+
+    @staticmethod
     def _relay_dl_sem(relay_account_id: str) -> asyncio.Semaphore:
         sem_map: dict[str, asyncio.Semaphore] = _loop_store("pikpak:relay_dl_sems")
         key = str(relay_account_id or "default")
         sem = sem_map.get(key)
         if sem is None:
-            # Cap concurrent file downloads per Free relay account to 2 (<= 16 TCP connections total)
-            sem = asyncio.Semaphore(2)
+            # Cap concurrent file downloads per Free relay account to 1 so two workers never collide on the same account's CDN stream quota
+            sem = asyncio.Semaphore(1)
             sem_map[key] = sem
         return sem
     @staticmethod
@@ -1507,13 +1519,14 @@ class PikPakProvider(BaseProvider):
                                 async with self._relay_dl_sem(entry.relay_account_id):
                                     return await self._download_urls(urls, dest, progress, active_file_ref)
                             except ProviderFailure as dl_exc:
-                                if (dl_exc.details or {}).get("pikpak_throttled") and entry.relay_account_id:
-                                    self._record_excluded_relay(progress, entry.relay_account_id)
-                                    self._clean_partial_dest(dest)
-                                    progress.log(f"[PikPak-Relay] Tốc độ qua {entry.relay_label} tụt dưới 128 KB/s, tự động đổi sang Relay khác cho {dest.name}...")
-                                    rotated_to_single = True
+                                det = dl_exc.details or {}
+                                if det.get("pikpak_throttled") and entry.relay_account_id:
+                                    self._record_throttle_strike(progress, entry.relay_account_id)
+                                    progress.log(f"[PikPak-Relay] Tốc độ tổng qua {entry.relay_label} dưới 128 KB/s, đổi sang Relay khác cho {dest.name}...")
                                 else:
-                                    raise
+                                    progress.log(f"[PikPak-Relay] Kết nối tải qua {entry.relay_label} bị ngắt ({_fmt_exc(dl_exc)}), đổi sang Relay khác cho {dest.name}...")
+                                self._clean_partial_dest(dest)
+                                rotated_to_single = True
                     finally:
                         await coordinator.release_entry(self, fid, relay_cfg)
                 if not rotated_to_single:
@@ -1568,6 +1581,8 @@ class PikPakProvider(BaseProvider):
                     local_excluded.add(relay_acc_id)
                     if _is_account_fatal_relay_error(exc):
                         self._record_excluded_relay(progress, relay_acc_id)
+                    elif isinstance(exc, ProviderFailure) and (exc.details or {}).get("pikpak_throttled"):
+                        self._record_throttle_strike(progress, relay_acc_id)
                     elif _is_quota_or_space_error(exc) and relay_session is not None:
                         report = await self._probe_relay_quota(relay_session, relay_acc_id)
                         if report:
