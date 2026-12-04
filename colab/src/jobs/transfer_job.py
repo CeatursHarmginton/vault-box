@@ -722,6 +722,22 @@ async def run_transfer(job: JobState) -> None:
             job.save_state()
         has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in items)
         has_mixed_source_scope = len({_item_scope(source, item) for item in items}) > 1
+        if str(options.get("optimize_mode") or "").strip().lower() == "spatial3d" or bool(options.get("spatial_3d")):
+            from .spatial_3d_pipeline import run_spatial_3d_batch_job
+            await run_spatial_3d_batch_job(job, dirs, source, target, options, src, dst)
+            job.log(
+                f"Done: Spatial 3D generated for {job.files_uploaded}/{job.files_to_download} item(s) -> VAULTDATA "
+                f"(skipped {job.files_skipped} item(s))"
+            )
+            _log_skip_summary(job)
+            if job.failed_items and not job.completed_items and job.files_skipped == 0:
+                raise ProviderFailure(
+                    "SPATIAL_3D_FAILED",
+                    f"All {len(job.failed_items)} item(s) failed during Spatial 3D generation",
+                    {"failedItems": job.failed_items[:5]},
+                )
+            job.set(status="completed", step="completed")
+            return
         if options.get("optimize_image") and (len(items) > 1 or options.get("upscale")):
             await _run_optimized_batches(job, dirs, source, target, options, src, dst)
             job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")

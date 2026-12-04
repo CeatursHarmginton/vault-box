@@ -540,6 +540,52 @@ async def _handle_ws_ai_request(ws, msg: dict) -> None:
                 "size": total_sent,
                 "chunks": chunk_idx,
             }))
+        elif action == "spatial_status":
+            from .ai_spatial_sharp import get_spatial_3d_status
+            st = get_spatial_3d_status()
+            features = get_server_features()
+            await ws.send(json.dumps({
+                "type": "ai_response",
+                "requestId": req_id,
+                "features": features,
+                "data": {"ok": True, "features": features, **st},
+            }))
+        elif action == "spatial_setup":
+            from .ai_spatial_sharp import ensure_sharp_installed
+            preload = bool(payload.get("preload_weights", True))
+            st = await asyncio.to_thread(ensure_sharp_installed, preload)
+            features = get_server_features()
+            await ws.send(json.dumps({
+                "type": "ai_response",
+                "requestId": req_id,
+                "features": features,
+                "data": {"ok": True, "features": features, **st},
+            }))
+        elif action == "spatial_generate":
+            import base64
+            from .ai_spatial_sharp import SpatialGenerateRequest, run_spatial_generate_bytes
+            req = SpatialGenerateRequest(**payload)
+            blob, meta = await run_spatial_generate_bytes(req)
+            chunk_size = 320 * 1024  # Safe under 1 MiB Cloudflare WS frame cap
+            total_len = len(blob)
+            chunk_idx = 0
+            for off in range(0, total_len, chunk_size):
+                piece = blob[off : off + chunk_size]
+                await ws.send(json.dumps({
+                    "type": "ai_stream_chunk",
+                    "requestId": req_id,
+                    "index": chunk_idx,
+                    "b64": base64.b64encode(piece).decode("ascii"),
+                }))
+                chunk_idx += 1
+                await asyncio.sleep(0)
+            await ws.send(json.dumps({
+                "type": "ai_stream_done",
+                "requestId": req_id,
+                "size": total_len,
+                "chunks": chunk_idx,
+                "meta": meta,
+            }))
     except Exception as exc:
         try:
             await ws.send(json.dumps({"type": "ai_error", "requestId": req_id, "message": str(exc)}))

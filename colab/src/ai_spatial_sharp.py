@@ -1,0 +1,608 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import importlib.util
+import io
+import json
+import logging
+import math
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from PIL import ExifTags, Image, TiffTags
+from pydantic import BaseModel, Field
+
+from .security import require_token
+
+logger = logging.getLogger("vaultbox.colab.spatial_sharp")
+
+router = APIRouter(prefix="/ai/spatial", tags=["colab-spatial-3d"], dependencies=[Depends(require_token)])
+
+SHARP_REPO_GIT = "git+https://github.com/apple/ml-sharp.git"
+SHARP_DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt"
+VBSPLAT_MAGIC = b"VBS1"
+VBSPLAT_COMPANION_SLOT = "spatial3d.vbsplat"
+
+QUALITY_PRESETS: dict[str, dict[str, Any]] = {
+    "compact": {"max_splats": 420_000, "min_opacity": 0.015},
+    "balanced": {"max_splats": 780_000, "min_opacity": 0.010},
+    "ultra": {"max_splats": 1_200_000, "min_opacity": 0.005},
+}
+
+FOCAL_PRESETS_MM: dict[str, float | None] = {
+    "auto": None,
+    "auto_exif": None,
+    "wide_24mm": 24.0,
+    "standard_30mm": 30.0,
+    "standard_35mm": 35.0,
+    "portrait_50mm": 50.0,
+    "portrait_85mm": 85.0,
+}
+
+_MODEL_LOCK = threading.Lock()
+_INSTALL_LOCK = threading.Lock()
+_SHARP_PREDICTOR: Any = None
+_SHARP_DEVICE: str = "cpu"
+_SHARP_LAST_USED: float = 0.0
+_INFER_ASYNC_LOCK = asyncio.Lock()
+
+
+def is_sharp_installed() -> bool:
+    return importlib.util.find_spec("sharp") is not None
+
+
+def get_spatial_3d_status() -> dict[str, Any]:
+    installed = is_sharp_installed()
+    has_gpu = False
+    gpu_name = ""
+    vram_gb = 0.0
+    try:
+        import torch
+        if torch.cuda.is_available():
+            has_gpu = True
+            gpu_name = str(torch.cuda.get_device_name(0) or "")
+            vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 2)
+    except Exception:
+        if shutil.which("nvidia-smi"):
+            try:
+                out = subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                    text=True,
+                    timeout=3,
+                ).strip()
+                if out:
+                    parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                    has_gpu = True
+                    gpu_name = parts[0]
+                    if len(parts) > 1:
+                        vram_gb = round(float(parts[1]) / 1024.0, 2)
+            except Exception:
+                pass
+
+    return {
+        "installed": installed,
+        "modelLoaded": _SHARP_PREDICTOR is not None,
+        "device": _SHARP_DEVICE if _SHARP_PREDICTOR is not None else ("cuda" if has_gpu else "cpu"),
+        "hasGpu": has_gpu,
+        "gpuName": gpu_name,
+        "vramGb": vram_gb,
+        "companionSlot": VBSPLAT_COMPANION_SLOT,
+        "qualityPresets": list(QUALITY_PRESETS.keys()),
+    }
+
+
+def ensure_sharp_installed(preload_weights: bool = True) -> dict[str, Any]:
+    """Install apple/ml-sharp lightweight inference deps (skipping slow gsplat C++ compilation)."""
+    with _INSTALL_LOCK:
+        if not is_sharp_installed():
+            logger.info("[Spatial-3D] Installing apple/ml-sharp (lightweight inference mode)...")
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "timm",
+                    "plyfile",
+                    "pillow-heif",
+                    "scipy",
+                    "imageio",
+                ]
+            )
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "--no-deps",
+                    SHARP_REPO_GIT,
+                ]
+            )
+            importlib.invalidate_caches()
+
+    if preload_weights:
+        _get_or_load_predictor()
+
+    return get_spatial_3d_status()
+
+
+def unload_sharp_predictor() -> None:
+    """Release VRAM when other heavy GPU tasks (e.g., Video AI Upscale) need full memory."""
+    global _SHARP_PREDICTOR, _SHARP_DEVICE
+    with _MODEL_LOCK:
+        if _SHARP_PREDICTOR is not None:
+            _SHARP_PREDICTOR = None
+            _SHARP_DEVICE = "cpu"
+            try:
+                import gc
+                import torch
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+
+def _get_or_load_predictor() -> tuple[Any, Any]:
+    global _SHARP_PREDICTOR, _SHARP_DEVICE, _SHARP_LAST_USED
+    with _MODEL_LOCK:
+        if not is_sharp_installed():
+            ensure_sharp_installed(preload_weights=False)
+
+        import torch
+        from sharp.models import PredictorParams, create_predictor
+
+        device_str = "cuda" if torch.cuda.is_available() else "cpu"
+        if _SHARP_PREDICTOR is not None and _SHARP_DEVICE == device_str:
+            _SHARP_LAST_USED = time.monotonic()
+            return _SHARP_PREDICTOR, torch.device(device_str)
+
+        logger.info("[Spatial-3D] Loading Apple ML-SHARP checkpoint onto %s...", device_str)
+        ckpt_dir = Path(
+            "/content/vaultbox_models" if Path("/content").is_dir() else tempfile.gettempdir()
+        ) / "sharp"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_file = ckpt_dir / "sharp_2572gikvuh.pt"
+
+        if ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000:
+            state_dict = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+        else:
+            state_dict = torch.hub.load_state_dict_from_url(
+                SHARP_DEFAULT_MODEL_URL,
+                model_dir=str(ckpt_dir),
+                file_name="sharp_2572gikvuh.pt",
+                map_location="cpu",
+                progress=True,
+            )
+
+        predictor = create_predictor(PredictorParams())
+        predictor.load_state_dict(state_dict)
+        predictor.eval()
+        predictor.to(device_str)
+
+        _SHARP_PREDICTOR = predictor
+        _SHARP_DEVICE = device_str
+        _SHARP_LAST_USED = time.monotonic()
+        return _SHARP_PREDICTOR, torch.device(device_str)
+
+
+def _extract_exif_focal_35mm(img_pil: Image.Image) -> float:
+    try:
+        exif_raw = img_pil.getexif()
+        exif_ifd = exif_raw.get_ifd(0x8769) if exif_raw else {}
+        exif_dict = {ExifTags.TAGS[k]: v for k, v in exif_ifd.items() if k in ExifTags.TAGS}
+        tiff_dict = {TiffTags.TAGS_V2[k].name: v for k, v in exif_raw.items() if k in TiffTags.TAGS_V2}
+        merged = {**exif_dict, **tiff_dict}
+
+        orient = merged.get("Orientation", 1)
+        f_35 = merged.get("FocalLengthIn35mmFilm") or merged.get("FocalLenIn35mmFilm")
+        if f_35 is not None:
+            f_val = float(f_35)
+            if f_val >= 1.0:
+                return f_val
+        f_raw = merged.get("FocalLength")
+        if f_raw is not None:
+            f_val = float(f_raw)
+            if 0.5 < f_val < 10.0:
+                return f_val * 8.4
+            if f_val >= 10.0:
+                return f_val
+        _ = orient
+    except Exception:
+        pass
+    return 30.0
+
+
+def _load_rgb_and_focal(path: Path, focal_mode: str = "auto") -> tuple[np.ndarray, float, float]:
+    """Load RGB uint8 array with EXIF auto-rotation and compute (f_px, f_35mm)."""
+    suffix = path.suffix.lower()
+    if suffix in {".heic", ".heif"}:
+        import pillow_heif
+        heif_file = pillow_heif.open_heif(path, convert_hdr_to_8bit=True)
+        img_pil = heif_file.to_pillow()
+    else:
+        img_pil = Image.open(path)
+
+    f_35mm = _extract_exif_focal_35mm(img_pil)
+    try:
+        orient = img_pil.getexif().get(274, 1)
+        if orient == 3:
+            img_pil = img_pil.transpose(Image.ROTATE_180)
+        elif orient == 6:
+            img_pil = img_pil.transpose(Image.ROTATE_270)
+        elif orient == 8:
+            img_pil = img_pil.transpose(Image.ROTATE_90)
+    except Exception:
+        pass
+
+    override_mm = FOCAL_PRESETS_MM.get(str(focal_mode or "auto").strip().lower())
+    if override_mm is not None and override_mm > 0:
+        f_35mm = float(override_mm)
+
+    img_rgb = np.asarray(img_pil.convert("RGB"), dtype=np.uint8)
+    h, w = img_rgb.shape[:2]
+    f_px = float(f_35mm * math.sqrt(w * w + h * h) / math.sqrt(36.0 * 36.0 + 24.0 * 24.0))
+    return img_rgb, f_px, f_35mm
+
+
+def _linear_to_srgb_uint8(linear_rgb: np.ndarray) -> np.ndarray:
+    c = np.clip(linear_rgb, 0.0, 1.0)
+    srgb = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(np.maximum(c, 1e-8), 1.0 / 2.4) - 0.055)
+    return np.clip(np.rint(srgb * 255.0), 0, 255).astype(np.uint8)
+
+
+def pack_vbsplat_bytes(
+    *,
+    xyz: np.ndarray,
+    scales: np.ndarray,
+    quats: np.ndarray,
+    colors_linear: np.ndarray,
+    opacities: np.ndarray,
+    width: int,
+    height: int,
+    f_px: float,
+    f_35mm: float = 30.0,
+    quality: str = "balanced",
+) -> tuple[bytes, dict[str, Any]]:
+    """
+    Compress 3D Gaussians into VaultBox Compact Splat (.vbsplat / VBS1) format:
+    - Prunes transparent/invalid splats and caps count by quality preset.
+    - Quantizes perspective-projected (X/Z, Y/Z, 1/Z) to uint16 for uniform sub-pixel accuracy
+      at all depths (near and far) + maximum gzip compressibility.
+    - Stores Structure-of-Arrays (SoA) gzipped stream (~4-6 MB instead of 60 MB .ply).
+    """
+    preset = QUALITY_PRESETS.get(str(quality or "balanced").lower(), QUALITY_PRESETS["balanced"])
+    max_splats = int(preset["max_splats"])
+    min_opacity = float(preset["min_opacity"])
+
+    xyz = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
+    scales = np.asarray(scales, dtype=np.float32).reshape(-1, 3)
+    quats = np.asarray(quats, dtype=np.float32).reshape(-1, 4)
+    colors_linear = np.asarray(colors_linear, dtype=np.float32).reshape(-1, 3)
+    opacities = np.asarray(opacities, dtype=np.float32).reshape(-1)
+
+    z = xyz[:, 2]
+    valid = (
+        np.isfinite(xyz).all(axis=1)
+        & np.isfinite(scales).all(axis=1)
+        & np.isfinite(quats).all(axis=1)
+        & (z > 0.08)
+        & (opacities >= min_opacity)
+    )
+    xyz = xyz[valid]
+    scales = scales[valid]
+    quats = quats[valid]
+    colors_linear = colors_linear[valid]
+    opacities = opacities[valid]
+
+    if len(xyz) == 0:
+        raise ValueError("No valid 3D Gaussians generated for image")
+
+    # Importance pruning if above max_splats: prioritize high opacity & closer foreground detail
+    if len(xyz) > max_splats:
+        importance = opacities * (1.0 / np.maximum(xyz[:, 2], 0.25)) ** 0.35
+        keep_idx = np.argpartition(importance, -max_splats)[-max_splats:]
+        # Sort kept indices in original spatial grid order so gzip achieves maximum compression!
+        keep_idx.sort()
+        xyz = xyz[keep_idx]
+        scales = scales[keep_idx]
+        quats = quats[keep_idx]
+        colors_linear = colors_linear[keep_idx]
+        opacities = opacities[keep_idx]
+
+    n = int(len(xyz))
+    z = xyz[:, 2]
+
+    # Compute exact Apple SHARP PinholeCameraModel depth quantiles & safe trajectory bounds
+    q_min, q_focus, q_max = [float(v) for v in np.quantile(z, [0.002, 0.10, 0.998])]
+    focus_depth = max(2.0, q_focus) if q_min >= 1.2 else max(q_min * 1.35, q_focus)
+    diag = math.sqrt((width / max(f_px, 1.0)) ** 2 + (height / max(f_px, 1.0)) ** 2)
+    max_lat_m = round(0.085 * diag * q_min, 5)
+    max_med_m = round(0.16 * q_min, 5)
+
+    # Projective disparity parameterization: u = X/Z, v = Y/Z, disp = 1/Z
+    inv_z = 1.0 / np.clip(z, 0.08, 500.0)
+    u_proj = xyz[:, 0] * inv_z
+    v_proj = xyz[:, 1] * inv_z
+
+    u_min, u_max = float(u_proj.min()), float(u_proj.max())
+    v_min, v_max = float(v_proj.min()), float(v_proj.max())
+    d_min, d_max = float(inv_z.min()), float(inv_z.max())
+
+    def _quant16(arr: np.ndarray, lo: float, hi: float) -> np.ndarray:
+        span = max(hi - lo, 1e-8)
+        norm = np.clip((arr - lo) / span, 0.0, 1.0)
+        return np.rint(norm * 65535.0).astype("<u2")
+
+    q_u = _quant16(u_proj, u_min, u_max)
+    q_v = _quant16(v_proj, v_min, v_max)
+    q_d = _quant16(inv_z, d_min, d_max)
+
+    # Log-scales quantized to uint8
+    log_scales = np.log(np.clip(scales, 1e-6, 20.0))
+    s_min = [float(v) for v in log_scales.min(axis=0)]
+    s_max = [float(v) for v in log_scales.max(axis=0)]
+    q_scales = np.empty((n, 3), dtype=np.uint8)
+    for c_idx in range(3):
+        span = max(s_max[c_idx] - s_min[c_idx], 1e-6)
+        q_scales[:, c_idx] = np.clip(
+            np.rint((log_scales[:, c_idx] - s_min[c_idx]) / span * 255.0), 0, 255
+        ).astype(np.uint8)
+
+    # Canonicalize unit quaternions (w >= 0) and quantize [-1, 1] -> [0, 255]
+    q_norm = np.linalg.norm(quats, axis=1, keepdims=True)
+    quats_unit = np.where(q_norm > 1e-8, quats / np.maximum(q_norm, 1e-8), np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    neg_w = quats_unit[:, 0] < 0
+    quats_unit[neg_w] *= -1.0
+    q_quats = np.clip(np.rint((quats_unit * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+
+    # Colors (linearRGB -> sRGB uint8) & Opacity uint8
+    q_rgb = _linear_to_srgb_uint8(colors_linear)
+    q_opa = np.clip(np.rint(np.clip(opacities, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+
+    # Pack Structure-of-Arrays (SoA) buffer for optimal gzip compression
+    soa_parts = [
+        q_u.tobytes(),
+        q_v.tobytes(),
+        q_d.tobytes(),
+        q_scales[:, 0].tobytes(),
+        q_scales[:, 1].tobytes(),
+        q_scales[:, 2].tobytes(),
+        q_quats[:, 0].tobytes(),
+        q_quats[:, 1].tobytes(),
+        q_quats[:, 2].tobytes(),
+        q_quats[:, 3].tobytes(),
+        q_rgb[:, 0].tobytes(),
+        q_rgb[:, 1].tobytes(),
+        q_rgb[:, 2].tobytes(),
+        q_opa.tobytes(),
+    ]
+    raw_soa = b"".join(soa_parts)
+    compressed_soa = gzip.compress(raw_soa, compresslevel=6)
+
+    meta = {
+        "version": 1,
+        "format": "vbsplat-soa-gzip",
+        "numSplats": n,
+        "width": int(width),
+        "height": int(height),
+        "fPx": round(float(f_px), 3),
+        "f35mm": round(float(f_35mm), 2),
+        "projBounds": {
+            "uMin": u_min,
+            "uMax": u_max,
+            "vMin": v_min,
+            "vMax": v_max,
+            "invZMin": d_min,
+            "invZMax": d_max,
+        },
+        "scaleLogMin": s_min,
+        "scaleLogMax": s_max,
+        "depthRange": {
+            "min": round(q_min, 4),
+            "focus": round(focus_depth, 4),
+            "max": round(q_max, 4),
+        },
+        "maxOffset": [max_lat_m, max_lat_m, max_med_m],
+        "rawBytes": len(raw_soa),
+        "quality": quality,
+    }
+    header_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    blob = VBSPLAT_MAGIC + struct.pack("<I", len(header_bytes)) + header_bytes + compressed_soa
+    meta["compressedBytes"] = len(blob)
+    return blob, meta
+
+
+def generate_vbsplat_from_image_path(
+    image_path: Path,
+    *,
+    quality: str = "balanced",
+    focal_mode: str = "auto",
+) -> tuple[bytes, dict[str, Any]]:
+    """Run Apple ML-SHARP on `image_path` and return `(vbsplat_bytes, metadata_dict)`."""
+    t0 = time.perf_counter()
+    predictor, device = _get_or_load_predictor()
+
+    import torch
+    import torch.nn.functional as F
+    from sharp.utils.gaussians import unproject_gaussians
+
+    img_rgb, f_px, f_35mm = _load_rgb_and_focal(image_path, focal_mode=focal_mode)
+    height, width = img_rgb.shape[:2]
+    internal_shape = (1536, 1536)
+
+    with torch.no_grad():
+        image_pt = torch.from_numpy(img_rgb.copy()).float().to(device).permute(2, 0, 1) / 255.0
+        disparity_factor = torch.tensor([f_px / float(width)], dtype=torch.float32, device=device)
+        image_resized_pt = F.interpolate(
+            image_pt[None],
+            size=(internal_shape[1], internal_shape[0]),
+            mode="bilinear",
+            align_corners=True,
+        )
+        gaussians_ndc = predictor(image_resized_pt, disparity_factor)
+
+        intrinsics = torch.tensor(
+            [
+                [f_px, 0.0, width / 2.0, 0.0],
+                [0.0, f_px, height / 2.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        intrinsics_resized = intrinsics.clone()
+        intrinsics_resized[0] *= internal_shape[0] / float(width)
+        intrinsics_resized[1] *= internal_shape[1] / float(height)
+
+        gaussians = unproject_gaussians(
+            gaussians_ndc,
+            torch.eye(4, dtype=torch.float32, device=device),
+            intrinsics_resized,
+            internal_shape,
+        )
+
+        xyz_np = gaussians.mean_vectors.flatten(0, 1).detach().cpu().numpy()
+        scales_np = gaussians.singular_values.flatten(0, 1).detach().cpu().numpy()
+        quats_np = gaussians.quaternions.flatten(0, 1).detach().cpu().numpy()
+        colors_np = gaussians.colors.flatten(0, 1).detach().cpu().numpy()
+        opa_np = gaussians.opacities.flatten(0, 1).detach().cpu().numpy()
+
+    infer_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    t_pack = time.perf_counter()
+    blob, meta = pack_vbsplat_bytes(
+        xyz=xyz_np,
+        scales=scales_np,
+        quats=quats_np,
+        colors_linear=colors_np,
+        opacities=opa_np,
+        width=width,
+        height=height,
+        f_px=f_px,
+        f_35mm=f_35mm,
+        quality=quality,
+    )
+    meta["inferMs"] = infer_ms
+    meta["packMs"] = round((time.perf_counter() - t_pack) * 1000.0, 1)
+    return blob, meta
+
+
+class SpatialSetupRequest(BaseModel):
+    preload_weights: bool = True
+
+
+class SpatialGenerateRequest(BaseModel):
+    image_url: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    image_b64: str = ""
+    filename: str = "image.jpg"
+    quality: str = "balanced"
+    focal_mode: str = "auto"
+
+
+async def _download_temp_image(req: SpatialGenerateRequest, dest_dir: Path) -> Path:
+    suffix = Path(req.filename or "image.jpg").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".avif", ".tif", ".tiff"}:
+        suffix = ".jpg"
+    img_path = dest_dir / f"input{suffix}"
+
+    if req.image_b64:
+        raw_b64 = req.image_b64.split(",", 1)[-1] if "," in req.image_b64 else req.image_b64
+        img_path.write_bytes(base64.b64decode(raw_b64))
+        return img_path
+
+    if not req.image_url:
+        raise HTTPException(status_code=400, detail="Either image_url or image_b64 is required")
+
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+        resp = await client.get(req.image_url, headers=req.headers or {})
+        resp.raise_for_status()
+        img_path.write_bytes(resp.content)
+    return img_path
+
+
+async def run_spatial_generate_bytes(req: SpatialGenerateRequest) -> tuple[bytes, dict[str, Any]]:
+    async with _INFER_ASYNC_LOCK:
+        with tempfile.TemporaryDirectory(prefix="vb_sharp_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            img_path = await _download_temp_image(req, tmp_dir)
+            blob, meta = await asyncio.to_thread(
+                generate_vbsplat_from_image_path,
+                img_path,
+                quality=req.quality,
+                focal_mode=req.focal_mode,
+            )
+            return blob, meta
+
+
+@router.get("/status")
+async def spatial_status_endpoint() -> dict[str, Any]:
+    return {"ok": True, **get_spatial_3d_status()}
+
+
+@router.post("/setup")
+async def spatial_setup_endpoint(payload: SpatialSetupRequest) -> dict[str, Any]:
+    st = await asyncio.to_thread(ensure_sharp_installed, payload.preload_weights)
+    return {"ok": True, **st}
+
+
+@router.post("/generate")
+async def spatial_generate_endpoint(payload: SpatialGenerateRequest) -> Response:
+    try:
+        blob, meta = await run_spatial_generate_bytes(payload)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("[Spatial-3D] Generation failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    return Response(
+        content=blob,
+        media_type="application/octet-stream",
+        headers={
+            "X-Spatial-Meta": json.dumps(meta, separators=(",", ":")),
+            "Content-Length": str(len(blob)),
+        },
+    )
+
+
+@router.post("/generate-upload")
+async def spatial_generate_upload_endpoint(
+    file: UploadFile = File(...),
+    quality: str = Form("balanced"),
+    focal_mode: str = Form("auto"),
+) -> Response:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+    req = SpatialGenerateRequest(
+        image_b64=base64.b64encode(raw).decode("ascii"),
+        filename=file.filename or "frame.jpg",
+        quality=quality,
+        focal_mode=focal_mode,
+    )
+    blob, meta = await run_spatial_generate_bytes(req)
+    return Response(
+        content=blob,
+        media_type="application/octet-stream",
+        headers={
+            "X-Spatial-Meta": json.dumps(meta, separators=(",", ":")),
+            "Content-Length": str(len(blob)),
+        },
+    )

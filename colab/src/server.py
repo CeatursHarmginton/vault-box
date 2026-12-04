@@ -27,9 +27,11 @@ from .providers.base import ProviderFailure
 from .relay_client import start_colab_relay
 from .security import require_token
 from .ai_subtitles import router as ai_subtitles_router
+from .ai_spatial_sharp import router as ai_spatial_router, get_spatial_3d_status, is_sharp_installed
 
 app = FastAPI(title="VaultBox Colab Transfer Worker", version="2.0.0")
 app.include_router(ai_subtitles_router)
+app.include_router(ai_spatial_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -136,6 +138,7 @@ def get_server_features() -> dict[str, Any]:
         "driveMounted": _drive_mounted(),
         "aiSubtitles": bool(fw_ok),
         "aiUpscale": bool(up_st.get("installed")),
+        "aiSpatial3d": bool(is_sharp_installed()),
         "videoEditor": ve_rt.to_dict(),
         "hasGpu": has_gpu,
         "gpuName": str(up_st.get("gpuName") or ""),
@@ -160,6 +163,7 @@ async def health() -> dict[str, Any]:
         "envName": ENV_NAME,
         "features": features,
         "aiUpscale": get_ai_upscale_status(),
+        "aiSpatial3d": get_spatial_3d_status(),
         "autoStop": {
             "enabled": AUTO_STOP_ENABLED,
             "idleMinutes": AUTO_STOP_IDLE_MINUTES,
@@ -180,6 +184,7 @@ async def connect_verify() -> dict[str, Any]:
         "envName": ENV_NAME,
         "features": features,
         "aiUpscale": get_ai_upscale_status(),
+        "aiSpatial3d": get_spatial_3d_status(),
         "autoStop": {
             "enabled": AUTO_STOP_ENABLED,
             "idleMinutes": AUTO_STOP_IDLE_MINUTES,

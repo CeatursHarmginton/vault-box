@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+import struct
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from colab.src.ai_spatial_sharp import VBSPLAT_MAGIC, pack_vbsplat_bytes
+from colab.src.jobs.progress import JobState
+from colab.src.jobs.spatial_3d_pipeline import make_spatial_companion_name, run_spatial_3d_batch_job
+
+
+def _make_synthetic_gaussians(n: int = 5000) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(42)
+    xyz = np.column_stack([
+        rng.uniform(-0.8, 0.8, size=n),
+        rng.uniform(-0.6, 0.6, size=n),
+        rng.uniform(1.2, 5.5, size=n),
+    ]).astype(np.float32)
+    scales = rng.uniform(0.002, 0.03, size=(n, 3)).astype(np.float32)
+    quats = rng.normal(size=(n, 4)).astype(np.float32)
+    colors = rng.uniform(0.05, 0.95, size=(n, 3)).astype(np.float32)
+    opacities = rng.uniform(0.0, 1.0, size=n).astype(np.float32)
+    return {
+        "xyz": xyz,
+        "scales": scales,
+        "quats": quats,
+        "colors_linear": colors,
+        "opacities": opacities,
+    }
+
+
+def test_pack_vbsplat_roundtrip_structure() -> None:
+    g = _make_synthetic_gaussians(6000)
+    blob, meta = pack_vbsplat_bytes(
+        **g,
+        width=2048,
+        height=1536,
+        f_px=1750.0,
+        f_35mm=30.0,
+        quality="balanced",
+    )
+    assert blob[:4] == VBSPLAT_MAGIC
+    hdr_len = struct.unpack("<I", blob[4:8])[0]
+    parsed_meta = json.loads(blob[8 : 8 + hdr_len].decode("utf-8"))
+    assert parsed_meta["version"] == 1
+    assert 0 < parsed_meta["numSplats"] <= 6000
+    assert parsed_meta["width"] == 2048
+    assert parsed_meta["height"] == 1536
+
+    raw_soa = gzip.decompress(blob[8 + hdr_len :])
+    # 17 bytes per splat in SoA layout: 3*u16 (6B) + 3*u8 (3B) + 4*u8 (4B) + 4*u8 (4B) = 17B
+    assert len(raw_soa) == parsed_meta["numSplats"] * 17
+    assert meta["compressedBytes"] == len(blob)
+
+
+class _FakeCloudProvider:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    async def list_files(self, credentials: dict[str, Any], path_or_id: str) -> dict[str, Any]:
+        rel = str(path_or_id or "").strip("/")
+        folder = (self.root / rel) if rel else self.root
+        if not folder.is_dir():
+            return {"files": []}
+        out = []
+        for child in sorted(folder.iterdir()):
+            c_rel = "/" + child.relative_to(self.root).as_posix()
+            out.append({
+                "id": c_rel,
+                "path": c_rel,
+                "name": child.name,
+                "type": "folder" if child.is_dir() else "file",
+                "is_folder": child.is_dir(),
+                "size": 0 if child.is_dir() else child.stat().st_size,
+            })
+        return {"files": out}
+
+    async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> None:
+        rel = str(file_ref.get("path") or file_ref.get("id") or "").strip("/")
+        src_file = self.root / rel
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(src_file.read_bytes())
+
+    async def upload_file(self, credentials: dict[str, Any], local_path: Path, target_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+        base = str(target_ref.get("path") or target_ref.get("id") or "").strip("/")
+        rel = str(target_ref.get("relative_path") or local_path.name).strip("/")
+        dest = self.root / base / rel if base else self.root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(local_path.read_bytes())
+        return {"id": "/" + dest.relative_to(self.root).as_posix(), "name": dest.name}
+
+
+def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_path: Path) -> None:
+    cloud_root = tmp_path / "cloud"
+    album_dir = cloud_root / "Albums" / "SetA"
+    album_dir.mkdir(parents=True)
+    # Also create an existing VAULTDATA item to ensure folder expansion never processes VAULTDATA files
+    (album_dir / "VAULTDATA").mkdir()
+    (album_dir / "VAULTDATA" / "old.jpg__spatial3d.vbsplat").write_bytes(b"VBS1dummy")
+
+    for name in ("01.jpg", "02.png"):
+        im = Image.new("RGB", (64, 48), color=(120, 160, 200))
+        im.save(album_dir / name)
+
+    fake_prov = _FakeCloudProvider(cloud_root)
+    g = _make_synthetic_gaussians(500)
+    fake_blob, fake_meta = pack_vbsplat_bytes(**g, width=64, height=48, f_px=55.0)
+    fake_meta["inferMs"] = 12.5
+
+    work_dirs = {
+        "input": tmp_path / "job" / "in",
+        "work": tmp_path / "job" / "work",
+        "output": tmp_path / "job" / "out",
+    }
+    for d in work_dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "mode": "optimize",
+        "is_optimize_page": True,
+        "source": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {},
+            "items": [{"id": "/Albums/SetA", "path": "/Albums/SetA", "name": "SetA", "type": "folder"}],
+        },
+        "target": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {},
+            "folder": {"id": "/Albums/SetA", "path": "/Albums/SetA"},
+        },
+        "options": {
+            "optimize_mode": "spatial3d",
+            "spatial_3d": True,
+            "spatial_quality": "balanced",
+            "spatial_skip_existing": True,
+        },
+    }
+
+    job1 = JobState("job_sp_1", payload)
+    with (
+        patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
+        patch("colab.src.jobs.spatial_3d_pipeline.generate_vbsplat_from_image_path", return_value=(fake_blob, fake_meta)),
+        patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": fake_prov}),
+        patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": fake_prov}),
+    ):
+        asyncio.run(run_spatial_3d_batch_job(job1, work_dirs, payload["source"], payload["target"], payload["options"], fake_prov, fake_prov))
+
+    vd_01 = album_dir / "VAULTDATA" / make_spatial_companion_name("01.jpg")
+    vd_02 = album_dir / "VAULTDATA" / make_spatial_companion_name("02.png")
+    assert vd_01.is_file() and vd_01.read_bytes() == fake_blob
+    assert vd_02.is_file() and vd_02.read_bytes() == fake_blob
+    assert job1.files_uploaded == 2
+
+    # Second run with spatial_skip_existing=True should skip both in 0ms without re-uploading!
+    job2 = JobState("job_sp_2", payload)
+    with (
+        patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
+        patch("colab.src.jobs.spatial_3d_pipeline.generate_vbsplat_from_image_path", side_effect=AssertionError("Should have skipped!")),
+        patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": fake_prov}),
+        patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": fake_prov}),
+    ):
+        asyncio.run(run_spatial_3d_batch_job(job2, work_dirs, payload["source"], payload["target"], payload["options"], fake_prov, fake_prov))
+
+    assert job2.files_uploaded == 0
+    assert job2.files_skipped == 2
