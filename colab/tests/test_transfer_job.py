@@ -8650,6 +8650,51 @@ def test_pikpak_rolling_coordinator_flushes_large_delete_immediately_and_syncs_q
     assert quota_calls[1]["account_reports"] == [{"relay_account_id": "acc_1", "storage_used_bytes": 123, "storage_limit_bytes": 6_442_450_944}]
 
 
+def test_pikpak_relay_refresh_sends_browser_ua_and_does_not_poison_d1_on_200_heal_failure(monkeypatch):
+    from src.providers.pikpak import PikPakSession
+    import httpx
+
+    seen_auth_headers = []
+    quota_release_calls = []
+
+    class FakeClient:
+        async def post(self, url, *, json=None, headers=None, timeout=None):
+            u = str(url)
+            if "/v1/auth/token" in u:
+                seen_auth_headers.append(dict(headers or {}))
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            if "/api/pikpak-relay/session-heal" in u:
+                return httpx.Response(200, json={"ok": False, "healed": False, "reason": "captcha_required"})
+            if "/api/pikpak-relay/quota/release" in u:
+                quota_release_calls.append(dict(json or {}))
+                return httpx.Response(200, json={"ok": True})
+            raise AssertionError(f"Unexpected URL: {u}")
+
+    fake = FakeClient()
+    monkeypatch.setattr(PikPakSession, "_api_client", staticmethod(lambda: fake))
+    monkeypatch.setattr("src.providers.pikpak.shared_client", lambda *a, **k: fake)
+
+    sess = PikPakSession({
+        "access_token": "expired-at",
+        "refresh_token": "revoked-rt",
+        "device_id": "wdi10.abcdef1234567890abcdef1234567890",
+        "source": "vaultbox_server_relay",
+    })
+    sess.relay_account_id = "acc_test"
+    sess._relay_cfg = {
+        "mode": "vaultbox_server",
+        "api_base_url": "https://relay.example",
+        "credentials": {"access_token": "LIC", "device_id": "dev1"},
+    }
+    ok = asyncio.run(sess.refresh())
+    assert ok is False
+    assert seen_auth_headers, "Expected /v1/auth/token calls"
+    assert "Chrome/" in seen_auth_headers[0].get("User-Agent", "")
+    assert seen_auth_headers[0].get("X-Device-Id") == "abcdef1234567890abcdef1234567890"
+    assert quota_release_calls == [], "Must not overwrite D1 with auth_expired when /session-heal returned 200"
+
+
+
 
 
 

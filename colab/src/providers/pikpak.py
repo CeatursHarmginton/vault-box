@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import mimetypes
+import re
 import time
 import uuid
 import weakref
@@ -359,12 +360,16 @@ def _xml(raw: str, tag: str) -> str:
     node = root.find(f".//{tag}")
     return node.text if node is not None and node.text else ""
 
+DEFAULT_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+
 class PikPakSession:
     def __init__(self, c: dict[str, Any]) -> None:
         self.credentials = c
         self.access_token, self.refresh_token = _token(c)
         claims = _jwt_claims(self.access_token)
         self.user_id = str(c.get("user_id") or c.get("sub") or claims.get("sub") or "")
+        self.raw_device_id = str(c.get("raw_device_id") or c.get("device_id") or c.get("deviceid") or "")
         self.device_id = str(c.get("device_id") or c.get("deviceid") or hashlib.md5(self.access_token.encode()).hexdigest())
         self.aud = str(c.get("aud") or claims.get("aud") or "")
         self._ident = _stable_pikpak_identity(c, access_token=self.access_token, user_id=self.user_id, device_id=self.device_id)
@@ -394,7 +399,8 @@ class PikPakSession:
         c = self.credentials if isinstance(self.credentials, dict) else {}
         src = str(c.get("source") or "").lower()
         return (
-            str(self.device_id).startswith("wdi")
+            str(self.raw_device_id).startswith("wdi")
+            or str(self.device_id).startswith("wdi")
             or self.aud == WEB_CLIENT_ID
             or "web" in src
             or "browser" in src
@@ -406,16 +412,14 @@ class PikPakSession:
             raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "PikPak access token missing")
         c = self.credentials if isinstance(self.credentials, dict) else {}
         ua = str(c.get("user_agent") or "").strip()
+        is_web = self._is_web_session()
+        dev32 = _web_device_id(self.device_id)
         if not ua:
-            ua = (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                if self._is_web_session()
-                else _ua(self.device_id, self.user_id)
-            )
+            ua = DEFAULT_CHROME_UA if is_web else _ua(dev32 or self.device_id, self.user_id)
         h = {
             "Authorization": f"Bearer {self.access_token}",
             "User-Agent": ua,
-            "X-Device-Id": self.device_id,
+            "X-Device-Id": dev32 if is_web else (dev32 or self.device_id),
             "Origin": "https://mypikpak.com",
             "Referer": "https://mypikpak.com/",
             "Content-Type": "application/json; charset=utf-8",
@@ -465,16 +469,51 @@ class PikPakSession:
         if not username or not password:
             return False
         try:
+            dev32 = _web_device_id(self.device_id) or uuid.uuid4().hex
+            ua = str(self.credentials.get("user_agent") or "").strip() or DEFAULT_CHROME_UA
+            signin_url = f"{USER}/v1/auth/signin"
+            metas: dict[str, str] = {}
+            if re.match(r"\w+([-+.]\w+)*@\w+([-.]\w+)*\.\w+([-.]\w+)*", username):
+                metas["email"] = username
+            elif re.match(r"\d{11,18}$", username):
+                metas["phone_number"] = username
+            else:
+                metas["username"] = username
+            cap_resp = await self._api_client().post(
+                f"{USER}/v1/shield/captcha/init",
+                json={
+                    "client_id": CLIENT_ID,
+                    "action": f"POST:{signin_url}",
+                    "device_id": dev32,
+                    "meta": metas,
+                },
+                headers={
+                    "User-Agent": ua,
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Accept": "application/json",
+                    "X-Device-Id": dev32,
+                },
+                timeout=20.0,
+            )
+            cap_data = cap_resp.json() if cap_resp.text else {}
+            captcha_token = str(cap_data.get("captcha_token") or "")
+            if cap_resp.status_code >= 400 or not captcha_token:
+                return False
             resp = await self._api_client().post(
-                f"{USER}/v1/auth/signin",
+                signin_url,
                 json={
                     "client_id": CLIENT_ID,
                     "client_secret": CLIENT_SECRET,
                     "username": username,
                     "password": password,
-                    "device_id": self.device_id,
+                    "captcha_token": captcha_token,
                 },
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                headers={
+                    "User-Agent": ua,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                    "X-Device-Id": dev32,
+                },
                 timeout=20.0,
             )
             if resp.status_code >= 400:
@@ -563,12 +602,15 @@ class PikPakSession:
                     self._persist_tokens_to_credentials()
                     return True
             if self.refresh_token:
+                c = self.credentials if isinstance(self.credentials, dict) else {}
+                ua = str(c.get("user_agent") or "").strip() or DEFAULT_CHROME_UA
+                dev32 = _web_device_id(self.device_id)
                 prefer_web = self._is_web_session()
                 variants = [
                     (WEB_CLIENT_ID, None, True),
-                    (CLIENT_ID, CLIENT_SECRET, False),
+                    (CLIENT_ID, None, False),
                 ] if prefer_web else [
-                    (CLIENT_ID, CLIENT_SECRET, False),
+                    (CLIENT_ID, None, False),
                     (WEB_CLIENT_ID, None, True),
                 ]
                 for cid, csec, is_web_variant in variants:
@@ -579,12 +621,17 @@ class PikPakSession:
                     }
                     if csec:
                         body["client_secret"] = csec
-                    req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                    req_headers = {
+                        "Content-Type": "application/json; charset=utf-8" if not is_web_variant else "application/json",
+                        "Accept": "application/json, text/plain, */*" if is_web_variant else "application/json",
+                        "User-Agent": ua,
+                    }
+                    if dev32:
+                        req_headers["X-Device-Id"] = dev32
                     if is_web_variant:
                         req_headers.update({
                             "Origin": "https://mypikpak.com",
                             "Referer": "https://mypikpak.com/",
-                            "X-Device-Id": self.device_id,
                         })
                     try:
                         resp = await self._api_client().post(
@@ -643,6 +690,7 @@ class PikPakSession:
                         "refresh_token": self.refresh_token,
                         "encoded_token": encoded,
                         "user_id": self.user_id,
+                        "aud": self.aud,
                     }],
                 },
             )
@@ -678,20 +726,22 @@ class PikPakSession:
                     self.aud = str(_jwt_claims(self.access_token).get("aud") or self.aud)
                     self._persist_tokens_to_credentials()
                     return True
-            # If /session-heal is not deployed yet (404) or confirmed auth_expired, report auth_expired via quota/release
-            await client.post(
-                f"{api_base}/api/pikpak-relay/quota/release",
-                headers=headers,
-                json={
-                    "task_ids": [],
-                    "reservation_ids": [],
-                    "account_reports": [{
-                        "relay_account_id": relay_acc_id,
-                        "health_status": "auth_expired",
-                        "error_message": "PikPak relay refresh_token expired or rotated",
-                    }],
-                },
-            )
+            # Only fall back to quota/release auth_expired report if /session-heal endpoint is missing (404);
+            # otherwise /session-heal already persisted the accurate status (e.g. captcha_required vs auth_expired).
+            if resp.status_code == 404:
+                await client.post(
+                    f"{api_base}/api/pikpak-relay/quota/release",
+                    headers=headers,
+                    json={
+                        "task_ids": [],
+                        "reservation_ids": [],
+                        "account_reports": [{
+                            "relay_account_id": relay_acc_id,
+                            "health_status": "auth_expired",
+                            "error_message": "PikPak relay refresh_token expired or rotated",
+                        }],
+                    },
+                )
         except Exception:
             pass
         return False
@@ -1444,7 +1494,7 @@ class PikPakProvider(BaseProvider):
         last_exc: Exception | None = None
         local_excluded: set[str] = set()
         waited_for_space = False
-        max_rotations = 12
+        max_rotations = 6
         for rot_idx in range(max_rotations):
             eff_cfg = self._with_excluded_relays(progress, relay_cfg, extra=local_excluded)
             relay_session: PikPakSession | None = None
