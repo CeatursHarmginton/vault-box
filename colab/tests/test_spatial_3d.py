@@ -108,6 +108,7 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
     for name in ("01.jpg", "02.png"):
         im = Image.new("RGB", (64, 48), color=(120, 160, 200))
         im.save(album_dir / name)
+    (album_dir / "03.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
 
     fake_prov = _FakeCloudProvider(cloud_root)
     g = _make_synthetic_gaussians(500)
@@ -163,11 +164,19 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
         nonlocal offload_calls
         offload_calls += 1
 
+    fake_depth_bytes = b"\x00\x00\x00\x18ftypmp42_depth_stream" + b"\x55" * 128
+
+    def _fake_gen_vid_depth(in_vid: Path, out_mp4: Path, **kw: Any) -> dict[str, Any]:
+        out_mp4.write_bytes(fake_depth_bytes)
+        return {"format": "vbdepth-h264", "frames": 24, "inferMs": 35.0, "device": "cuda"}
+
     job1 = JobState("job_sp_1", payload)
     with (
         patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
         patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=lambda *a, **kw: dict(fake_raw_pred)),
+        patch("colab.src.jobs.spatial_3d_pipeline.generate_video_depth_mp4_from_path", side_effect=_fake_gen_vid_depth),
         patch("colab.src.jobs.spatial_3d_pipeline.offload_sharp_from_vram", side_effect=_track_offload),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_video_depth_from_vram"),
         patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": fake_prov}),
         patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": fake_prov}),
     ):
@@ -175,22 +184,25 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
 
     vd_01 = album_dir / "VAULTDATA" / make_spatial_companion_name("01.jpg")
     vd_02 = album_dir / "VAULTDATA" / make_spatial_companion_name("02.png")
+    vd_03 = album_dir / "VAULTDATA" / make_spatial_companion_name("03.mp4")
     assert vd_01.is_file() and vd_01.read_bytes() == expected_blob
     assert vd_02.is_file() and vd_02.read_bytes() == expected_blob
-    assert job1.files_uploaded == 2
+    assert vd_03.is_file() and vd_03.read_bytes() == fake_depth_bytes
+    assert job1.files_uploaded == 3
     assert offload_calls == 1
     # Verify temp work directory was cleaned up completely!
     assert list(work_dirs["work"].iterdir()) == []
 
-    # Second run with spatial_skip_existing=True should skip both in 0ms without re-uploading!
+    # Second run with spatial_skip_existing=True should skip all 3 in 0ms without re-uploading!
     job2 = JobState("job_sp_2", payload)
     with (
         patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
         patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=AssertionError("Should have skipped!")),
+        patch("colab.src.jobs.spatial_3d_pipeline.generate_video_depth_mp4_from_path", side_effect=AssertionError("Should have skipped video!")),
         patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": fake_prov}),
         patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": fake_prov}),
     ):
         asyncio.run(run_spatial_3d_batch_job(job2, work_dirs, payload["source"], payload["target"], payload["options"], fake_prov, fake_prov))
 
     assert job2.files_uploaded == 0
-    assert job2.files_skipped == 2
+    assert job2.files_skipped == 3

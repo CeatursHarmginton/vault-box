@@ -9,12 +9,15 @@ from typing import Any
 
 from ..ai_spatial_sharp import (
     VBSPLAT_COMPANION_SLOT,
+    VIDEO_DEPTH_COMPANION_SLOT,
     decode_image_for_sharp,
     ensure_sharp_installed,
     generate_vbsplat_from_image_path,
+    generate_video_depth_mp4_from_path,
     get_spatial_3d_status,
     is_sharp_installed,
     offload_sharp_from_vram,
+    offload_video_depth_from_vram,
     pack_raw_splats_result,
     predict_raw_splats_from_rgb,
 )
@@ -36,13 +39,27 @@ def _is_vaultdata_rel(path_str: str) -> bool:
     return "VAULTDATA" in parts
 
 
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".wmv"}
+
+
 def _is_supported_spatial_image(name: str) -> bool:
     ext = Path(str(name or "")).suffix.lower()
     return ext in IMAGE_EXTENSIONS or ext in {".heic", ".heif", ".avif", ".bmp", ".tif", ".tiff", ".jfif"}
 
 
+def _is_supported_spatial_video(name: str) -> bool:
+    ext = Path(str(name or "")).suffix.lower()
+    return ext in VIDEO_EXTENSIONS
+
+
+def _is_supported_spatial_media(name: str) -> bool:
+    return _is_supported_spatial_image(name) or _is_supported_spatial_video(name)
+
+
 def make_spatial_companion_name(source_filename: str) -> str:
     clean_name = PurePosixPath(str(source_filename or "").replace("\\", "/")).name.strip()
+    if _is_supported_spatial_video(clean_name):
+        return f"{clean_name}__{VIDEO_DEPTH_COMPANION_SLOT}"
     return f"{clean_name}__{VBSPLAT_COMPANION_SLOT}"
 
 
@@ -203,12 +220,12 @@ async def run_spatial_3d_batch_job(
                     for ch in expanded_children or []:
                         ch_rel = str(ch.get("_relative_path") or _item_name(ch))
                         ch_name = _item_name(ch)
-                        if _is_vaultdata_rel(ch_rel) or ch_name.endswith(f"__{VBSPLAT_COMPANION_SLOT}"):
+                        if _is_vaultdata_rel(ch_rel) or ch_name.endswith((f"__{VBSPLAT_COMPANION_SLOT}", f"__{VIDEO_DEPTH_COMPANION_SLOT}")):
                             continue
                         if is_file_filter_enabled(live_opts) and not should_download_file_item(ch, live_opts):
                             job.files_skipped += 1
                             continue
-                        if not _is_supported_spatial_image(ch_name) and not (live_opts.get("extract") and _is_archive_item(ch)):
+                        if not _is_supported_spatial_media(ch_name) and not (live_opts.get("extract") and _is_archive_item(ch)):
                             job.files_skipped += 1
                             continue
                         ch_enriched = dict(ch)
@@ -231,9 +248,9 @@ async def run_spatial_3d_batch_job(
                 _finish_items(job, source, [item])
                 continue
 
-            if not _is_supported_spatial_image(item_name_str) and not (live_opts.get("extract") and _is_archive_item(item)):
+            if not _is_supported_spatial_media(item_name_str) and not (live_opts.get("extract") and _is_archive_item(item)):
                 job.files_skipped += 1
-                _record_optimized_skip(job, item, "Skipped (Not a supported image)")
+                _record_optimized_skip(job, item, "Skipped (Not a supported image or video)")
                 _finish_items(job, source, [item])
                 continue
 
@@ -397,7 +414,7 @@ async def run_spatial_3d_batch_job(
                             )
                             dl_dest.unlink(missing_ok=True)
                             for p in sorted(item_in_dir.rglob("*")):
-                                if p.is_file() and _is_supported_spatial_image(p.name):
+                                if p.is_file() and _is_supported_spatial_media(p.name):
                                     sub_rel = p.relative_to(item_in_dir).parent.as_posix()
                                     sub_rel = "" if sub_rel == "." else sub_rel
                                     comb_sub = "/".join(x for x in (rel_sub_dir, sub_rel) if x)
@@ -410,42 +427,66 @@ async def run_spatial_3d_batch_job(
                             job.files_skipped += 1
                             done_items_count += 1
                             if bf_entry is not None:
-                                bf_entry.update({"status": "skipped", "skipReason": "Archive không có ảnh", "percent": 100})
+                                bf_entry.update({"status": "skipped", "skipReason": "Archive không có ảnh/video", "percent": 100})
                             _finish_items(job, source, [item])
                             _update_overall_progress()
                             continue
 
                         item_tracker = {"remaining": sub_total}
-                        for img_path, img_sub_dir in local_images:
+                        for media_idx, (img_path, img_sub_dir) in enumerate(local_images):
                             orig_sz = img_path.stat().st_size
                             img_name = img_path.name
-                            # Pre-decode into RGB numpy array on CPU thread & delete file immediately!
-                            img_rgb, f_px, f_35mm = await asyncio.to_thread(
-                                decode_image_for_sharp,
-                                img_path,
-                                cur_focal,
-                            )
-                            img_path.unlink(missing_ok=True)
-                            if bf_entry is not None:
-                                bf_entry.update({"status": "active", "stage": "⏳ Đã nạp RAM, chờ GPU dựng 3D", "percent": 38})
-                            await decoded_queue.put({
-                                "idx": idx,
-                                "item": item,
-                                "bf_entry": bf_entry,
-                                "item_tracker": item_tracker,
-                                "img_name": img_name,
-                                "img_sub_dir": img_sub_dir,
-                                "exp_folder_name": exp_folder_name,
-                                "orig_sz": orig_sz,
-                                "img_rgb": img_rgb,
-                                "f_px": f_px,
-                                "f_35mm": f_35mm,
-                                "eff_target": eff_target,
-                                "eff_dst": eff_dst,
-                                "target_folder_obj": target_folder_obj,
-                                "scope_key": scope_key,
-                                "checker": checker,
-                            })
+                            if _is_supported_spatial_video(img_name):
+                                staged_vid = work_root / f"vid_{idx}_{worker_id}_{media_idx}_{safe_name(img_name)}"
+                                shutil.move(str(img_path), str(staged_vid))
+                                if bf_entry is not None:
+                                    bf_entry.update({"status": "active", "stage": "⏳ Đã tải Video, chờ dựng luồng 3D", "percent": 38})
+                                await decoded_queue.put({
+                                    "idx": idx,
+                                    "item": item,
+                                    "bf_entry": bf_entry,
+                                    "item_tracker": item_tracker,
+                                    "media_kind": "video",
+                                    "video_path": staged_vid,
+                                    "img_name": img_name,
+                                    "img_sub_dir": img_sub_dir,
+                                    "exp_folder_name": exp_folder_name,
+                                    "orig_sz": orig_sz,
+                                    "eff_target": eff_target,
+                                    "eff_dst": eff_dst,
+                                    "target_folder_obj": target_folder_obj,
+                                    "scope_key": scope_key,
+                                    "checker": checker,
+                                })
+                            else:
+                                # Pre-decode into RGB numpy array on CPU thread & delete file immediately!
+                                img_rgb, f_px, f_35mm = await asyncio.to_thread(
+                                    decode_image_for_sharp,
+                                    img_path,
+                                    cur_focal,
+                                )
+                                img_path.unlink(missing_ok=True)
+                                if bf_entry is not None:
+                                    bf_entry.update({"status": "active", "stage": "⏳ Đã nạp RAM, chờ GPU dựng 3D", "percent": 38})
+                                await decoded_queue.put({
+                                    "idx": idx,
+                                    "item": item,
+                                    "bf_entry": bf_entry,
+                                    "item_tracker": item_tracker,
+                                    "media_kind": "image",
+                                    "img_name": img_name,
+                                    "img_sub_dir": img_sub_dir,
+                                    "exp_folder_name": exp_folder_name,
+                                    "orig_sz": orig_sz,
+                                    "img_rgb": img_rgb,
+                                    "f_px": f_px,
+                                    "f_35mm": f_35mm,
+                                    "eff_target": eff_target,
+                                    "eff_dst": eff_dst,
+                                    "target_folder_obj": target_folder_obj,
+                                    "scope_key": scope_key,
+                                    "checker": checker,
+                                })
                     finally:
                         active_dl_count = max(0, active_dl_count - 1)
                         shutil.rmtree(item_tmp, ignore_errors=True)
@@ -510,31 +551,54 @@ async def run_spatial_3d_batch_job(
 
                 active_infer_count += 1
                 latest_active_name = pkt["img_name"]
+                is_vid_pkt = pkt.get("media_kind") == "video"
                 if pkt["bf_entry"] is not None:
-                    pkt["bf_entry"].update({"status": "active", "stage": "🧠 Đang dựng hạt 3D ML-SHARP", "percent": 62})
+                    pkt["bf_entry"].update({
+                        "status": "active",
+                        "stage": "🎬 Đang dựng Video 3D Depth Stream" if is_vid_pkt else "🧠 Đang dựng hạt 3D ML-SHARP",
+                        "percent": 62,
+                    })
                 job.set(status="running", step="optimizing", current_file=pkt["img_name"])
                 _emit_spatial_telemetry("predicting_3d", active=True, total_items=total_candidates, current_file=pkt["img_name"], file_pct=62.0, sub_step=2)
 
                 try:
-                    img_rgb = pkt.pop("img_rgb")
-                    raw_pred = await asyncio.to_thread(
-                        predict_raw_splats_from_rgb,
-                        img_rgb,
-                        pkt["f_px"],
-                        pkt["f_35mm"],
-                    )
-                    del img_rgb
-                    latest_infer_ms = float(raw_pred.get("infer_ms") or 0.0)
-                    if latest_infer_ms > 0:
-                        infer_times_ms.append(latest_infer_ms)
+                    if is_vid_pkt:
+                        vid_path: Path = pkt.pop("video_path")
+                        out_depth_mp4 = work_root / f"out_depth_{pkt['idx']}_{safe_name(pkt['img_name'])}.mp4"
+                        try:
+                            meta = await asyncio.to_thread(
+                                generate_video_depth_mp4_from_path,
+                                vid_path,
+                                out_depth_mp4,
+                            )
+                            blob = out_depth_mp4.read_bytes()
+                        finally:
+                            vid_path.unlink(missing_ok=True)
+                            out_depth_mp4.unlink(missing_ok=True)
+                        latest_infer_ms = float(meta.get("inferMs") or 0.0)
+                        if latest_infer_ms > 0:
+                            infer_times_ms.append(latest_infer_ms)
+                        await upload_queue.put({**pkt, "blob": blob, "meta": meta, "quality": "video_depth"})
+                    else:
+                        img_rgb = pkt.pop("img_rgb")
+                        raw_pred = await asyncio.to_thread(
+                            predict_raw_splats_from_rgb,
+                            img_rgb,
+                            pkt["f_px"],
+                            pkt["f_35mm"],
+                        )
+                        del img_rgb
+                        latest_infer_ms = float(raw_pred.get("infer_ms") or 0.0)
+                        if latest_infer_ms > 0:
+                            infer_times_ms.append(latest_infer_ms)
 
-                    if pkt["bf_entry"] is not None:
-                        pkt["bf_entry"].update({"status": "active", "stage": "📦 Nén .vbsplat & chờ Upload", "percent": 78})
+                        if pkt["bf_entry"] is not None:
+                            pkt["bf_entry"].update({"status": "active", "stage": "📦 Nén .vbsplat & chờ Upload", "percent": 78})
 
-                    # Offload gzip compression to CPU thread pool so GPU immediately starts NEXT image!
-                    t_pack = asyncio.create_task(_pack_and_enqueue_upload(pkt, raw_pred, cur_q))
-                    pending_pack_tasks.add(t_pack)
-                    t_pack.add_done_callback(pending_pack_tasks.discard)
+                        # Offload gzip compression to CPU thread pool so GPU immediately starts NEXT image!
+                        t_pack = asyncio.create_task(_pack_and_enqueue_upload(pkt, raw_pred, cur_q))
+                        pending_pack_tasks.add(t_pack)
+                        t_pack.add_done_callback(pending_pack_tasks.discard)
                 except JobCancelled as exc:
                     fatal_errors.append(exc)
                     break
@@ -703,3 +767,4 @@ async def run_spatial_3d_batch_job(
                 shutil.rmtree(d_path, ignore_errors=True)
                 d_path.mkdir(parents=True, exist_ok=True)
         offload_sharp_from_vram()
+        offload_video_depth_from_vram()
