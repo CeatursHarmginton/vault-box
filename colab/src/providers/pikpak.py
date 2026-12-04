@@ -388,6 +388,8 @@ class PikPakSession:
                     if live.get("aud"):
                         self.aud = live["aud"]
                     self._persist_tokens_to_credentials(push_live=False)
+        self._last_synced_access_token = self.access_token
+        self._last_synced_refresh_token = self.refresh_token
         self.captcha = ""
 
     def account_key(self) -> str:
@@ -664,38 +666,64 @@ class PikPakSession:
                 return True
             return False
 
-    async def _push_server_relay_session_update(self) -> None:
+    def has_unsynced_server_tokens(self) -> bool:
+        if not self.access_token or not self.refresh_token:
+            return False
+        return (
+            self.refresh_token != getattr(self, "_last_synced_refresh_token", "")
+            or self.access_token != getattr(self, "_last_synced_access_token", "")
+        )
+
+    async def _push_server_relay_session_update(self) -> bool:
         c = self.credentials if isinstance(self.credentials, dict) else {}
-        if str(c.get("source") or "") != "vaultbox_server_relay":
-            return
-        relay_acc_id = str(getattr(self, "relay_account_id", "") or c.get("account_id") or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        relay_acc_id = str(getattr(self, "relay_account_id", "") or c.get("relay_account_id") or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        if not relay_acc_id and str(c.get("source") or "") == "vaultbox_server_relay":
+            relay_acc_id = str(c.get("account_id") or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
         relay_cfg = getattr(self, "_relay_cfg", None)
         if not relay_acc_id or not isinstance(relay_cfg, dict) or str(relay_cfg.get("mode") or "").lower() != "vaultbox_server":
-            return
+            return False
         if not self.access_token or not self.refresh_token:
-            return
+            return False
+        snap_at = self.access_token
+        snap_rt = self.refresh_token
+        encoded = base64.b64encode(json.dumps({"access_token": snap_at, "refresh_token": snap_rt}).encode("utf-8")).decode("ascii")
+        upd_item = {
+            "relay_account_id": relay_acc_id,
+            "access_token": snap_at,
+            "refresh_token": snap_rt,
+            "encoded_token": encoded,
+            "user_id": self.user_id,
+            "aud": self.aud,
+        }
         try:
             api_base, headers = PikPakProvider._relay_server_headers(relay_cfg)
-            client = shared_client("pikpak:relay_server", timeout=httpx.Timeout(12.0, connect=5.0), follow_redirects=True)
-            encoded = base64.b64encode(json.dumps({"access_token": self.access_token, "refresh_token": self.refresh_token}).encode("utf-8")).decode("ascii")
-            await client.post(
-                f"{api_base}/api/pikpak-relay/quota/release",
-                headers=headers,
-                json={
-                    "task_ids": [],
-                    "reservation_ids": [],
-                    "session_updates": [{
-                        "relay_account_id": relay_acc_id,
-                        "access_token": self.access_token,
-                        "refresh_token": self.refresh_token,
-                        "encoded_token": encoded,
-                        "user_id": self.user_id,
-                        "aud": self.aud,
-                    }],
-                },
-            )
         except Exception:
-            pass
+            return False
+        client = shared_client("pikpak:relay_server", timeout=httpx.Timeout(12.0, connect=5.0), follow_redirects=True)
+        for attempt in range(3):
+            try:
+                resp = await client.post(
+                    f"{api_base}/api/pikpak-relay/session-sync",
+                    headers=headers,
+                    json={"session_updates": [upd_item]},
+                )
+                if resp.status_code == 404:
+                    resp = await client.post(
+                        f"{api_base}/api/pikpak-relay/quota/release",
+                        headers=headers,
+                        json={"task_ids": [], "reservation_ids": [], "session_updates": [upd_item]},
+                    )
+                if resp.status_code == 200:
+                    data = resp.json() if getattr(resp, "content", None) or getattr(resp, "text", None) else {}
+                    if not isinstance(data, dict) or data.get("ok") is not False:
+                        self._last_synced_access_token = snap_at
+                        self._last_synced_refresh_token = snap_rt
+                        return True
+            except Exception:
+                pass
+            if attempt < 2:
+                await asyncio.sleep(0.4 * (attempt + 1))
+        return False
 
     async def _heal_via_relay_server(self, failed_tok: str) -> bool:
         c = self.credentials if isinstance(self.credentials, dict) else {}
@@ -724,6 +752,8 @@ class PikPakSession:
                     if s_dict.get("user_id") or s_dict.get("sub"):
                         self.user_id = str(s_dict.get("user_id") or s_dict.get("sub"))
                     self.aud = str(_jwt_claims(self.access_token).get("aud") or self.aud)
+                    self._last_synced_access_token = self.access_token
+                    self._last_synced_refresh_token = self.refresh_token
                     self._persist_tokens_to_credentials()
                     return True
             # Only fall back to quota/release auth_expired report if /session-heal endpoint is missing (404);
@@ -1553,6 +1583,8 @@ class PikPakProvider(BaseProvider):
             finally:
                 if relay_session is not None and relay_fid and relay_cfg.get("cleanup_after_download", True):
                     await self._cleanup_relay_files(relay_session, [relay_fid])
+                if relay_session is not None and relay_session.has_unsynced_server_tokens():
+                    await relay_session._push_server_relay_session_update()
         raise last_exc or ProviderFailure("DOWNLOAD_FAILED", f"PikPak relay exhausted retries for {file_name}")
 
     async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
@@ -2281,6 +2313,8 @@ class _PikPakRollingRelayCoordinator:
             freed_event.set()
         elif released_norm:
             freed_event.set()
+        if lease is not None and lease.relay_session.has_unsynced_server_tokens():
+            await lease.relay_session._push_server_relay_session_update()
         if lease is not None and should_release_quota:
             report = (
                 await provider._probe_relay_quota(lease.relay_session, lease.relay_account_id)
@@ -2330,6 +2364,8 @@ class _PikPakRollingRelayCoordinator:
         for lease, ids, release_q in actions:
             if lease.cleanup_after_download and ids:
                 await provider._cleanup_relay_files(lease.relay_session, ids)
+            if lease.relay_session.has_unsynced_server_tokens():
+                await lease.relay_session._push_server_relay_session_update()
             if release_q:
                 report = (
                     await provider._probe_relay_quota(lease.relay_session, lease.relay_account_id)

@@ -8694,6 +8694,52 @@ def test_pikpak_relay_refresh_sends_browser_ua_and_does_not_poison_d1_on_200_hea
     assert quota_release_calls == [], "Must not overwrite D1 with auth_expired when /session-heal returned 200"
 
 
+def test_pikpak_ram_refresh_syncs_new_refresh_token_to_cloudflare_with_retry(monkeypatch):
+    from src.providers.pikpak import PikPakSession
+    import httpx
+
+    sync_attempts = []
+
+    class FakeClient:
+        async def post(self, url, *, json=None, headers=None, timeout=None):
+            u = str(url)
+            if "/v1/auth/token" in u:
+                return httpx.Response(200, json={
+                    "access_token": "ram-new-at",
+                    "refresh_token": "ram-new-rt",
+                    "sub": "u123",
+                })
+            if "/api/pikpak-relay/session-sync" in u:
+                sync_attempts.append(dict(json or {}))
+                if len(sync_attempts) == 1:
+                    return httpx.Response(502, text="bad gateway")
+                return httpx.Response(200, json={"ok": True, "updated_sessions": 1})
+            raise AssertionError(f"Unexpected URL: {u}")
+
+    fake = FakeClient()
+    monkeypatch.setattr(PikPakSession, "_api_client", staticmethod(lambda: fake))
+    monkeypatch.setattr("src.providers.pikpak.shared_client", lambda *a, **k: fake)
+
+    sess = PikPakSession({
+        "access_token": "old-at",
+        "refresh_token": "old-rt",
+        "device_id": "11223344556677889900aabbccddeeff",
+        "source": "vaultbox_server_relay",
+    })
+    sess.relay_account_id = "acc_sync_1"
+    sess._relay_cfg = {
+        "mode": "vaultbox_server",
+        "api_base_url": "https://relay.example",
+        "credentials": {"access_token": "LIC", "device_id": "dev1"},
+    }
+    ok = asyncio.run(sess.refresh())
+    assert ok is True
+    assert len(sync_attempts) == 2
+    assert sync_attempts[-1]["session_updates"][0]["refresh_token"] == "ram-new-rt"
+    assert sess.has_unsynced_server_tokens() is False
+
+
+
 
 
 
