@@ -57,6 +57,8 @@ _INSTALL_LOCK = threading.Lock()
 _SHARP_PREDICTOR: Any = None
 _SHARP_DEVICE: str = "cpu"
 _SHARP_LAST_USED: float = 0.0
+_IDLE_OFFLOAD_TIMER: threading.Timer | None = None
+_IDLE_VRAM_TIMEOUT_SEC: float = 45.0
 _INFER_ASYNC_LOCK = asyncio.Lock()
 
 
@@ -117,6 +119,7 @@ def ensure_sharp_installed(preload_weights: bool = True) -> dict[str, Any]:
                     "pip",
                     "install",
                     "-q",
+                    "--no-cache-dir",
                     "timm",
                     "plyfile",
                     "pillow-heif",
@@ -131,6 +134,7 @@ def ensure_sharp_installed(preload_weights: bool = True) -> dict[str, Any]:
                     "pip",
                     "install",
                     "-q",
+                    "--no-cache-dir",
                     "--no-deps",
                     SHARP_REPO_GIT,
                 ]
@@ -139,25 +143,69 @@ def ensure_sharp_installed(preload_weights: bool = True) -> dict[str, Any]:
 
     if preload_weights:
         _get_or_load_predictor()
+        _schedule_idle_vram_offload()
 
     return get_spatial_3d_status()
 
 
-def unload_sharp_predictor() -> None:
-    """Release VRAM when other heavy GPU tasks (e.g., Video AI Upscale) need full memory."""
-    global _SHARP_PREDICTOR, _SHARP_DEVICE
+def offload_sharp_from_vram() -> None:
+    """Move predictor off GPU to CPU RAM and flush CUDA cache so idle VRAM drops back to ~0 GB."""
+    global _SHARP_DEVICE, _IDLE_OFFLOAD_TIMER
     with _MODEL_LOCK:
-        if _SHARP_PREDICTOR is not None:
-            _SHARP_PREDICTOR = None
-            _SHARP_DEVICE = "cpu"
+        if _IDLE_OFFLOAD_TIMER is not None:
+            _IDLE_OFFLOAD_TIMER.cancel()
+            _IDLE_OFFLOAD_TIMER = None
+        if _SHARP_PREDICTOR is not None and _SHARP_DEVICE == "cuda":
             try:
                 import gc
                 import torch
+                _SHARP_PREDICTOR.to("cpu")
+                _SHARP_DEVICE = "cpu"
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+                logger.info("[Spatial-3D] Offloaded ML-SHARP from GPU VRAM (idle memory freed).")
             except Exception:
                 pass
+
+
+def _schedule_idle_vram_offload(delay_sec: float = _IDLE_VRAM_TIMEOUT_SEC) -> None:
+    global _IDLE_OFFLOAD_TIMER
+
+    def _check_and_offload() -> None:
+        if (time.monotonic() - _SHARP_LAST_USED) >= (delay_sec - 1.0):
+            offload_sharp_from_vram()
+
+    with _MODEL_LOCK:
+        if _IDLE_OFFLOAD_TIMER is not None:
+            _IDLE_OFFLOAD_TIMER.cancel()
+        t = threading.Timer(delay_sec, _check_and_offload)
+        t.daemon = True
+        t.start()
+        _IDLE_OFFLOAD_TIMER = t
+
+
+def unload_sharp_predictor(remove_disk_checkpoint: bool = False) -> None:
+    """Release both VRAM and RAM (and optionally disk checkpoint) when full cleanup is needed."""
+    global _SHARP_PREDICTOR, _SHARP_DEVICE, _IDLE_OFFLOAD_TIMER
+    with _MODEL_LOCK:
+        if _IDLE_OFFLOAD_TIMER is not None:
+            _IDLE_OFFLOAD_TIMER.cancel()
+            _IDLE_OFFLOAD_TIMER = None
+        if _SHARP_PREDICTOR is not None:
+            _SHARP_PREDICTOR = None
+            _SHARP_DEVICE = "cpu"
+        try:
+            import gc
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        if remove_disk_checkpoint:
+            for root_cand in (Path(tempfile.gettempdir()) / "vaultbox_models", Path("/content/vaultbox_models")):
+                shutil.rmtree(root_cand / "sharp", ignore_errors=True)
 
 
 def _get_or_load_predictor() -> tuple[Any, Any]:
@@ -166,6 +214,7 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
         if not is_sharp_installed():
             ensure_sharp_installed(preload_weights=False)
 
+        import gc
         import torch
         from sharp.models import PredictorParams, create_predictor
 
@@ -181,16 +230,27 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
                 torch.backends.cudnn.allow_tf32 = True
             except Exception:
                 pass
-        if _SHARP_PREDICTOR is not None and _SHARP_DEVICE == device_str:
+
+        if _SHARP_PREDICTOR is not None:
+            if _SHARP_DEVICE != device_str:
+                _SHARP_PREDICTOR.to(device_str)
+                _SHARP_DEVICE = device_str
             _SHARP_LAST_USED = time.monotonic()
             return _SHARP_PREDICTOR, torch.device(device_str)
 
         logger.info("[Spatial-3D] Loading Apple ML-SHARP checkpoint onto %s...", device_str)
-        ckpt_dir = Path(
-            "/content/vaultbox_models" if Path("/content").is_dir() else tempfile.gettempdir()
-        ) / "sharp"
+        ckpt_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "sharp"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         ckpt_file = ckpt_dir / "sharp_2572gikvuh.pt"
+
+        legacy_content_dir = Path("/content/vaultbox_models")
+        legacy_ckpt = legacy_content_dir / "sharp" / "sharp_2572gikvuh.pt"
+        if not ckpt_file.is_file() and legacy_ckpt.is_file():
+            try:
+                shutil.move(str(legacy_ckpt), str(ckpt_file))
+                shutil.rmtree(legacy_content_dir, ignore_errors=True)
+            except Exception:
+                ckpt_file = legacy_ckpt
 
         if ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000:
             state_dict = torch.load(ckpt_file, map_location="cpu", weights_only=True)
@@ -205,6 +265,8 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
 
         predictor = create_predictor(PredictorParams())
         predictor.load_state_dict(state_dict)
+        del state_dict
+        gc.collect()
         predictor.eval()
         predictor.to(device_str)
 
@@ -406,7 +468,7 @@ def pack_vbsplat_bytes(
         q_opa.tobytes(),
     ]
     raw_soa = b"".join(soa_parts)
-    compressed_soa = gzip.compress(raw_soa, compresslevel=6)
+    compressed_soa = gzip.compress(raw_soa, compresslevel=6, mtime=0)
 
     meta = {
         "version": 1,
@@ -441,13 +503,18 @@ def pack_vbsplat_bytes(
     return blob, meta
 
 
-def generate_vbsplat_from_image_path(
-    image_path: Path,
-    *,
-    quality: str = "balanced",
-    focal_mode: str = "auto",
-) -> tuple[bytes, dict[str, Any]]:
-    """Run Apple ML-SHARP on `image_path` and return `(vbsplat_bytes, metadata_dict)`."""
+def decode_image_for_sharp(image_path: Path, focal_mode: str = "auto") -> tuple[np.ndarray, float, float]:
+    """Decode RGB uint8 array + calibrated focal length on CPU before GPU stage."""
+    return _load_rgb_and_focal(image_path, focal_mode=focal_mode)
+
+
+def predict_raw_splats_from_rgb(
+    img_rgb: np.ndarray,
+    f_px: float,
+    f_35mm: float,
+) -> dict[str, Any]:
+    """Run neural 3D Gaussian prediction ONLY (no gzip packing) and immediately flush CUDA activation cache."""
+    global _SHARP_LAST_USED
     t0 = time.perf_counter()
     predictor, device = _get_or_load_predictor()
 
@@ -455,12 +522,11 @@ def generate_vbsplat_from_image_path(
     import torch.nn.functional as F
     from sharp.utils.gaussians import unproject_gaussians
 
-    img_rgb, f_px, f_35mm = _load_rgb_and_focal(image_path, focal_mode=focal_mode)
     height, width = img_rgb.shape[:2]
     internal_shape = (1536, 1536)
 
-    with torch.no_grad():
-        image_pt = torch.from_numpy(img_rgb.copy()).float().to(device).permute(2, 0, 1) / 255.0
+    with torch.inference_mode():
+        image_pt = torch.from_numpy(np.ascontiguousarray(img_rgb)).float().to(device).permute(2, 0, 1) / 255.0
         disparity_factor = torch.tensor([f_px / float(width)], dtype=torch.float32, device=device)
         image_resized_pt = F.interpolate(
             image_pt[None],
@@ -468,7 +534,9 @@ def generate_vbsplat_from_image_path(
             mode="bilinear",
             align_corners=True,
         )
+        del image_pt
         gaussians_ndc = predictor(image_resized_pt, disparity_factor)
+        del image_resized_pt
 
         intrinsics = torch.tensor(
             [
@@ -490,31 +558,70 @@ def generate_vbsplat_from_image_path(
             intrinsics_resized,
             internal_shape,
         )
+        del gaussians_ndc
 
         xyz_np = gaussians.mean_vectors.flatten(0, 1).detach().cpu().numpy()
         scales_np = gaussians.singular_values.flatten(0, 1).detach().cpu().numpy()
         quats_np = gaussians.quaternions.flatten(0, 1).detach().cpu().numpy()
         colors_np = gaussians.colors.flatten(0, 1).detach().cpu().numpy()
         opa_np = gaussians.opacities.flatten(0, 1).detach().cpu().numpy()
+        del gaussians
 
+    if device.type == "cuda":
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    _SHARP_LAST_USED = time.monotonic()
+    _schedule_idle_vram_offload()
     infer_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "xyz": xyz_np,
+        "scales": scales_np,
+        "quats": quats_np,
+        "colors": colors_np,
+        "opacities": opa_np,
+        "width": width,
+        "height": height,
+        "f_px": f_px,
+        "f_35mm": f_35mm,
+        "device": str(device.type),
+        "infer_ms": infer_ms,
+    }
+
+
+def pack_raw_splats_result(raw_pred: dict[str, Any], quality: str = "balanced") -> tuple[bytes, dict[str, Any]]:
+    """CPU-bound quantization + gzip packing (can run in parallel thread pool while GPU predicts next photo)."""
     t_pack = time.perf_counter()
     blob, meta = pack_vbsplat_bytes(
-        xyz=xyz_np,
-        scales=scales_np,
-        quats=quats_np,
-        colors_linear=colors_np,
-        opacities=opa_np,
-        width=width,
-        height=height,
-        f_px=f_px,
-        f_35mm=f_35mm,
+        xyz=raw_pred["xyz"],
+        scales=raw_pred["scales"],
+        quats=raw_pred["quats"],
+        colors_linear=raw_pred["colors"],
+        opacities=raw_pred["opacities"],
+        width=raw_pred["width"],
+        height=raw_pred["height"],
+        f_px=raw_pred["f_px"],
+        f_35mm=raw_pred["f_35mm"],
         quality=quality,
     )
-    meta["device"] = str(device.type)
-    meta["inferMs"] = infer_ms
+    meta["device"] = raw_pred["device"]
+    meta["inferMs"] = raw_pred["infer_ms"]
     meta["packMs"] = round((time.perf_counter() - t_pack) * 1000.0, 1)
     return blob, meta
+
+
+def generate_vbsplat_from_image_path(
+    image_path: Path,
+    *,
+    quality: str = "balanced",
+    focal_mode: str = "auto",
+) -> tuple[bytes, dict[str, Any]]:
+    """Run Apple ML-SHARP on `image_path` and return `(vbsplat_bytes, metadata_dict)`."""
+    img_rgb, f_px, f_35mm = decode_image_for_sharp(image_path, focal_mode=focal_mode)
+    raw_pred = predict_raw_splats_from_rgb(img_rgb, f_px, f_35mm)
+    return pack_raw_splats_result(raw_pred, quality=quality)
 
 
 class SpatialSetupRequest(BaseModel):

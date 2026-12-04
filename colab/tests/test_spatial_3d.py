@@ -111,8 +111,20 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
 
     fake_prov = _FakeCloudProvider(cloud_root)
     g = _make_synthetic_gaussians(500)
-    fake_blob, fake_meta = pack_vbsplat_bytes(**g, width=64, height=48, f_px=55.0)
-    fake_meta["inferMs"] = 12.5
+    fake_raw_pred = {
+        "xyz": g["xyz"],
+        "scales": g["scales"],
+        "quats": g["quats"],
+        "colors": g["colors_linear"],
+        "opacities": g["opacities"],
+        "width": 64,
+        "height": 48,
+        "f_px": 55.0,
+        "f_35mm": 30.0,
+        "device": "cuda",
+        "infer_ms": 12.5,
+    }
+    expected_blob, _ = pack_vbsplat_bytes(**g, width=64, height=48, f_px=55.0, f_35mm=30.0, quality="balanced")
 
     work_dirs = {
         "input": tmp_path / "job" / "in",
@@ -145,10 +157,17 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
         },
     }
 
+    offload_calls = 0
+
+    def _track_offload() -> None:
+        nonlocal offload_calls
+        offload_calls += 1
+
     job1 = JobState("job_sp_1", payload)
     with (
         patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
-        patch("colab.src.jobs.spatial_3d_pipeline.generate_vbsplat_from_image_path", return_value=(fake_blob, fake_meta)),
+        patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=lambda *a, **kw: dict(fake_raw_pred)),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_sharp_from_vram", side_effect=_track_offload),
         patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": fake_prov}),
         patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": fake_prov}),
     ):
@@ -156,15 +175,18 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
 
     vd_01 = album_dir / "VAULTDATA" / make_spatial_companion_name("01.jpg")
     vd_02 = album_dir / "VAULTDATA" / make_spatial_companion_name("02.png")
-    assert vd_01.is_file() and vd_01.read_bytes() == fake_blob
-    assert vd_02.is_file() and vd_02.read_bytes() == fake_blob
+    assert vd_01.is_file() and vd_01.read_bytes() == expected_blob
+    assert vd_02.is_file() and vd_02.read_bytes() == expected_blob
     assert job1.files_uploaded == 2
+    assert offload_calls == 1
+    # Verify temp work directory was cleaned up completely!
+    assert list(work_dirs["work"].iterdir()) == []
 
     # Second run with spatial_skip_existing=True should skip both in 0ms without re-uploading!
     job2 = JobState("job_sp_2", payload)
     with (
         patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
-        patch("colab.src.jobs.spatial_3d_pipeline.generate_vbsplat_from_image_path", side_effect=AssertionError("Should have skipped!")),
+        patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=AssertionError("Should have skipped!")),
         patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": fake_prov}),
         patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": fake_prov}),
     ):

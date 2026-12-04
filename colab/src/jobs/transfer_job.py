@@ -1200,8 +1200,14 @@ async def run_transfer(job: JobState) -> None:
                 clear_cached_thumbnails()
             except Exception:
                 pass
-            if job.status == "completed" and (payload.get("options") or {}).get("cleanupAfterFinish", True):
-                cleanup_job(job.job_id)
+            if (payload.get("options") or {}).get("cleanupAfterFinish", True):
+                if job.status == "completed":
+                    cleanup_job(job.job_id)
+                elif job.status in {"cancelled", "failed"}:
+                    for _dk in ("input", "output", "work"):
+                        _dp = dirs.get(_dk)
+                        if isinstance(_dp, Path):
+                            shutil.rmtree(_dp, ignore_errors=True)
             # Drop provider credential refs and loop-bound semaphores after run.
             job._dynamic_semaphores = []
             payload.get("source", {}).pop("credentials", None)
