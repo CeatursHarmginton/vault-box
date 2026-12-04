@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -98,6 +99,7 @@ def get_spatial_3d_status() -> dict[str, Any]:
         "hasGpu": has_gpu,
         "gpuName": gpu_name,
         "vramGb": vram_gb,
+        "cpuCores": int(os.cpu_count() or 2),
         "companionSlot": VBSPLAT_COMPANION_SLOT,
         "qualityPresets": list(QUALITY_PRESETS.keys()),
     }
@@ -168,6 +170,17 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
         from sharp.models import PredictorParams, create_predictor
 
         device_str = "cuda" if torch.cuda.is_available() else "cpu"
+        if device_str == "cpu":
+            try:
+                torch.set_num_threads(max(2, int(os.cpu_count() or 2)))
+            except Exception:
+                pass
+        else:
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+            except Exception:
+                pass
         if _SHARP_PREDICTOR is not None and _SHARP_DEVICE == device_str:
             _SHARP_LAST_USED = time.monotonic()
             return _SHARP_PREDICTOR, torch.device(device_str)
@@ -498,6 +511,7 @@ def generate_vbsplat_from_image_path(
         f_35mm=f_35mm,
         quality=quality,
     )
+    meta["device"] = str(device.type)
     meta["inferMs"] = infer_ms
     meta["packMs"] = round((time.perf_counter() - t_pack) * 1000.0, 1)
     return blob, meta

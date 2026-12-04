@@ -461,17 +461,84 @@ def optimize_directory(
 
     min_quality = option_min_quality(options)
     start_quality = clamp_quality(options.get("start_quality", 95), 95, min_quality)
-    max_target = int(float(options.get("max_target_mb", 3.0)) * 1024 * 1024)
+    min_target_f = float(options.get("min_target_mb", 1.0))
+    max_target_f = float(options.get("max_target_mb", 3.0))
+    max_target = int(max_target_f * 1024 * 1024)
+    res_scale_f = float(options.get("resolution_scale", 1.0))
 
     results: list[dict[str, Any]] = []
     total_images = len(images)
+    total_all = total_images + len(passthrough)
     processed = 0
     workers = _optimize_workers(options, total_images) if total_images else 1
+    t_opt_start = time.monotonic()
+    stats_lock = Lock()
+    running_orig_bytes = 0
+    running_opt_bytes = 0
+    last_q_seen = start_quality
 
-    def set_optimize_progress(done: int) -> None:
+    def _emit_downscale_telemetry(done: int, *, active: bool = True, cur_file: str = "", item_res: dict[str, Any] | None = None) -> None:
+        nonlocal running_orig_bytes, running_opt_bytes, last_q_seen
+        if item_res is not None:
+            with stats_lock:
+                o_sz = int(item_res.get("original_size") or 0)
+                n_sz = int(item_res.get("optimized_size") or 0)
+                if n_sz > 0:
+                    running_orig_bytes += o_sz
+                    running_opt_bytes += n_sz
+                q_val = item_res.get("quality")
+                if isinstance(q_val, (int, float)) and q_val > 0:
+                    last_q_seen = int(q_val)
+        if not hasattr(job_state, "set_upscale_progress") or options.get("upscale"):
+            return
+        elapsed = max(0.05, time.monotonic() - t_opt_start)
+        ips = round(done / elapsed, 2) if done > 0 else 0.0
+        rem = max(0, total_images - done)
+        eta_sec = round(rem / ips, 1) if (active and ips > 0 and rem > 0) else 0
+        saved_b = max(0, running_orig_bytes - running_opt_bytes)
+        red_pct = round((saved_b / running_orig_bytes) * 100.0, 1) if running_orig_bytes > 0 else 0.0
+        pct_all = round((done / max(1, total_images)) * 100.0, 1) if total_images > 0 else 100.0
+        job_state.set_upscale_progress(
+            {
+                "taskMode": "downscale",
+                "active": active,
+                "phase": "compressing" if active else "completed",
+                "workers": workers,
+                "targetRangeMb": f"{min_target_f:.1f}–{max_target_f:.1f} MB",
+                "minQuality": min_quality,
+                "scale": res_scale_f,
+                "autoSize": bool(options.get("auto_size", True)),
+                "totalItems": total_all,
+                "targetImages": total_images,
+                "completedItems": done,
+                "skippedItems": len(passthrough),
+                "currentIndex": min(max(1, total_images), done + (1 if active else 0)),
+                "currentFile": cur_file,
+                "overallPercent": pct_all,
+                "filePercent": pct_all,
+                "origBytes": running_orig_bytes,
+                "optBytes": running_opt_bytes,
+                "savedBytes": saved_b,
+                "avgReductionPct": red_pct,
+                "lastQuality": last_q_seen,
+                "imagesPerSec": ips,
+                "etaSeconds": eta_sec,
+            },
+            merge=False,
+        )
+
+    def set_optimize_progress(done: int, *, cur_file: str = "", item_res: dict[str, Any] | None = None) -> None:
         if total_images and hasattr(job_state, "progress"):
-            setattr(job_state.progress, "optimize", min(100, done / total_images * 100))
+            pct_v = min(100, done / total_images * 100)
+            if isinstance(job_state.progress, dict):
+                job_state.progress["optimize"] = pct_v
+            else:
+                setattr(job_state.progress, "optimize", pct_v)
             job_state.updated_at = time.time()
+        _emit_downscale_telemetry(done, active=(done < total_images), cur_file=cur_file, item_res=item_res)
+
+    if total_all > 0:
+        _emit_downscale_telemetry(0, active=(total_images > 0), cur_file=images[0].name if images else "")
 
     if workers > 1 and not options.get("auto_size", True):
         job_state.log(f"[TỐI ƯU] Xử lý song song: {workers} worker(s)")
@@ -511,9 +578,10 @@ def optimize_directory(
                 index, item = future.result()
                 ordered[index] = item
                 processed += 1
-                set_optimize_progress(processed)
+                set_optimize_progress(processed, cur_file=str(item.get("name") or ""), item_res=item)
         results.extend(item for item in ordered if item is not None)
         _handle_passthrough_files(passthrough, input_dir, output_dir, results, job_state, cancel_check)
+        _emit_downscale_telemetry(total_images, active=False)
         return results
 
     counter_lock = Lock()
@@ -537,15 +605,16 @@ def optimize_directory(
             if out_path is None:
                 job_state.log(f"[TỐI ƯU] Bỏ qua ảnh lỗi convert: {relative_path}")
                 rel = str(relative_path).replace("\\", "/")
-                group_results.append({
+                item_err = {
                     "name": rel,
                     "source_name": rel,
                     "original_size": orig_size,
                     "optimized_size": 0,
                     "status": status,
                     "quality": final_q
-                })
-                set_optimize_progress(current)
+                }
+                group_results.append(item_err)
+                set_optimize_progress(current, cur_file=p.name, item_res=item_err)
                 continue
             new_size = out_path.stat().st_size
             if options.get("auto_size", True) and (start_quality - final_q) >= 10 and new_size >= 0.8 * max_target:
@@ -553,15 +622,16 @@ def optimize_directory(
                 if new_start < adaptive_quality:
                     job_state.log(f"[TỐI ƯU] Auto quality start giảm từ {adaptive_quality} xuống {new_start} dựa trên ảnh trước.")
                     adaptive_quality = new_start
-            group_results.append({
+            item_ok = {
                 "name": str(out_path.relative_to(output_dir)),
                 "source_name": str(relative_path),
                 "original_size": orig_size,
                 "optimized_size": new_size,
                 "status": status,
                 "quality": final_q
-            })
-            set_optimize_progress(current)
+            }
+            group_results.append(item_ok)
+            set_optimize_progress(current, cur_file=p.name, item_res=item_ok)
         return group_results
 
     if workers > 1 and len(folder_groups) > 1:
@@ -579,4 +649,5 @@ def optimize_directory(
             results.extend(process_group(folder_key, folder_images))
 
     _handle_passthrough_files(passthrough, input_dir, output_dir, results, job_state, cancel_check)
+    _emit_downscale_telemetry(total_images, active=False)
     return results

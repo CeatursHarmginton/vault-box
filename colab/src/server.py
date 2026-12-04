@@ -143,6 +143,7 @@ def get_server_features() -> dict[str, Any]:
         "hasGpu": has_gpu,
         "gpuName": str(up_st.get("gpuName") or ""),
         "vramGb": float(up_st.get("vramGb") or 0.0),
+        "cpuCores": int(os.cpu_count() or 2),
         "hasTpu": has_tpu,
         "tpuName": str(up_st.get("tpuName") or ""),
         "tpuHbmGb": float(up_st.get("tpuHbmGb") or 0.0),
