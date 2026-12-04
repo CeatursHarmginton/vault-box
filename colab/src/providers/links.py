@@ -1298,11 +1298,12 @@ class LinksProvider(BaseProvider):
             "--uri-selector=adaptive",
         ]
         if is_pikpak_dl and not is_pikpak_limited:
-            # Cut off stalled/throttled PikPak Free-tier sockets (<128 KB/s) instead of hanging at 5-50 KB/s
+            # aria2c --lowest-speed-limit applies PER INDIVIDUAL TCP SOCKET (not total file speed!).
+            # Use 20K per socket so dead 5 KB/s hung sockets are cut off while 8 x 100 KB/s = 800 KB/s downloads run smoothly.
             cmd.extend([
-                "--lowest-speed-limit=128K",
+                "--lowest-speed-limit=20K",
                 "--connect-timeout=10",
-                "--timeout=15",
+                "--timeout=20",
                 "--max-file-not-found=3",
             ])
         if proxy:

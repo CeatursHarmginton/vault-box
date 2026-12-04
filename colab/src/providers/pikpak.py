@@ -606,18 +606,101 @@ class PikPakSession:
                         self.user_id = str(data.get("sub") or data.get("user_id"))
                     self.aud = str(_jwt_claims(self.access_token).get("aud") or cid)
                     self._persist_tokens_to_credentials()
+                    await self._push_server_relay_session_update()
                     return True
             if await self._password_signin():
+                await self._push_server_relay_session_update()
+                return True
+            if await self._heal_via_relay_server(failed_tok):
                 return True
             if await self._await_desktop_token_sync(failed_tok):
                 return True
             return False
 
+    async def _push_server_relay_session_update(self) -> None:
+        c = self.credentials if isinstance(self.credentials, dict) else {}
+        if str(c.get("source") or "") != "vaultbox_server_relay":
+            return
+        relay_acc_id = str(getattr(self, "relay_account_id", "") or c.get("account_id") or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        relay_cfg = getattr(self, "_relay_cfg", None)
+        if not relay_acc_id or not isinstance(relay_cfg, dict) or str(relay_cfg.get("mode") or "").lower() != "vaultbox_server":
+            return
+        if not self.access_token or not self.refresh_token:
+            return
+        try:
+            api_base, headers = PikPakProvider._relay_server_headers(relay_cfg)
+            client = shared_client("pikpak:relay_server", timeout=httpx.Timeout(12.0, connect=5.0), follow_redirects=True)
+            encoded = base64.b64encode(json.dumps({"access_token": self.access_token, "refresh_token": self.refresh_token}).encode("utf-8")).decode("ascii")
+            await client.post(
+                f"{api_base}/api/pikpak-relay/quota/release",
+                headers=headers,
+                json={
+                    "task_ids": [],
+                    "reservation_ids": [],
+                    "session_updates": [{
+                        "relay_account_id": relay_acc_id,
+                        "access_token": self.access_token,
+                        "refresh_token": self.refresh_token,
+                        "encoded_token": encoded,
+                        "user_id": self.user_id,
+                    }],
+                },
+            )
+        except Exception:
+            pass
+
+    async def _heal_via_relay_server(self, failed_tok: str) -> bool:
+        c = self.credentials if isinstance(self.credentials, dict) else {}
+        if str(c.get("source") or "") != "vaultbox_server_relay":
+            return False
+        relay_acc_id = str(getattr(self, "relay_account_id", "") or c.get("account_id") or "").strip().removeprefix("relay_import_").removeprefix("vaultbox_server_relay_")
+        relay_cfg = getattr(self, "_relay_cfg", None)
+        if not relay_acc_id or not isinstance(relay_cfg, dict) or str(relay_cfg.get("mode") or "").lower() != "vaultbox_server":
+            return False
+        try:
+            api_base, headers = PikPakProvider._relay_server_headers(relay_cfg)
+            client = shared_client("pikpak:relay_server", timeout=httpx.Timeout(20.0, connect=5.0), follow_redirects=True)
+            resp = await client.post(
+                f"{api_base}/api/pikpak-relay/session-heal",
+                headers=headers,
+                json={"relay_account_id": relay_acc_id, "failed_access_token": failed_tok},
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code == 200 and data.get("ok") and data.get("healed"):
+                s_dict = ((data.get("client_relay") or {}).get("session") or {}) if isinstance(data.get("client_relay"), dict) else {}
+                new_at, new_rt = _token(s_dict)
+                if new_at and new_at != failed_tok:
+                    self.access_token = new_at
+                    if new_rt:
+                        self.refresh_token = new_rt
+                    if s_dict.get("user_id") or s_dict.get("sub"):
+                        self.user_id = str(s_dict.get("user_id") or s_dict.get("sub"))
+                    self.aud = str(_jwt_claims(self.access_token).get("aud") or self.aud)
+                    self._persist_tokens_to_credentials()
+                    return True
+            # If /session-heal is not deployed yet (404) or confirmed auth_expired, report auth_expired via quota/release
+            await client.post(
+                f"{api_base}/api/pikpak-relay/quota/release",
+                headers=headers,
+                json={
+                    "task_ids": [],
+                    "reservation_ids": [],
+                    "account_reports": [{
+                        "relay_account_id": relay_acc_id,
+                        "health_status": "auth_expired",
+                        "error_message": "PikPak relay refresh_token expired or rotated",
+                    }],
+                },
+            )
+        except Exception:
+            pass
+        return False
+
     async def req(self, method: str, url: str, **kw: Any) -> dict[str, Any]:
         extra_headers = kw.pop("headers", None)
         client = self._api_client()
         resp = await client.request(method, url, headers=self.headers(extra_headers), **kw)
-        if resp.status_code == 401 and self.refresh_token and await self.refresh():
+        if resp.status_code == 401 and await self.refresh():
             resp = await client.request(method, url, headers=self.headers(extra_headers), **kw)
         if resp.status_code == 401:
             raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "PikPak token expired or revoked")
@@ -1079,7 +1162,9 @@ class PikPakProvider(BaseProvider):
             if not session_dict:
                 raise ProviderFailure("DOWNLOAD_FAILED", "Relay server did not return client_relay session")
             sess = PikPakSession(session_dict)
-            setattr(sess, "relay_account_id", str(client_relay.get("relay_account_id") or ""))
+            r_id = str(client_relay.get("relay_account_id") or "")
+            setattr(sess, "relay_account_id", r_id)
+            setattr(sess, "_relay_cfg", relay_cfg)
             return sess, str(client_relay.get("label") or "VaultBox Server Relay")
 
         accounts = [
@@ -1277,6 +1362,16 @@ class PikPakProvider(BaseProvider):
         return {**relay_cfg, "_exclude_account_ids": sorted(excluded)}
 
     @staticmethod
+    def _relay_dl_sem(relay_account_id: str) -> asyncio.Semaphore:
+        sem_map: dict[str, asyncio.Semaphore] = _loop_store("pikpak:relay_dl_sems")
+        key = str(relay_account_id or "default")
+        sem = sem_map.get(key)
+        if sem is None:
+            # Cap concurrent file downloads per Free relay account to 2 (<= 16 TCP connections total)
+            sem = asyncio.Semaphore(2)
+            sem_map[key] = sem
+        return sem
+    @staticmethod
     def _clean_partial_dest(dest: Path) -> None:
         try:
             dest.unlink(missing_ok=True)
@@ -1329,7 +1424,8 @@ class PikPakProvider(BaseProvider):
                             progress.set(step="downloading", current_file=dest.name)
                             progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
                             try:
-                                return await self._download_urls(urls, dest, progress, active_file_ref)
+                                async with self._relay_dl_sem(entry.relay_account_id):
+                                    return await self._download_urls(urls, dest, progress, active_file_ref)
                             except ProviderFailure as dl_exc:
                                 if (dl_exc.details or {}).get("pikpak_throttled") and entry.relay_account_id:
                                     self._record_excluded_relay(progress, entry.relay_account_id)
@@ -1348,7 +1444,7 @@ class PikPakProvider(BaseProvider):
         last_exc: Exception | None = None
         local_excluded: set[str] = set()
         waited_for_space = False
-        max_rotations = 5
+        max_rotations = 12
         for rot_idx in range(max_rotations):
             eff_cfg = self._with_excluded_relays(progress, relay_cfg, extra=local_excluded)
             relay_session: PikPakSession | None = None
@@ -1372,7 +1468,8 @@ class PikPakProvider(BaseProvider):
                     continue
                 progress.set(step="downloading", current_file=dest.name)
                 progress.log(f"[PikPak-Relay] Downloading via {relay_label}: {dest.name}")
-                return await self._download_urls(urls, dest, progress, active_file_ref)
+                async with self._relay_dl_sem(relay_acc_id):
+                    return await self._download_urls(urls, dest, progress, active_file_ref)
             except Exception as exc:
                 if exc.__class__.__name__ == "JobCancelled":
                     raise
@@ -2001,6 +2098,8 @@ class _PikPakRollingRelayCoordinator:
                             r_session = PikPakSession(session_dict)
                             r_label = str(client_relay.get("label") or (bucket.get("relay") or {}).get("label") or "VaultBox Server Relay")
                             r_acc_id = str(client_relay.get("relay_account_id") or (bucket.get("relay") or {}).get("relay_account_id") or "")
+                            setattr(r_session, "relay_account_id", r_acc_id)
+                            setattr(r_session, "_relay_cfg", relay_cfg)
                         t_id = str(bucket.get("task_id") or "")
                         res_id = str(bucket.get("reservation_id") or "")
                         stage_exc: Exception | None = None
