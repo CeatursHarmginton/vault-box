@@ -569,3 +569,29 @@ class TeraBoxProvider(BaseProvider):
         finally:
             await s.aclose()
 
+    async def resolve_item_parent_id(self, credentials: dict[str, Any], item: dict[str, Any]) -> str | None:
+        if not isinstance(item, dict):
+            return None
+        relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
+        meta_obj = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        known = str(
+            relay.get("parent_id")
+            or item.get("real_parent_id")
+            or item.get("parent_id")
+            or item.get("parentId")
+            or meta_obj.get("real_parent_id")
+            or meta_obj.get("parent_id")
+            or meta_obj.get("parentId")
+            or ""
+        ).strip()
+        if known and known != "*":
+            return known
+        raw_path = str(relay.get("sourcePath") or item.get("path") or item.get("id") or "").replace("\\", "/").strip()
+        if raw_path.startswith("/") and raw_path != "/":
+            parent = str(PurePosixPath(raw_path.rstrip("/")).parent)
+            return parent if parent and parent != "." else "/"
+        if item.get("parent_is_root") or meta_obj.get("parent_is_root") or relay.get("parent_is_root"):
+            return "/"
+        return None
+
+

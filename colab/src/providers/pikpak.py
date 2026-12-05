@@ -1767,8 +1767,12 @@ class PikPakProvider(BaseProvider):
         ).strip()
         if known.startswith("id:"):
             known = known[3:].strip()
+        if known == "/" and (item.get("parent_is_root") or meta_obj.get("parent_is_root")):
+            return "/"
         if known and known not in {"/", "*"}:
             return known
+        if item.get("parent_is_root") or meta_obj.get("parent_is_root"):
+            return "/"
         fid = str(item.get("real_file_id") or item.get("id") or "").strip()
         if fid.startswith("id:"):
             fid = fid[3:].strip()
@@ -1778,7 +1782,11 @@ class PikPakProvider(BaseProvider):
             s = PikPakSession(credentials)
             info = await self._file_info(s, fid)
             pid = str(info.get("parent_id") or "").strip()
-            return pid if pid and pid != "*" else None
+            if pid and pid != "*":
+                return pid
+            if isinstance(info, dict) and ("parent_id" in info or info.get("id")):
+                return "/"
+            return None
         except Exception:
             return None
 

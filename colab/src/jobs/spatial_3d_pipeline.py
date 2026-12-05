@@ -231,8 +231,22 @@ async def run_spatial_3d_batch_job(
                         ch_enriched = dict(ch)
                         ch_enriched.setdefault("provider", f_prov)
                         ch_enriched.setdefault("credentials", f_creds)
+                        f_acc = item.get("accountId") or item.get("account_id") or (item.get("meta") or {}).get("accountId") or (item.get("meta") or {}).get("account_id")
+                        if f_acc:
+                            ch_enriched.setdefault("accountId", f_acc)
+                            ch_enriched.setdefault("account_id", f_acc)
+                        if item.get("target_credentials"):
+                            ch_enriched.setdefault("target_credentials", item["target_credentials"])
+                        if isinstance(item.get("relay"), dict) and item["relay"].get("used"):
+                            ch_enriched.setdefault("relay", dict(item["relay"]))
                         ch_enriched["_upscale_expanded_folder_name"] = f_clean_name
-                        exp_root_id = str(item.get("id") or item.get("path") or "").strip()
+                        exp_root_id = str(
+                            (item.get("relay") or {}).get("sourcePath")
+                            or (item.get("relay") or {}).get("sourceId")
+                            or item.get("id")
+                            or item.get("path")
+                            or ""
+                        ).strip()
                         if exp_root_id:
                             ch_enriched["_upscale_expanded_folder_root_id"] = exp_root_id
                         candidates.append(ch_enriched)

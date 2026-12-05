@@ -1282,8 +1282,22 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                         ch_enriched = dict(ch)
                         ch_enriched.setdefault("provider", f_prov)
                         ch_enriched.setdefault("credentials", f_creds)
+                        f_acc = item.get("accountId") or item.get("account_id") or (item.get("meta") or {}).get("accountId") or (item.get("meta") or {}).get("account_id")
+                        if f_acc:
+                            ch_enriched.setdefault("accountId", f_acc)
+                            ch_enriched.setdefault("account_id", f_acc)
+                        if item.get("target_credentials"):
+                            ch_enriched.setdefault("target_credentials", item["target_credentials"])
+                        if isinstance(item.get("relay"), dict) and item["relay"].get("used"):
+                            ch_enriched.setdefault("relay", dict(item["relay"]))
                         ch_enriched["_upscale_expanded_folder_name"] = f_clean_name
-                        exp_root_id = str(item.get("id") or item.get("path") or "").strip()
+                        exp_root_id = str(
+                            (item.get("relay") or {}).get("sourcePath")
+                            or (item.get("relay") or {}).get("sourceId")
+                            or item.get("id")
+                            or item.get("path")
+                            or ""
+                        ).strip()
                         if exp_root_id:
                             ch_enriched["_upscale_expanded_folder_root_id"] = exp_root_id
                         candidates.append(ch_enriched)
@@ -1386,12 +1400,13 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
     await asyncio.gather(*(_resolve_cand_parent(c) for c in candidates))
 
     def _cand_group_scope(cand_it: dict[str, Any]) -> tuple[str, str, str]:
-        prov_k, acc_k = _item_scope(source, cand_it)
-        if _should_use_source_item_folder(source, target, live_opts_pre, cand_it):
-            t_fold = _item_target_folder(target.get("folder") or {}, cand_it)
-            fold_k = str(t_fold.get("id") or t_fold.get("path") or "")
-            return (prov_k, acc_k, fold_k)
-        return (prov_k, acc_k, "")
+        dl_prov, dl_acc = _item_scope(source, cand_it)
+        up_target, _ = _item_upload_target(source, target, dst, cand_it, live_opts_pre)
+        up_prov = str(up_target.get("provider") or "").lower()
+        up_acc = str(up_target.get("accountId") or up_target.get("account_id") or "")
+        t_fold = up_target.get("folder") if isinstance(up_target.get("folder"), dict) else {}
+        fold_k = str(t_fold.get("id") or t_fold.get("path") or "")
+        return (f"{dl_prov}->{up_prov}", f"{dl_acc}->{up_acc}", fold_k)
 
     if options.get("upscale"):
         # Videos, archives, and folders ALWAYS execute 1 item per batch (file-by-file) so completed videos
@@ -1592,11 +1607,17 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                     _s_fid: str | None = src_resume_fid,
                 ) -> UpscalePartResumeController:
                     src_ref = (getattr(job, "_source_refs", None) or {}).get(str(v_path.resolve())) or _item
+                    cur_live_opts = _live_options(job, options)
+                    eff_hook_target, eff_hook_dst = (
+                        _item_upload_target(source, target, dst, src_ref, cur_live_opts)
+                        if isinstance(src_ref, dict) and src_ref is not _item
+                        else (_it_target, _it_dst)
+                    )
                     rel_parent = rel_path.parent.as_posix()
                     if rel_parent == ".":
                         rel_parent = ""
-                    exp_fname = str(_item.get("_upscale_expanded_folder_name") or "").strip("/")
-                    if exp_fname and _item.get("_upscale_expanded_folder_root_id"):
+                    exp_fname = str(src_ref.get("_upscale_expanded_folder_name") or _item.get("_upscale_expanded_folder_name") or "").strip("/")
+                    if exp_fname and (src_ref.get("_upscale_expanded_folder_root_id") or _item.get("_upscale_expanded_folder_root_id")):
                         if rel_parent == exp_fname:
                             rel_parent = ""
                         elif rel_parent.startswith(f"{exp_fname}/"):
@@ -1605,9 +1626,9 @@ async def _run_optimized_batches(job: JobState, dirs: dict[str, Path], source: d
                         loop=running_loop,
                         job=job,
                         source=source,
-                        target=_it_target,
-                        options=_live_options(job, options),
-                        dst_provider=_it_dst,
+                        target=eff_hook_target,
+                        options=cur_live_opts,
+                        dst_provider=eff_hook_dst,
                         work_root=dirs["work"] / f"up_ctrl_{_idx}_{len(active_resume_controllers)}",
                         rel_dir_posix=rel_parent,
                         source_item=src_ref,
@@ -2892,6 +2913,18 @@ def _record_optimized_skip(job: JobState, item: dict[str, Any], status: str) -> 
         "quality": "-",
     })
 
+def _is_same_as_source_mode(options: dict[str, Any] | None) -> bool:
+    opts = options or {}
+    dest_mode = str(opts.get("destination_mode") or opts.get("destinationMode") or "").strip().lower()
+    if dest_mode == "custom" or opts.get("custom_destination_path"):
+        return False
+    if dest_mode == "source":
+        return True
+    if bool(opts.get("is_optimize_page") or opts.get("spatial_3d")) or str(opts.get("optimize_mode") or "").strip().lower() == "spatial3d":
+        return True
+    return False
+
+
 def _should_use_source_item_folder(
     source: dict[str, Any],
     target: dict[str, Any],
@@ -2903,8 +2936,11 @@ def _should_use_source_item_folder(
     if dest_mode == "custom" or opts.get("custom_destination_path"):
         return False
 
-    provider, account = _item_scope(source, item)
     orig_prov, orig_acc = _logical_item_scope(source, item)
+    if _is_same_as_source_mode(opts):
+        return bool(orig_prov and orig_prov != "links")
+
+    provider, account = _item_scope(source, item)
     source_provider, source_account = _item_scope({}, source)
     target_provider = str(target.get("provider") or "").lower()
     target_account = str(target.get("accountId") or target.get("account_id") or "")
@@ -2913,19 +2949,15 @@ def _should_use_source_item_folder(
 
     if relay.get("used") or (src_relay.get("used") and source_provider == "links"):
         if orig_prov and orig_prov == target_provider and (not orig_acc or orig_acc == target_account):
-            if dest_mode == "source":
-                return True
             if opts.get("optimize_image"):
                 t_folder = target.get("folder") if isinstance(target.get("folder"), dict) else {}
                 raw_tf = str(t_folder.get("id") or t_folder.get("path") or "").strip()
                 if raw_tf in {"", "/", "root", "id:root"}:
                     return True
+        return False
 
-    mixed_source_scope = len({_logical_item_scope(source, it) for it in (source.get("items") or []) if isinstance(it, dict)}) > 1
     if target_provider != source_provider or target_account != source_account:
         return False
-    if mixed_source_scope or dest_mode == "source":
-        return True
     if opts.get("optimize_image"):
         t_folder = target.get("folder") if isinstance(target.get("folder"), dict) else {}
         raw_tf = str(t_folder.get("id") or t_folder.get("path") or "").strip()
@@ -2956,17 +2988,30 @@ async def _ensure_item_parent_resolved(
         return
 
     provider, _ = _item_scope(source, item)
+    orig_prov, orig_acc = _logical_item_scope(source, item)
+    target_prov = str(target.get("provider") or "").lower()
+    target_acc = str(target.get("accountId") or target.get("account_id") or "")
     relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
-    lookup_prov = provider
-    lookup_creds = item.get("credentials") or source.get("credentials") or {}
+    lookup_prov = orig_prov or provider
     lookup_item = item
-    if relay.get("used") and relay.get("sourceId"):
-        lookup_prov = str(relay.get("provider") or provider).lower()
-        if lookup_prov == str(target.get("provider") or "").lower():
-            lookup_creds = target.get("credentials") or lookup_creds
-        lookup_item = {**item, "id": relay.get("sourceId")}
-    elif not lookup_creds and provider == str(target.get("provider") or "").lower():
-        lookup_creds = target.get("credentials") or {}
+    if relay.get("used"):
+        if item.get("target_credentials"):
+            lookup_creds = item["target_credentials"]
+        elif lookup_prov == target_prov and (not orig_acc or orig_acc == target_acc):
+            lookup_creds = target.get("credentials") or {}
+        else:
+            lookup_creds = item.get("credentials") or source.get("credentials") or {}
+        orig_id = relay.get("sourceId") or relay.get("sourcePath")
+        if orig_id:
+            lookup_item = {**item, "id": orig_id, "path": orig_id}
+    else:
+        lookup_creds = (
+            item.get("target_credentials")
+            or item.get("credentials")
+            or (source.get("credentials") if (not orig_acc or orig_acc == str(source.get("accountId") or source.get("account_id") or "")) else None)
+            or (target.get("credentials") if lookup_prov == target_prov and (not orig_acc or orig_acc == target_acc) else None)
+            or {}
+        )
 
     prov_impl = PROVIDERS.get(lookup_prov, src)
     if not hasattr(prov_impl, "resolve_item_parent_id"):
@@ -2976,11 +3021,16 @@ async def _ensure_item_parent_resolved(
     except Exception:
         resolved_pid = None
     if resolved_pid:
+        is_root_pid = resolved_pid in {"/", "root"}
         item["parent_id"] = resolved_pid
         item["parentId"] = resolved_pid
+        if is_root_pid:
+            item["parent_is_root"] = True
         if isinstance(item.get("meta"), dict):
             item["meta"]["parent_id"] = resolved_pid
             item["meta"]["parentId"] = resolved_pid
+            if is_root_pid:
+                item["meta"]["parent_is_root"] = True
         src_refs = getattr(job, "_source_refs", None)
         if isinstance(src_refs, dict):
             target_id = str(item.get("id") or "")
@@ -2988,7 +3038,19 @@ async def _ensure_item_parent_resolved(
                 if isinstance(s_ref, dict) and target_id and str(s_ref.get("id") or "") == target_id:
                     s_ref["parent_id"] = resolved_pid
                     s_ref["parentId"] = resolved_pid
+                    if is_root_pid:
+                        s_ref["parent_is_root"] = True
         job.log(f"[Source-Folder] Đã xác định thư mục chứa '{item_name_str}': {resolved_pid}")
+
+
+def _is_non_first_source_item(source: dict[str, Any], item: dict[str, Any]) -> bool:
+    src_items = source.get("items") if isinstance(source.get("items"), list) else []
+    dict_items = [it for it in src_items if isinstance(it, dict)]
+    if len(dict_items) <= 1:
+        return False
+    first_key = _queue_item_key(source, dict_items[0])
+    cur_key = _queue_item_key(source, item)
+    return bool(first_key and cur_key and cur_key != first_key)
 
 
 def _item_upload_target(
@@ -2998,31 +3060,50 @@ def _item_upload_target(
     item: dict[str, Any],
     options: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Any]:
-    provider, account = _item_scope(source, item)
     orig_prov, orig_acc = _logical_item_scope(source, item)
-    source_provider, source_account = _item_scope({}, source)
     target_provider = str(target.get("provider") or "").lower()
     target_account = str(target.get("accountId") or target.get("account_id") or "")
     use_item_folder = _should_use_source_item_folder(source, target, options, item)
     relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
-    if relay.get("used"):
-        if use_item_folder and orig_prov == target_provider and (not orig_acc or orig_acc == target_account):
-            return {**target, "folder": _item_target_folder(target.get("folder") or {}, item)}, dst
+
+    if not use_item_folder:
         return target, dst
-    if target_provider != source_provider or target_account != source_account:
-        return target, dst
-    if use_item_folder and provider == target_provider and account == target_account:
-        return {**target, "folder": _item_target_folder(target.get("folder") or {}, item)}, dst
-    if provider == target_provider and account == target_account:
-        return target, dst
+
+    eff_prov = orig_prov if (orig_prov and orig_prov != "links") else target_provider
+    same_target_acc = (eff_prov == target_provider) and (not orig_acc or orig_acc == target_account)
+    eff_acc = (orig_acc or target_account) if same_target_acc else orig_acc
+
+    # Never allow item 2+ or an item from another account to fall back to items[0]'s target.folder!
+    fallback_folder = (
+        {"id": "/", "path": "/"}
+        if (not same_target_acc or _is_non_first_source_item(source, item))
+        else (target.get("folder") or {})
+    )
+    eff_folder = _item_target_folder(fallback_folder, item)
+
+    if same_target_acc:
+        eff_creds = (
+            item.get("target_credentials")
+            or target.get("credentials")
+            or (item.get("credentials") if not relay.get("used") else None)
+            or {}
+        )
+    else:
+        eff_creds = (
+            item.get("target_credentials")
+            or (item.get("credentials") if not relay.get("used") else None)
+            or target.get("credentials")
+            or {}
+        )
+
     return {
         **target,
-        "provider": provider,
-        "accountId": account,
-        "account_id": account,
-        "credentials": item.get("credentials") or target.get("credentials") or {},
-        "folder": _item_target_folder(target.get("folder") or {}, item),
-    }, PROVIDERS.get(provider, dst)
+        "provider": eff_prov,
+        "accountId": eff_acc,
+        "account_id": eff_acc,
+        "credentials": eff_creds,
+        "folder": eff_folder,
+    }, PROVIDERS.get(eff_prov, dst)
 
 def _mark_item_skipped(job: JobState, source: dict[str, Any], item: dict[str, Any], reason: str) -> None:
     """Park a queue item: skipped this run, still in the queue for the next one."""
@@ -3323,8 +3404,31 @@ async def _recover_upload(
 async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options: dict[str, Any], dst: Any, path: Path, rel: str, item: dict[str, Any], gate: _UploadGate | None = None) -> None:
     live_opts = _live_options(job, options)
     file_sz = path.stat().st_size if path.exists() else None
+
+    # Resolve per-file upload target when `item` carries `_replace_refs` or `job._source_refs`
+    # so even multi-file batches (replace OR upload_new) route each file to its own source folder & account!
+    job_source = (getattr(job, "payload", None) or {}).get("source") or {}
+    refs_map = item.get("_replace_refs") if isinstance(item.get("_replace_refs"), dict) else {}
+    per_file_ref = (
+        refs_map.get(str(rel).replace("\\", "/"))
+        or refs_map.get(path.name)
+        or (getattr(job, "_source_refs", None) or {}).get(str(path.resolve()))
+    )
+    eff_target = target
+    eff_dst = dst
+    eff_item = item
+    item_is_regular_folder = (_item_type(item) == "folder") and not str(item.get("name") or item.get("id") or "").lower().rstrip("/").endswith("__upscale_resume")
+    if (
+        isinstance(per_file_ref, dict)
+        and not item_is_regular_folder
+        and not per_file_ref.get("_parent_folder")
+        and _should_use_source_item_folder(job_source, target, live_opts, per_file_ref)
+    ):
+        eff_target, eff_dst = _item_upload_target(job_source, target, dst, per_file_ref, live_opts)
+        eff_item = {**per_file_ref, **({"_replace_refs": refs_map} if refs_map else {})}
+
     if _is_auto_skip_enabled(live_opts) and not live_opts.get("replace"):
-        checker = _get_target_checker(job, dst, target, live_opts)
+        checker = _get_target_checker(job, eff_dst, eff_target, live_opts)
         if await checker.relative_path_exists(rel, live_opts, expected_size=file_sz):
             job.files_skipped += 1
             job._upload_log_done = getattr(job, "_upload_log_done", 0) + 1
@@ -3340,15 +3444,16 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
                 return
             attempt_gen = gate.generation
         job_attempt_gen = await wait_for_retry_gate(job)
-        active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
-        folder = _item_target_folder(target.get("folder") or {}, item) if options.get("replace") else (target.get("folder") or {})
+        active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
+        use_src_fold = not item_is_regular_folder and _should_use_source_item_folder(job_source, eff_target, live_opts, eff_item)
+        folder = _item_target_folder(eff_target.get("folder") or {}, eff_item) if (options.get("replace") or use_src_fold) else (eff_target.get("folder") or {})
         target_ref = _upload_target(folder, rel, options)
         try:
             source_ref = _replacement_source_ref(item, path, rel) if options.get("replace") and hasattr(active_dst, "replace_file") else None
             if source_ref:
-                await active_dst.replace_file(target.get("credentials") or {}, path, source_ref, job)
+                await active_dst.replace_file(eff_target.get("credentials") or {}, path, source_ref, job)
             else:
-                await active_dst.upload_file(target.get("credentials") or {}, path, target_ref, job)
+                await active_dst.upload_file(eff_target.get("credentials") or {}, path, target_ref, job)
                 cur_checker = getattr(job, "_target_checker", None)
                 if isinstance(cur_checker, _TargetFileChecker):
                     cur_checker.record_uploaded(rel, options, size=file_sz)
@@ -3832,8 +3937,16 @@ def _extract_known_item_parent(item: dict[str, Any]) -> str:
     ).strip()
     if explicit.startswith("id:"):
         explicit = explicit[3:].strip()
-    if explicit and explicit not in {"*", "/"}:
+    prov = str(relay.get("provider") or item.get("provider") or meta.get("provider") or "").strip().lower()
+    is_explicit_root = bool(relay.get("parent_is_root") or item.get("parent_is_root") or meta.get("parent_is_root"))
+    if explicit == "/":
+        if is_explicit_root or prov == "terabox":
+            return "/"
+        explicit = ""
+    if explicit and explicit != "*":
         return explicit
+    if is_explicit_root:
+        return "root" if prov == "drive" else "/"
 
     raw = str(relay.get("sourcePath") or relay.get("sourceId") or item.get("path") or item.get("id") or "").replace("\\", "/").strip()
     if raw and "/" in raw and not raw.startswith(("http://", "https://")):
@@ -3864,13 +3977,15 @@ def _item_name(item: dict[str, Any]) -> str:
     return safe_name(PurePosixPath(raw_name).name or raw_name)
 
 def _queue_item_ref(source: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
-    account = item.get("accountId") or item.get("account_id") or (item.get("meta") or {}).get("accountId") or (item.get("meta") or {}).get("account_id") or source.get("accountId") or source.get("account_id")
+    orig_prov, orig_acc = _logical_item_scope(source, item)
+    account = orig_acc or item.get("accountId") or item.get("account_id") or (item.get("meta") or {}).get("accountId") or (item.get("meta") or {}).get("account_id") or source.get("accountId") or source.get("account_id")
     relay = item.get("relay") if isinstance(item.get("relay"), dict) else {}
     original = relay.get("sourcePath") or relay.get("sourceId")
     item_id = original or item.get("id") or item.get("path") or item.get("url")
     item_path = original or item.get("path") or item.get("id") or item.get("url")
+    ref_prov = (orig_prov if relay.get("used") and orig_prov else None) or item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider")
     ref = {
-        "provider": item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider"),
+        "provider": ref_prov,
         "id": item_id,
         "path": item_path,
         "name": item.get("name") or _item_name(item),
@@ -3878,10 +3993,12 @@ def _queue_item_ref(source: dict[str, Any], item: dict[str, Any]) -> dict[str, A
     if account:
         ref["accountId"] = account
         ref["account_id"] = account
-    explicit_pid = str(item.get("parent_id") or item.get("real_parent_id") or item.get("parentId") or "").strip()
-    if explicit_pid and explicit_pid not in {"*", "/"}:
+    explicit_pid = _extract_known_item_parent(item)
+    if explicit_pid and explicit_pid != "*":
         ref["parent_id"] = explicit_pid
         ref["parentId"] = explicit_pid
+    if item.get("parent_is_root") or relay.get("parent_is_root") or explicit_pid in {"/", "root"}:
+        ref["parent_is_root"] = True
     return ref
 
 def _queue_item_key(source: dict[str, Any], item: dict[str, Any]) -> str:

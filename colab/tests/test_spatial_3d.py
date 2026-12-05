@@ -206,3 +206,137 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
 
     assert job2.files_uploaded == 0
     assert job2.files_skipped == 3
+
+
+def test_spatial_3d_multi_folder_and_multi_account_routes_each_file_to_its_own_vaultdata(tmp_path: Path) -> None:
+    acc1_root = tmp_path / "cloud_acc1"
+    acc2_root = tmp_path / "cloud_acc2"
+    (acc1_root / "Folder1").mkdir(parents=True)
+    (acc1_root / "Folder2").mkdir(parents=True)
+    (acc2_root / "PhotosAcc2").mkdir(parents=True)
+
+    Image.new("RGB", (48, 48), color=(180, 90, 60)).save(acc1_root / "Folder1" / "a.jpg")
+    Image.new("RGB", (48, 48), color=(60, 180, 90)).save(acc1_root / "Folder2" / "b.jpg")
+    Image.new("RGB", (48, 48), color=(90, 60, 180)).save(acc1_root / "root_photo.jpg")
+    Image.new("RGB", (48, 48), color=(200, 200, 80)).save(acc2_root / "PhotosAcc2" / "c.jpg")
+
+    class _MultiAccCloudProvider:
+        def __init__(self, roots: dict[str, Path]) -> None:
+            self.roots = roots
+
+        def _root_for(self, credentials: dict[str, Any]) -> Path:
+            acc = str(credentials.get("acc") or "")
+            if acc not in self.roots:
+                raise AssertionError(f"Unexpected credentials: {credentials}")
+            return self.roots[acc]
+
+        async def list_files(self, credentials: dict[str, Any], path_or_id: str) -> dict[str, Any]:
+            r = self._root_for(credentials)
+            rel = str(path_or_id or "").strip("/")
+            folder = (r / rel) if rel else r
+            if not folder.is_dir():
+                return {"files": []}
+            return {
+                "files": [
+                    {
+                        "id": "/" + child.relative_to(r).as_posix(),
+                        "path": "/" + child.relative_to(r).as_posix(),
+                        "name": child.name,
+                        "type": "folder" if child.is_dir() else "file",
+                        "is_folder": child.is_dir(),
+                        "size": 0 if child.is_dir() else child.stat().st_size,
+                    }
+                    for child in sorted(folder.iterdir())
+                ]
+            }
+
+        async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> None:
+            r = self._root_for(credentials)
+            rel = str(file_ref.get("path") or file_ref.get("id") or "").strip("/")
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes((r / rel).read_bytes())
+
+        async def upload_file(self, credentials: dict[str, Any], local_path: Path, target_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+            r = self._root_for(credentials)
+            base = str(target_ref.get("path") or target_ref.get("id") or "").strip("/")
+            rel = str(target_ref.get("relative_path") or local_path.name).strip("/")
+            dest = (r / base / rel) if base else (r / rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(local_path.read_bytes())
+            return {"id": "/" + dest.relative_to(r).as_posix(), "name": dest.name}
+
+    multi_prov = _MultiAccCloudProvider({"tb_1": acc1_root, "tb_2": acc2_root})
+    g = _make_synthetic_gaussians(300)
+    fake_raw_pred = {
+        "xyz": g["xyz"],
+        "scales": g["scales"],
+        "quats": g["quats"],
+        "colors": g["colors_linear"],
+        "opacities": g["opacities"],
+        "width": 48,
+        "height": 48,
+        "f_px": 50.0,
+        "f_35mm": 30.0,
+        "device": "cuda",
+        "infer_ms": 8.0,
+    }
+
+    work_dirs = {
+        "input": tmp_path / "job_multi" / "in",
+        "work": tmp_path / "job_multi" / "work",
+        "output": tmp_path / "job_multi" / "out",
+    }
+    for d in work_dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "mode": "optimize",
+        "is_optimize_page": True,
+        "source": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {"acc": "tb_1"},
+            "items": [
+                {"id": "/Folder1/a.jpg", "path": "/Folder1/a.jpg", "name": "a.jpg", "type": "file", "provider": "terabox", "accountId": "tb_1", "credentials": {"acc": "tb_1"}},
+                {"id": "/Folder2/b.jpg", "path": "/Folder2/b.jpg", "name": "b.jpg", "type": "file", "provider": "terabox", "accountId": "tb_1", "credentials": {"acc": "tb_1"}},
+                {"id": "/root_photo.jpg", "path": "/root_photo.jpg", "name": "root_photo.jpg", "type": "file", "provider": "terabox", "accountId": "tb_1", "credentials": {"acc": "tb_1"}},
+                {"id": "/PhotosAcc2/c.jpg", "path": "/PhotosAcc2/c.jpg", "name": "c.jpg", "type": "file", "provider": "terabox", "accountId": "tb_2", "credentials": {"acc": "tb_2"}, "target_credentials": {"acc": "tb_2"}},
+            ],
+        },
+        "target": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {"acc": "tb_1"},
+            # Even with target.folder pointing to /Folder1, b.jpg, root_photo.jpg, and c.jpg must NOT upload into /Folder1!
+            "folder": {"id": "/Folder1", "path": "/Folder1"},
+        },
+        "options": {
+            "is_optimize_page": True,
+            "optimize_mode": "spatial3d",
+            "spatial_3d": True,
+            "destination_mode": "source",
+            "spatial_quality": "balanced",
+            "spatial_skip_existing": True,
+        },
+    }
+
+    job = JobState("job_sp_multi", payload)
+    with (
+        patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
+        patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=lambda *a, **kw: dict(fake_raw_pred)),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_sharp_from_vram"),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_video_depth_from_vram"),
+        patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": multi_prov}),
+        patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": multi_prov}),
+    ):
+        asyncio.run(run_spatial_3d_batch_job(job, work_dirs, payload["source"], payload["target"], payload["options"], multi_prov, multi_prov))
+
+    assert job.files_uploaded == 4
+    assert (acc1_root / "Folder1" / "VAULTDATA" / make_spatial_companion_name("a.jpg")).is_file()
+    assert (acc1_root / "Folder2" / "VAULTDATA" / make_spatial_companion_name("b.jpg")).is_file()
+    assert (acc1_root / "VAULTDATA" / make_spatial_companion_name("root_photo.jpg")).is_file()
+    assert not (acc1_root / "Folder1" / "VAULTDATA" / make_spatial_companion_name("b.jpg")).exists()
+    assert not (acc1_root / "Folder1" / "VAULTDATA" / make_spatial_companion_name("root_photo.jpg")).exists()
+    assert (acc2_root / "PhotosAcc2" / "VAULTDATA" / make_spatial_companion_name("c.jpg")).is_file()
+    assert not (acc1_root / "Folder1" / "VAULTDATA" / make_spatial_companion_name("c.jpg")).exists()
+

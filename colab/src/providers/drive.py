@@ -1182,8 +1182,12 @@ class DriveProvider(BaseProvider):
             or meta_obj.get("parentId")
             or ""
         )
+        if known == "/" and (item.get("parent_is_root") or meta_obj.get("parent_is_root")):
+            return "root"
         if known and known not in {"/", "*"}:
             return known
+        if item.get("parent_is_root") or meta_obj.get("parent_is_root"):
+            return "root"
 
         if self._use_mount(credentials) and self._mount_ref(item):
             try:
@@ -1222,6 +1226,9 @@ class DriveProvider(BaseProvider):
                     if pid:
                         cache[cache_key] = pid
                         return pid
+                if isinstance(body, dict) and "parents" in body:
+                    cache[cache_key] = "root"
+                    return "root"
                 return None
 
             resp = await self._request(
@@ -1237,6 +1244,9 @@ class DriveProvider(BaseProvider):
                 if pid:
                     cache[cache_key] = pid
                     return pid
+            if isinstance(body, dict) and ("parents" in body or body.get("id")):
+                cache[cache_key] = "root"
+                return "root"
         except Exception:
             return None
         return None
