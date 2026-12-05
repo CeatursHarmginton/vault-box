@@ -190,7 +190,7 @@ async def run_spatial_3d_batch_job(
         if not is_sharp_installed():
             job.set(status="running", step="optimizing")
             _emit_spatial_telemetry("installing_sharp", active=True, overall_pct=4.0)
-            job.log("[Spatial-3D] Đang cài đặt & khởi tạo Apple ML-SHARP song song với bước quét thư mục...")
+            job.log("[Spatial-3D] Đang cài đặt & khởi tạo Apple Spatial 3D song song với bước quét thư mục...")
             sharp_warmup_task = asyncio.create_task(asyncio.to_thread(ensure_sharp_installed, True))
 
         candidates: list[dict[str, Any]] = []
@@ -273,7 +273,7 @@ async def run_spatial_3d_batch_job(
         if sharp_warmup_task is not None:
             await sharp_warmup_task
             hw_st = get_spatial_3d_status()
-            job.log("[Spatial-3D] Đã nạp sẵn Apple ML-SHARP!")
+            job.log("[Spatial-3D] Đã nạp sẵn Apple Spatial 3D!")
 
         total_candidates = len(candidates)
         job.files_to_download = total_candidates
@@ -297,7 +297,7 @@ async def run_spatial_3d_batch_job(
         _emit_spatial_telemetry("preparing", active=True, total_items=total_candidates, overall_pct=3.0)
         job.log(
             f"[Spatial-3D] Khởi chạy Pipeline Song song (Tải trước x{PREFETCH_DOWNLOAD_CONCURRENCY} -> "
-            f"Dựng 3D ML-SHARP -> Upload VAULTDATA x{UPLOAD_VAULTDATA_CONCURRENCY}) cho {total_candidates} mục..."
+            f"Apple Spatial 3D -> Upload VAULTDATA x{UPLOAD_VAULTDATA_CONCURRENCY}) cho {total_candidates} mục..."
         )
 
         checkers_by_scope: dict[str, _TargetFileChecker] = {}
@@ -401,7 +401,7 @@ async def run_spatial_3d_batch_job(
                     active_dl_count += 1
                     latest_active_name = item_name_str
                     if bf_entry is not None:
-                        bf_entry.update({"status": "active", "stage": "⬇ Đang tải & giải mã trước", "percent": 22})
+                        bf_entry.update({"status": "active", "stage": "Đang tải & giải mã trước", "percent": 22})
                     job.set(status="running", step="optimizing", current_file=item_name_str)
                     _emit_spatial_telemetry("downloading_photo", active=True, total_items=total_candidates, current_file=item_name_str, file_pct=22.0, sub_step=1)
 
@@ -454,7 +454,7 @@ async def run_spatial_3d_batch_job(
                                 staged_vid = work_root / f"vid_{idx}_{worker_id}_{media_idx}_{safe_name(img_name)}"
                                 shutil.move(str(img_path), str(staged_vid))
                                 if bf_entry is not None:
-                                    bf_entry.update({"status": "active", "stage": "⏳ Đã tải Video, chờ dựng luồng 3D", "percent": 38})
+                                    bf_entry.update({"status": "active", "stage": "Đã tải Video, chờ dựng 3D", "percent": 38})
                                 await decoded_queue.put({
                                     "idx": idx,
                                     "item": item,
@@ -481,7 +481,7 @@ async def run_spatial_3d_batch_job(
                                 )
                                 img_path.unlink(missing_ok=True)
                                 if bf_entry is not None:
-                                    bf_entry.update({"status": "active", "stage": "⏳ Đã nạp RAM, chờ GPU dựng 3D", "percent": 38})
+                                    bf_entry.update({"status": "active", "stage": "Đã nạp RAM, chờ dựng 3D", "percent": 38})
                                 await decoded_queue.put({
                                     "idx": idx,
                                     "item": item,
@@ -526,7 +526,7 @@ async def run_spatial_3d_batch_job(
                     done_items_count += 1
                     if bf_entry is not None:
                         bf_entry.update({"status": "skipped", "skipReason": str(exc), "percent": 100})
-                    job.log(f"[{idx}/{total_candidates}] [Spatial-3D ✗] Lỗi tải/đọc '{item_name_str}': {exc}")
+                    job.log(f"[{idx}/{total_candidates}] [Spatial-3D ERROR] Lỗi tải/đọc '{item_name_str}': {exc}")
                     _mark_item_skipped(job, source, item, str(exc))
                     _update_overall_progress()
 
@@ -569,7 +569,7 @@ async def run_spatial_3d_batch_job(
                 if pkt["bf_entry"] is not None:
                     pkt["bf_entry"].update({
                         "status": "active",
-                        "stage": "🎬 Đang dựng Video 3D Depth Stream" if is_vid_pkt else "🧠 Đang dựng hạt 3D ML-SHARP",
+                        "stage": "Đang dựng Video 3D" if is_vid_pkt else "Đang xử lý Apple Spatial 3D",
                         "percent": 62,
                     })
                 job.set(status="running", step="optimizing", current_file=pkt["img_name"])
@@ -607,7 +607,7 @@ async def run_spatial_3d_batch_job(
                             infer_times_ms.append(latest_infer_ms)
 
                         if pkt["bf_entry"] is not None:
-                            pkt["bf_entry"].update({"status": "active", "stage": "📦 Nén .vbsplat & chờ Upload", "percent": 78})
+                            pkt["bf_entry"].update({"status": "active", "stage": "Đang đóng gói .vbsplat", "percent": 78})
 
                         # Offload gzip compression to CPU thread pool so GPU immediately starts NEXT image!
                         t_pack = asyncio.create_task(_pack_and_enqueue_upload(pkt, raw_pred, cur_q))
@@ -624,7 +624,7 @@ async def run_spatial_3d_batch_job(
                         done_items_count += 1
                         if pkt["bf_entry"] is not None:
                             pkt["bf_entry"].update({"status": "skipped", "skipReason": str(exc), "percent": 100})
-                        job.log(f"[{pkt['idx']}/{total_candidates}] [Spatial-3D ✗] Lỗi dựng 3D '{pkt['img_name']}': {exc}")
+                        job.log(f"[{pkt['idx']}/{total_candidates}] [Spatial-3D ERROR] Lỗi dựng 3D '{pkt['img_name']}': {exc}")
                         _mark_item_skipped(job, source, pkt["item"], str(exc))
                         _update_overall_progress()
                 finally:
@@ -667,7 +667,7 @@ async def run_spatial_3d_batch_job(
                 infer_ms = float(meta.get("inferMs") or 0.0)
                 latest_splats = num_splats
                 if bf_entry is not None:
-                    bf_entry.update({"status": "active", "stage": "⬆ Đang đồng bộ VAULTDATA", "percent": 90})
+                    bf_entry.update({"status": "active", "stage": "Đang đồng bộ VAULTDATA", "percent": 90})
                 _emit_spatial_telemetry("uploading_vaultdata", active=True, total_items=total_candidates, current_file=img_name, file_pct=90.0, sub_step=3)
 
                 try:
@@ -707,7 +707,7 @@ async def run_spatial_3d_batch_job(
                         "splats": num_splats,
                         "infer_ms": infer_ms,
                         "quality": up_pkt["quality"],
-                        "status": "VAULTDATA ✓",
+                        "status": "VAULTDATA",
                     })
 
                     up_pkt["item_tracker"]["remaining"] -= 1
@@ -726,7 +726,7 @@ async def run_spatial_3d_batch_job(
 
                     prog = _update_overall_progress()
                     job.log(
-                        f"[{done_items_count}/{total_candidates}] [Spatial-3D ✓] {img_name} -> VAULTDATA/{comp_name} "
+                        f"[{done_items_count}/{total_candidates}] [Spatial-3D OK] {img_name} -> VAULTDATA/{comp_name} "
                         f"({num_splats:,} splats, {mb_size:.2f} MB, {infer_ms:.0f}ms)"
                     )
                     _emit_spatial_telemetry("uploading_vaultdata", active=True, total_items=total_candidates, current_file=img_name, file_pct=100.0, overall_pct=prog, sub_step=3)
@@ -741,7 +741,7 @@ async def run_spatial_3d_batch_job(
                         done_items_count += 1
                         if bf_entry is not None:
                             bf_entry.update({"status": "skipped", "skipReason": str(exc), "percent": 100})
-                        job.log(f"[{idx}/{total_candidates}] [Spatial-3D ✗] Lỗi upload VAULTDATA '{img_name}': {exc}")
+                        job.log(f"[{idx}/{total_candidates}] [Spatial-3D ERROR] Lỗi upload VAULTDATA '{img_name}': {exc}")
                         _mark_item_skipped(job, source, up_pkt["item"], str(exc))
                         _update_overall_progress()
                 finally:

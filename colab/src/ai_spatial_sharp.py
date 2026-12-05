@@ -535,6 +535,7 @@ def pack_vbsplat_bytes(
         "quality": quality,
         "lodOrdered": True,
         "tierOffsets": tier_offsets,
+        "compressedSoaBytes": len(compressed_soa),
     }
     header_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     blob = VBSPLAT_MAGIC + struct.pack("<I", len(header_bytes)) + header_bytes + compressed_soa
