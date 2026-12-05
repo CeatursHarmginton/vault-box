@@ -916,20 +916,20 @@ def _gpu_depth_smooth_and_occlusion_pull(
     bg_d = torch.where(hole_for_pull, torch.full_like(d_smooth, 99.0), d_smooth)
     bg_rgb = rgb_t.clone()
 
-    for step_i in range(radius_px + 6):
+    offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+    for _ in range(radius_px + 6):
         pad_d2 = F.pad(bg_d, (1, 1, 1, 1), mode="replicate")
         pad_r2 = F.pad(bg_rgb, (1, 1, 1, 1), mode="replicate")
-        nb_d = F.unfold(pad_d2, kernel_size=3)  # [1, 9, H*W]
-        min_d, min_idx = nb_d.min(dim=1)  # [1, H*W]
-        cur_d = bg_d.view(1, -1)
-        improved = (min_d < 90.0) & (min_d < cur_d - 1e-4)
-        nb_r = F.unfold(pad_r2, kernel_size=3).view(1, 3, 9, -1)
-        cand_r = nb_r.gather(2, min_idx.view(1, 1, 1, -1).expand(1, 3, 1, -1)).squeeze(2).view_as(bg_rgb)
-        take = improved.view_as(bg_d)
-        bg_d = torch.where(take, min_d.view_as(bg_d), bg_d)
-        bg_rgb = torch.where(take, cand_r, bg_rgb)
-        if (step_i & 7) == 7 and not bool(improved.any().item()):
-            break
+        best_d = bg_d
+        best_r = bg_rgb
+        for dy, dx in offsets:
+            nd = pad_d2[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            take = (nd < 90.0) & (nd < best_d - 1e-4)
+            nr = pad_r2[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            best_d = torch.where(take, nd, best_d)
+            best_r = torch.where(take, nr, best_r)
+        bg_d = best_d
+        bg_rgb = best_r
 
     layer2_mask_t = hole_for_pull & (bg_d < 90.0) & ((d_smooth - bg_d) > 0.014)
 
