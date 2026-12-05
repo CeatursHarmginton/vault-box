@@ -716,7 +716,7 @@ def _get_or_load_lama_inpainter() -> Any | None:
         try:
             if importlib.util.find_spec("simple_lama_inpainting") is None:
                 subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "simple-lama-inpainting"],
+                    [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--no-deps", "simple-lama-inpainting"],
                 )
                 importlib.invalidate_caches()
             import torch

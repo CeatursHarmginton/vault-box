@@ -278,9 +278,10 @@ async def run_spatial_3d_batch_job(
             candidates.append(item)
 
         if sharp_warmup_task is not None:
+            _emit_spatial_telemetry("installing_sharp", active=True, overall_pct=4.0)
             await sharp_warmup_task
             hw_st = get_spatial_3d_status()
-            job.log("[Spatial-3D] Đã nạp sẵn Apple Spatial 3D!")
+            job.log(f"[Spatial-3D] Đã nạp sẵn Spatial 3D! (Engine={engine}, Device={hw_st.get('device')}, GPU={hw_st.get('gpuName') or 'None'})")
 
         total_candidates = len(candidates)
         job.files_to_download = total_candidates
