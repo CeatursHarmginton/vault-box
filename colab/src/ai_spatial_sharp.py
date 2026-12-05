@@ -390,10 +390,12 @@ def pack_vbsplat_bytes(
     if len(xyz) == 0:
         raise ValueError("No valid 3D Gaussians generated for image")
 
-    # Importance pruning if above max_splats: prioritize high opacity, closer foreground, and crisp fine-scale edge splats
+    # Importance pruning if above max_splats: balance opacity and screen-space coverage (scale / z)
+    # so large distant background splats are never pruned away in favor of tiny foreground splats!
     if len(xyz) > max_splats:
         mean_scale = np.maximum(scales.mean(axis=1), 1e-4)
-        importance = opacities * (1.0 / np.maximum(xyz[:, 2], 0.25)) ** 0.35 * (1.0 / mean_scale) ** 0.16
+        ang_cover = np.clip(mean_scale / np.maximum(xyz[:, 2], 0.25), 0.0005, 0.05)
+        importance = opacities * (ang_cover ** 0.25)
         keep_idx = np.argpartition(importance, -max_splats)[-max_splats:]
         keep_idx.sort()
         xyz = xyz[keep_idx]
