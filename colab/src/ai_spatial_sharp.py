@@ -697,11 +697,102 @@ _LAMA_MODEL: Any = None
 _LAMA_UNAVAILABLE = False
 
 _DEPTH_LAMA_LONG_EDGES: dict[str, int] = {
-    "compact": 512,
-    "balanced": 640,
-    "ultra": 800,
-    "hd_boost": 960,
+    "compact": 640,
+    "balanced": 800,
+    "ultra": 960,
+    "hd_boost": 1120,
 }
+
+_DEPTH_IMAGE_LOCK = threading.Lock()
+_DEPTH_IMAGE_PIPE: tuple[Any, Any] | None = None
+_DEPTH_IMAGE_DEVICE: str = "cpu"
+_DEPTH_IMAGE_LAST_USED: float = 0.0
+_DEPTH_IMAGE_TIMER: threading.Timer | None = None
+DEPTH_IMAGE_MODEL_CANDIDATES = (
+    "depth-anything/Depth-Anything-V2-Large-hf",
+    "depth-anything/Depth-Anything-V2-Base-hf",
+    "depth-anything/Depth-Anything-V2-Small-hf",
+)
+
+
+def offload_image_depth_from_vram() -> None:
+    """Move still-image Depth-Anything-V2 model off GPU VRAM when idle."""
+    global _DEPTH_IMAGE_DEVICE, _DEPTH_IMAGE_TIMER
+    with _DEPTH_IMAGE_LOCK:
+        if _DEPTH_IMAGE_TIMER is not None:
+            _DEPTH_IMAGE_TIMER.cancel()
+            _DEPTH_IMAGE_TIMER = None
+        if _DEPTH_IMAGE_PIPE is not None and _DEPTH_IMAGE_DEVICE == "cuda":
+            try:
+                import gc
+                import torch
+                _, model = _DEPTH_IMAGE_PIPE
+                model.to("cpu")
+                _DEPTH_IMAGE_DEVICE = "cpu"
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+
+def _schedule_idle_image_depth_offload(delay_sec: float = 45.0) -> None:
+    global _DEPTH_IMAGE_TIMER
+
+    def _cb() -> None:
+        if (time.monotonic() - _DEPTH_IMAGE_LAST_USED) >= (delay_sec - 1.0):
+            offload_image_depth_from_vram()
+
+    with _DEPTH_IMAGE_LOCK:
+        if _DEPTH_IMAGE_TIMER is not None:
+            _DEPTH_IMAGE_TIMER.cancel()
+        t = threading.Timer(delay_sec, _cb)
+        t.daemon = True
+        t.start()
+        _DEPTH_IMAGE_TIMER = t
+
+
+def _get_or_load_image_depth_model() -> tuple[Any, Any, Any]:
+    global _DEPTH_IMAGE_PIPE, _DEPTH_IMAGE_DEVICE, _DEPTH_IMAGE_LAST_USED
+    with _DEPTH_IMAGE_LOCK:
+        if importlib.util.find_spec("transformers") is None:
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "transformers"],
+            )
+            importlib.invalidate_caches()
+
+        import torch
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+        dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+        cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "depth_image"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        if _DEPTH_IMAGE_PIPE is not None:
+            proc, model = _DEPTH_IMAGE_PIPE
+            if _DEPTH_IMAGE_DEVICE != dev_str:
+                model.to(dev_str)
+                _DEPTH_IMAGE_DEVICE = dev_str
+            _DEPTH_IMAGE_LAST_USED = time.monotonic()
+            return proc, model, torch.device(dev_str)
+
+        last_exc: Exception | None = None
+        for model_id in DEPTH_IMAGE_MODEL_CANDIDATES:
+            try:
+                proc = AutoImageProcessor.from_pretrained(model_id, cache_dir=str(cache_dir))
+                model = AutoModelForDepthEstimation.from_pretrained(model_id, cache_dir=str(cache_dir))
+                model.eval()
+                model.to(dev_str)
+                _DEPTH_IMAGE_PIPE = (proc, model)
+                _DEPTH_IMAGE_DEVICE = dev_str
+                _DEPTH_IMAGE_LAST_USED = time.monotonic()
+                logger.info("[Spatial-3D] Image Depth model ready: %s (%s)", model_id, dev_str)
+                return proc, model, torch.device(dev_str)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("[Spatial-3D] Could not load %s: %s", model_id, exc)
+        assert last_exc is not None
+        raise last_exc
 
 
 def _get_or_load_lama_inpainter() -> Any | None:
@@ -710,6 +801,14 @@ def _get_or_load_lama_inpainter() -> Any | None:
         return None
     with _LAMA_LOCK:
         if _LAMA_MODEL is not None:
+            try:
+                import torch
+                dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                if hasattr(_LAMA_MODEL, "model") and hasattr(_LAMA_MODEL.model, "to"):
+                    _LAMA_MODEL.model.to(dev)
+                    _LAMA_MODEL.device = dev
+            except Exception:
+                pass
             return _LAMA_MODEL
         if _LAMA_UNAVAILABLE:
             return None
@@ -739,12 +838,12 @@ def _get_or_load_lama_inpainter() -> Any | None:
 def _gpu_depth_smooth_and_occlusion_pull(
     rgb_arr: np.ndarray,
     d_norm_t: Any,
-    radius_px: int = 26,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    radius_px: int = 60,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """
-    Run edge-preserving depth smoothing, silhouette cliff detection, inward
-    fill-zone expansion, and 30-step background pull directly on GPU (PyTorch CUDA)
-    instead of Colab's 2-vCPU NumPy loop (~4ms on T4 vs ~2500ms on CPU!).
+    Run RGB-guided 5x5 Joint Bilateral depth sharpening, mid-air cliff-band detection,
+    deep inward occlusion synthesis, full-foreground LaMa masking (plus optional 2nd-layer
+    midground occlusion mask), and GPU background pull directly on PyTorch CUDA/CPU.
     """
     import torch
     import torch.nn.functional as F
@@ -753,61 +852,106 @@ def _gpu_depth_smooth_and_occlusion_pull(
     dev = d_norm_t.device
     h, w = int(d_norm_t.shape[2]), int(d_norm_t.shape[3])
 
-    # 1. Edge-preserving 3x3 bilateral depth smoothing on GPU
-    pad1 = F.pad(d_norm_t, (1, 1, 1, 1), mode="replicate")
-    acc = d_norm_t.clone()
-    wsum = torch.ones_like(d_norm_t)
-    inv_2s2 = -0.5 / (0.045 * 0.045)
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dy == 0 and dx == 0:
-                continue
-            nb = pad1[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
-            diff = nb - d_norm_t
-            wt = torch.exp(diff * diff * inv_2s2)
-            acc = acc + nb * wt
+    rgb_t = torch.from_numpy(rgb_arr).to(device=dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
+    rgb_norm = rgb_t / 255.0
+
+    # 1. RGB-guided 5x5 Joint Bilateral depth refinement: snaps blurry upsampled depth edges onto RGB silhouettes
+    pad_d = F.pad(d_norm_t, (2, 2, 2, 2), mode="replicate")
+    pad_c = F.pad(rgb_norm, (2, 2, 2, 2), mode="replicate")
+    acc = torch.zeros_like(d_norm_t)
+    wsum = torch.zeros_like(d_norm_t)
+    inv_2d2 = -0.5 / (0.042 * 0.042)
+    inv_2c2 = -0.5 / (0.055 * 0.055)
+    inv_2s2 = -0.5 / (1.35 * 1.35)
+    for dy in (-2, -1, 0, 1, 2):
+        for dx in (-2, -1, 0, 1, 2):
+            nb_d = pad_d[:, :, 2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
+            nb_c = pad_c[:, :, 2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
+            d_diff = nb_d - d_norm_t
+            c_diff2 = ((nb_c - rgb_norm) ** 2).mean(dim=1, keepdim=True)
+            wt = math.exp((dx * dx + dy * dy) * inv_2s2) * torch.exp(d_diff * d_diff * inv_2d2 + c_diff2 * inv_2c2)
+            acc = acc + nb_d * wt
             wsum = wsum + wt
-    d_smooth = acc / wsum
+    d_smooth = acc / torch.clamp(wsum, min=1e-6)
 
-    # 2. Detect foreground silhouettes via 5x5 local min pool
-    d_min_nb = -F.max_pool2d(-F.pad(d_smooth, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
-    fg_cliff = (d_smooth - d_min_nb) > 0.045
+    # 2. Detect foreground silhouettes & mid-air depth transition ramp (`cliff_band`)
+    d_min_5 = -F.max_pool2d(-F.pad(d_smooth, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+    d_max_5 = F.max_pool2d(F.pad(d_smooth, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+    fg_cliff = (d_smooth - d_min_5) > 0.032
+    cliff_band = ((d_max_5 - d_min_5) > 0.038) & (d_smooth < d_max_5 - 0.012) & (d_smooth > d_min_5 + 0.010)
 
-    # Expand fill_zone strictly inward into higher-depth foreground
-    ref_bg_d = torch.where(fg_cliff, d_min_nb, torch.full_like(d_smooth, 99.0))
+    # 3. Expand fill_zone strictly inward into higher-depth foreground (covering full parallax width)
+    ref_bg_d = torch.where(fg_cliff, d_min_5, torch.full_like(d_smooth, 99.0))
     fill_zone = fg_cliff
     for _ in range(radius_px):
         nb_bg = -F.max_pool2d(-F.pad(ref_bg_d, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
         expanded = F.max_pool2d(fill_zone.float(), kernel_size=3, stride=1, padding=1) > 0.5
-        fill_zone = expanded & (d_smooth > nb_bg + 0.035)
+        fill_zone = expanded & (d_smooth > nb_bg + 0.025)
         ref_bg_d = torch.where(fill_zone, nb_bg, torch.full_like(d_smooth, 99.0))
 
-    # 3. Iterative background-only pull on GPU (3x3 min-depth selection)
-    rgb_t = torch.from_numpy(rgb_arr).to(device=dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
-    bg_d = torch.where(fill_zone, torch.full_like(d_smooth, 99.0), d_smooth)
+    # Continue expanding inward to capture the ENTIRE foreground object body so LaMa never sees
+    # unmasked foreground interior pixels and never bleeds foreground color into Layer-2!
+    fg_full = fill_zone.clone()
+    ref_fg_bg = ref_bg_d.clone()
+    max_body_steps = min(240, max(h, w) // 2)
+    prev_cnt = int(fg_full.sum().item())
+    for step_i in range(max_body_steps):
+        nb_bg = -F.max_pool2d(-F.pad(ref_fg_bg, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+        expanded = F.max_pool2d(fg_full.float(), kernel_size=3, stride=1, padding=1) > 0.5
+        fg_full = expanded & (d_smooth > nb_bg + 0.022)
+        ref_fg_bg = torch.where(fg_full, nb_bg, torch.full_like(d_smooth, 99.0))
+        if (step_i & 7) == 7:
+            cur_cnt = int(fg_full.sum().item())
+            if cur_cnt == prev_cnt:
+                break
+            prev_cnt = cur_cnt
+
+    # Dilate LaMa mask 3px outward across cliff transition so LaMa context is pure background
+    lama_mask_t = F.max_pool2d((fg_full | cliff_band).float(), kernel_size=7, stride=1, padding=3) > 0.5
+    if float(lama_mask_t.float().mean().item()) > 0.92:
+        lama_mask_t = F.max_pool2d((fill_zone | cliff_band).float(), kernel_size=5, stride=1, padding=2) > 0.5
+
+    # 4. Exclude mid-air cliff_band pixels from pull sources and pull true background depth & RGB
+    hole_for_pull = fill_zone | cliff_band
+    bg_d = torch.where(hole_for_pull, torch.full_like(d_smooth, 99.0), d_smooth)
     bg_rgb = rgb_t.clone()
 
     offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-    for _ in range(radius_px + 4):
-        pad_d = F.pad(bg_d, (1, 1, 1, 1), mode="replicate")
-        pad_r = F.pad(bg_rgb, (1, 1, 1, 1), mode="replicate")
+    for _ in range(radius_px + 6):
+        pad_d2 = F.pad(bg_d, (1, 1, 1, 1), mode="replicate")
+        pad_r2 = F.pad(bg_rgb, (1, 1, 1, 1), mode="replicate")
         best_d = bg_d
         best_r = bg_rgb
         for dy, dx in offsets:
-            nd = pad_d[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            nd = pad_d2[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
             take = (nd < 90.0) & (nd < best_d - 1e-4)
-            nr = pad_r[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            nr = pad_r2[:, :, 1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
             best_d = torch.where(take, nd, best_d)
             best_r = torch.where(take, nr, best_r)
         bg_d = best_d
         bg_rgb = best_r
 
-    layer2_mask_t = fill_zone & (bg_d < 90.0) & ((d_smooth - bg_d) > 0.025)
+    layer2_mask_t = hole_for_pull & (bg_d < 90.0) & ((d_smooth - bg_d) > 0.014)
+
+    # 5. Detect 2nd-layer midground occlusions (e.g. hand over leg over background wall)
+    mid_occ_np: np.ndarray | None = None
+    near_lama_np: np.ndarray | None = None
+    d_bg_cut = float(torch.quantile(d_smooth, 0.25).item()) + 0.14
+    mid_occ_t = layer2_mask_t & (bg_d > d_bg_cut)
+    if int(mid_occ_t.sum().item()) >= 100:
+        mid_cut = float(torch.median(bg_d[mid_occ_t]).item()) + 0.025
+        near_only_t = F.max_pool2d(((fg_full & (d_smooth > mid_cut)) | mid_occ_t).float(), kernel_size=5, stride=1, padding=2) > 0.5
+        if float(near_only_t.float().mean().item()) < 0.85:
+            mid_occ_np = mid_occ_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+            near_lama_np = near_only_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+
     d_np = d_smooth.squeeze(0).squeeze(0).detach().cpu().numpy()
     bg_d_np = bg_d.squeeze(0).squeeze(0).detach().cpu().numpy()
     bg_rgb_np = bg_rgb.squeeze(0).permute(1, 2, 0).clamp(0, 255).round().to(torch.uint8).cpu().numpy()
     mask_np = layer2_mask_t.squeeze(0).squeeze(0).detach().cpu().numpy()
-    return d_np, bg_d_np, bg_rgb_np, mask_np
+    cliff_np = cliff_band.squeeze(0).squeeze(0).detach().cpu().numpy()
+    lama_mask_np = lama_mask_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+    return d_np, bg_d_np, bg_rgb_np, mask_np, cliff_np, lama_mask_np, mid_occ_np, near_lama_np
 
 
 def generate_depth_lama_vbsplat_from_rgb(
@@ -818,15 +962,16 @@ def generate_depth_lama_vbsplat_from_rgb(
     quality: str = "balanced",
 ) -> tuple[bytes, dict[str, Any]]:
     """
-    Generate a 2-layer `.vbsplat` (`VBS1`) scene using Depth-Anything-V2 for
-    metric depth + GPU occlusion pull + LaMa AI Inpainting for occluded background.
+    Generate a 2-layer `.vbsplat` (`VBS1`) scene using Depth-Anything-V2 (Large/Base)
+    + RGB-guided Joint Bilateral refinement + full-foreground-masked LaMa AI Inpainting.
     """
+    global _DEPTH_IMAGE_LAST_USED
     import torch
     import torch.nn.functional as F
 
     t0 = time.monotonic()
     orig_h, orig_w = img_rgb.shape[:2]
-    target_edge = _DEPTH_LAMA_LONG_EDGES.get(str(quality or "balanced").lower(), 640)
+    target_edge = _DEPTH_LAMA_LONG_EDGES.get(str(quality or "balanced").lower(), 800)
     scale = min(1.0, float(target_edge) / float(max(1, orig_w, orig_h)))
     w = max(64, int(round(orig_w * scale)))
     h = max(64, int(round(orig_h * scale)))
@@ -834,10 +979,11 @@ def generate_depth_lama_vbsplat_from_rgb(
     pil_resized = Image.fromarray(img_rgb).resize((w, h), Image.Resampling.LANCZOS)
     rgb_arr = np.asarray(pil_resized, dtype=np.uint8)
 
-    # 1. Estimate relative disparity via Depth-Anything-V2 on GPU
-    proc, depth_model, device = _get_or_load_video_depth_model()
+    # 1. Estimate high-precision relative disparity via Depth-Anything-V2 on GPU
+    proc, depth_model, device = _get_or_load_image_depth_model()
     inputs = proc(images=[pil_resized], return_tensors="pt")
     pixel_values = inputs["pixel_values"].to(device)
+    radius_px = max(44, min(96, int(round(max(h, w) * 0.095))))
     with torch.inference_mode():
         if device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=torch.float16):
@@ -850,21 +996,23 @@ def generate_depth_lama_vbsplat_from_rgb(
             mode="bicubic",
             align_corners=False,
         )
-        # Quantile-normalize and run 2-layer occlusion synthesis directly on GPU!
+        # Quantile-normalize and run RGB-guided depth sharpening + 2-layer occlusion synthesis on GPU!
         q_lo = torch.quantile(pred, 0.01)
         q_hi = torch.quantile(pred, 0.99)
         d_norm_t = torch.clamp((pred - q_lo) / torch.clamp(q_hi - q_lo, min=1e-5), 0.0, 1.0)
-        d_norm, bg_d, inpainted_rgb, layer2_mask = _gpu_depth_smooth_and_occlusion_pull(
-            rgb_arr, d_norm_t, radius_px=26
+        d_norm, bg_d, inpainted_rgb, layer2_mask, cliff_band, lama_mask, mid_occ_mask, near_lama_mask = _gpu_depth_smooth_and_occlusion_pull(
+            rgb_arr, d_norm_t, radius_px=radius_px
         )
     del pixel_values, outputs, pred, d_norm_t
+    _DEPTH_IMAGE_LAST_USED = time.monotonic()
+    _schedule_idle_image_depth_offload()
 
     gy, gx = np.gradient(d_norm)
     grad = np.hypot(gx, gy)
     ys, xs = np.nonzero(layer2_mask)
     n2 = len(xs)
 
-    # 2. Run LaMa AI Inpainting on occluded region (falls back cleanly to GPU-pulled bg)
+    # 2. Run LaMa AI Inpainting with FULL foreground masked (zero foreground color bleeding!)
     used_lama = False
     if n2 > 0:
         lama = _get_or_load_lama_inpainter()
@@ -872,11 +1020,25 @@ def generate_depth_lama_vbsplat_from_rgb(
             try:
                 seed_img = rgb_arr.copy()
                 seed_img[layer2_mask] = inpainted_rgb[layer2_mask]
-                mask_pil = Image.fromarray((layer2_mask.astype(np.uint8) * 255), mode="L")
+                mask_pil = Image.fromarray((lama_mask.astype(np.uint8) * 255), mode="L")
                 out_pil = lama(Image.fromarray(seed_img, mode="RGB"), mask_pil)
                 if out_pil.size != (w, h):
                     out_pil = out_pil.resize((w, h), Image.Resampling.BILINEAR)
-                inpainted_rgb = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
+                pass1_rgb = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
+
+                # Optional Pass 2 for multi-layer midground occlusions (e.g., hand in front of leg)
+                if mid_occ_mask is not None and near_lama_mask is not None:
+                    try:
+                        mask2_pil = Image.fromarray((near_lama_mask.astype(np.uint8) * 255), mode="L")
+                        out2_pil = lama(Image.fromarray(seed_img, mode="RGB"), mask2_pil)
+                        if out2_pil.size != (w, h):
+                            out2_pil = out2_pil.resize((w, h), Image.Resampling.BILINEAR)
+                        pass2_rgb = np.asarray(out2_pil.convert("RGB"), dtype=np.uint8)
+                        pass1_rgb[mid_occ_mask] = pass2_rgb[mid_occ_mask]
+                    except Exception:
+                        pass
+
+                inpainted_rgb = pass1_rgb
                 used_lama = True
             except Exception as exc:
                 logger.debug("[Spatial-3D] LaMa inference fallback: %s", exc)
@@ -884,7 +1046,7 @@ def generate_depth_lama_vbsplat_from_rgb(
     l2_rgb = inpainted_rgb[ys, xs] if n2 > 0 else np.empty((0, 3), dtype=np.uint8)
     l2_d = bg_d[ys, xs] if n2 > 0 else np.empty((0,), dtype=np.float32)
 
-    # 4. Build 2-Layer + 4-edge outer border .vbsplat (VBS1)
+    # 4. Build 2-Layer + 4-edge + 4-corner outer border .vbsplat (VBS1)
     z_near, z_far = 1.35, 5.20
     inv_z_min, inv_z_max = 1.0 / z_far, 1.0 / z_near
     inv_z = inv_z_min + d_norm * (inv_z_max - inv_z_min)
@@ -897,7 +1059,7 @@ def generate_depth_lama_vbsplat_from_rgb(
     du = u_span_img / max(1, w - 1)
     dv = v_span_img / max(1, h - 1)
 
-    pad_px = 16
+    pad_px = 40
     u_min, u_max = -0.5 * u_span_img - pad_px * du, 0.5 * u_span_img + pad_px * du
     v_min, v_max = -0.5 * v_span_img - pad_px * dv, 0.5 * v_span_img + pad_px * dv
     u_span, v_span = u_max - u_min, v_max - v_min
@@ -908,7 +1070,7 @@ def generate_depth_lama_vbsplat_from_rgb(
     v_2d = np.broadcast_to(v_grid, (h, w))
 
     b_step = 2
-    b_u_list, b_v_list, b_d_list, b_rgb_list = [], [], [], []
+    b_u_list, b_v_list, b_d_list, b_rgb_list, b_alpha_list = [], [], [], [], []
     bx_idx = np.arange(0, w, b_step)
     for row_y, sign_v, v_edge in ((0, -1.0, -0.5 * v_span_img), (h - 1, 1.0, 0.5 * v_span_img)):
         for k in range(2, pad_px + 1, b_step):
@@ -916,6 +1078,8 @@ def generate_depth_lama_vbsplat_from_rgb(
             b_v_list.append(np.full(len(bx_idx), v_edge + sign_v * k * dv, dtype=np.float32))
             b_d_list.append(d_norm[row_y, bx_idx])
             b_rgb_list.append(rgb_arr[row_y, bx_idx])
+            fade = int(round(238 - (k / float(pad_px)) * 68))
+            b_alpha_list.append(np.full(len(bx_idx), fade, dtype=np.uint8))
     by_idx = np.arange(0, h, b_step)
     for col_x, sign_u, u_edge in ((0, -1.0, -0.5 * u_span_img), (w - 1, 1.0, 0.5 * u_span_img)):
         for k in range(2, pad_px + 1, b_step):
@@ -923,10 +1087,30 @@ def generate_depth_lama_vbsplat_from_rgb(
             b_v_list.append(v_grid[by_idx, 0])
             b_d_list.append(d_norm[by_idx, col_x])
             b_rgb_list.append(rgb_arr[by_idx, col_x])
+            fade = int(round(238 - (k / float(pad_px)) * 68))
+            b_alpha_list.append(np.full(len(by_idx), fade, dtype=np.uint8))
+    # Fill the 4 diagonal corner squares so wide camera rotation never hits black corners
+    c_steps = np.arange(2, pad_px + 1, b_step, dtype=np.float32)
+    cu_off, cv_off = np.meshgrid(c_steps, c_steps)
+    cu_off, cv_off = cu_off.ravel(), cv_off.ravel()
+    c_fade = np.clip(np.rint(230 - (np.maximum(cu_off, cv_off) / float(pad_px)) * 75), 140, 230).astype(np.uint8)
+    for row_y, col_x, sign_u, sign_v, u_edge, v_edge in (
+        (0, 0, -1.0, -1.0, -0.5 * u_span_img, -0.5 * v_span_img),
+        (0, w - 1, 1.0, -1.0, 0.5 * u_span_img, -0.5 * v_span_img),
+        (h - 1, 0, -1.0, 1.0, -0.5 * u_span_img, 0.5 * v_span_img),
+        (h - 1, w - 1, 1.0, 1.0, 0.5 * u_span_img, 0.5 * v_span_img),
+    ):
+        b_u_list.append(u_edge + sign_u * cu_off * du)
+        b_v_list.append(v_edge + sign_v * cv_off * dv)
+        b_d_list.append(np.full(len(cu_off), d_norm[row_y, col_x], dtype=np.float32))
+        b_rgb_list.append(np.broadcast_to(rgb_arr[row_y, col_x], (len(cu_off), 3)).copy())
+        b_alpha_list.append(c_fade)
+
     b_u = np.concatenate(b_u_list)
     b_v = np.concatenate(b_v_list)
     b_d = np.concatenate(b_d_list)
     b_rgb = np.concatenate(b_rgb_list, axis=0)
+    b_alpha = np.concatenate(b_alpha_list)
     nb = len(b_u)
 
     yy, xx = np.mgrid[0:h, 0:w]
@@ -941,12 +1125,14 @@ def generate_depth_lama_vbsplat_from_rgb(
     z_l1 = z.ravel()[order_idx]
     grad_l1 = grad.ravel()[order_idx]
     l2_mask_l1 = layer2_mask.ravel()[order_idx]
+    cliff_l1 = cliff_band.ravel()[order_idx]
     rgb_l1 = rgb_arr.reshape(-1, 3)[order_idx]
 
     px_world_l1 = (u_span_img / float(w)) * z_l1 * 0.96
-    s_xy_l1 = np.maximum(1e-4, px_world_l1 * np.clip(1.0 - grad_l1 * 1.6, 0.72, 1.0))
-    s_z_l1 = np.maximum(1e-4, px_world_l1 * 0.45)
-    alpha_l1 = np.where((grad_l1 > 0.06) & l2_mask_l1, 0, 255).astype(np.uint8)
+    s_xy_l1 = np.maximum(1e-4, px_world_l1 * np.clip(1.0 - grad_l1 * 1.4, 0.78, 1.0))
+    s_z_l1 = np.maximum(1e-4, px_world_l1 * 0.42)
+    # Suppress mid-air transition cliff splats where Layer-2 seals underneath, while keeping crisp foreground edge plateau!
+    alpha_l1 = np.where(l2_mask_l1 & (cliff_l1 | (grad_l1 > 0.065)), 0, 255).astype(np.uint8)
 
     u_parts, v_parts, inv_z_parts = [u_l1], [v_l1], [inv_z_l1]
     s_xy_parts, s_z_parts = [s_xy_l1], [s_z_l1]
@@ -957,18 +1143,18 @@ def generate_depth_lama_vbsplat_from_rgb(
         v_l2 = v_grid[ys, 0]
         inv_z_l2 = inv_z_min + l2_d * (inv_z_max - inv_z_min)
         z_l2 = 1.0 / np.maximum(inv_z_l2, 1e-4)
-        px_world_l2 = (u_span_img / float(w)) * z_l2 * 2.15
+        px_world_l2 = (u_span_img / float(w)) * z_l2 * 1.24
         u_parts.append(u_l2); v_parts.append(v_l2); inv_z_parts.append(inv_z_l2)
-        s_xy_parts.append(np.maximum(1e-4, px_world_l2)); s_z_parts.append(np.maximum(1e-4, px_world_l2 * 0.55))
+        s_xy_parts.append(np.maximum(1e-4, px_world_l2)); s_z_parts.append(np.maximum(1e-4, px_world_l2 * 0.48))
         rgb_parts.append(l2_rgb); alpha_parts.append(np.full(n2, 245, dtype=np.uint8))
 
     if nb > 0:
         inv_z_b = inv_z_min + b_d * (inv_z_max - inv_z_min)
         z_b = 1.0 / np.maximum(inv_z_b, 1e-4)
-        px_world_b = (u_span_img / float(w)) * z_b * 2.4
+        px_world_b = (u_span_img / float(w)) * z_b * 2.15
         u_parts.append(b_u); v_parts.append(b_v); inv_z_parts.append(inv_z_b)
         s_xy_parts.append(np.maximum(1e-4, px_world_b)); s_z_parts.append(np.maximum(1e-4, px_world_b * 0.5))
-        rgb_parts.append(b_rgb); alpha_parts.append(np.full(nb, 240, dtype=np.uint8))
+        rgb_parts.append(b_rgb); alpha_parts.append(b_alpha)
 
     u_flat = np.concatenate(u_parts)
     v_flat = np.concatenate(v_parts)
@@ -1022,6 +1208,7 @@ def generate_depth_lama_vbsplat_from_rgb(
         "rawBytes": len(raw_soa),
         "quality": quality,
         "engine": "depth_lama",
+        "layered": "v5",
         "lamaUsed": used_lama,
         "device": "cuda" if device.type == "cuda" else "cpu",
         "inferMs": infer_ms,
@@ -1055,8 +1242,18 @@ DEPTH_VIDEO_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 
 
 def offload_video_depth_from_vram() -> None:
-    """Move video depth model off GPU VRAM to CPU RAM when idle."""
-    global _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_TIMER
+    """Move video & image depth models (and LaMa) off GPU VRAM to CPU RAM when idle."""
+    global _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_TIMER, _LAMA_MODEL
+    offload_image_depth_from_vram()
+    with _LAMA_LOCK:
+        if _LAMA_MODEL is not None:
+            try:
+                import torch
+                if hasattr(_LAMA_MODEL, "model") and hasattr(_LAMA_MODEL.model, "to"):
+                    _LAMA_MODEL.model.to("cpu")
+                    _LAMA_MODEL.device = torch.device("cpu")
+            except Exception:
+                pass
     with _DEPTH_VIDEO_LOCK:
         if _DEPTH_VIDEO_TIMER is not None:
             _DEPTH_VIDEO_TIMER.cancel()
@@ -1227,13 +1424,41 @@ def generate_video_depth_mp4_from_path(
                 size=(dh, dw),
                 mode="bicubic",
                 align_corners=False,
-            ).squeeze(1)
-            depth_batch = pred.detach().cpu().numpy()
+            )
+            # Fast GPU 3x3 RGB-guided Joint Bilateral refinement so video depth edges snap cleanly onto silhouettes
+            rgb_batch_t = (
+                torch.from_numpy(np.stack(rgb_frames, axis=0))
+                .to(device=device, dtype=torch.float32)
+                .permute(0, 3, 1, 2)
+                / 255.0
+            )
+            p_lo = torch.quantile(pred.flatten(1), 0.02, dim=1).view(-1, 1, 1, 1)
+            p_hi = torch.quantile(pred.flatten(1), 0.98, dim=1).view(-1, 1, 1, 1)
+            pred_n = torch.clamp((pred - p_lo) / torch.clamp(p_hi - p_lo, min=1e-5), 0.0, 1.0)
+            pad_d = F.pad(pred_n, (1, 1, 1, 1), mode="replicate")
+            pad_c = F.pad(rgb_batch_t, (1, 1, 1, 1), mode="replicate")
+            acc_d = pred_n.clone()
+            wsum_d = torch.ones_like(pred_n)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    nb_d = pad_d[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
+                    nb_c = pad_c[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
+                    dd = nb_d - pred_n
+                    dc2 = ((nb_c - rgb_batch_t) ** 2).mean(dim=1, keepdim=True)
+                    wt = torch.exp(dd * dd * (-0.5 / (0.05 * 0.05)) + dc2 * (-0.5 / (0.06 * 0.06)))
+                    acc_d = acc_d + nb_d * wt
+                    wsum_d = wsum_d + wt
+            pred_refined = (acc_d / wsum_d) * torch.clamp(p_hi - p_lo, min=1e-5) + p_lo
+            depth_batch = pred_refined.squeeze(1).detach().cpu().numpy()
+            del rgb_batch_t, p_lo, p_hi, pred_n, pad_d, pad_c, acc_d, wsum_d, pred_refined
         del pixel_values, outputs, pred
 
         for rgb, d_raw in zip(rgb_frames, depth_batch):
             luma = rgb[:, :, 0].astype(np.float32) * 0.299 + rgb[:, :, 1].astype(np.float32) * 0.587 + rgb[:, :, 2].astype(np.float32) * 0.114
-            is_cut = prev_luma is not None and float(np.mean(np.abs(luma - prev_luma))) > 34.0
+            luma_diff = np.abs(luma - prev_luma) if prev_luma is not None else np.zeros_like(luma)
+            is_cut = prev_luma is not None and float(np.mean(luma_diff)) > 34.0
             prev_luma = luma
 
             q_lo, q_hi = [float(v) for v in np.quantile(d_raw, [0.02, 0.98])]
@@ -1246,10 +1471,14 @@ def generate_video_depth_mp4_from_path(
             span = max((smooth_hi or 1.0) - (smooth_lo or 0.0), 1e-5)
             d_norm = np.clip((d_raw - (smooth_lo or 0.0)) / span, 0.0, 1.0)
 
+            # Motion-adaptive per-pixel temporal EMA: static areas stay flicker-free, fast-moving limbs have 0 ghosting!
             if ema_depth is None or is_cut:
                 ema_depth = d_norm
             else:
-                ema_depth = 0.72 * d_norm + 0.28 * ema_depth
+                depth_diff = np.abs(d_norm - ema_depth)
+                motion_w = np.clip(np.maximum((luma_diff - 5.0) / 14.0, (depth_diff - 0.04) / 0.10), 0.0, 1.0)
+                alpha_cur = 0.68 + 0.32 * motion_w
+                ema_depth = alpha_cur * d_norm + (1.0 - alpha_cur) * ema_depth
 
             gray_u8 = np.clip(np.rint(ema_depth * 255.0), 0, 255).astype(np.uint8)
             assert enc_proc.stdin is not None
