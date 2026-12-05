@@ -709,9 +709,9 @@ _DEPTH_IMAGE_DEVICE: str = "cpu"
 _DEPTH_IMAGE_LAST_USED: float = 0.0
 _DEPTH_IMAGE_TIMER: threading.Timer | None = None
 DEPTH_IMAGE_MODEL_CANDIDATES = (
+    "depth-anything/Depth-Anything-V2-Large-hf",
     "depth-anything/Depth-Anything-V2-Base-hf",
     "depth-anything/Depth-Anything-V2-Small-hf",
-    "depth-anything/Depth-Anything-V2-Large-hf",
 )
 
 
