@@ -10,8 +10,10 @@ from typing import Any
 from ..ai_spatial_sharp import (
     VBSPLAT_COMPANION_SLOT,
     VIDEO_DEPTH_COMPANION_SLOT,
+    _get_or_load_lama_inpainter,
     decode_image_for_sharp,
     ensure_sharp_installed,
+    generate_depth_lama_vbsplat_from_rgb,
     generate_vbsplat_from_image_path,
     generate_video_depth_mp4_from_path,
     get_spatial_3d_status,
@@ -104,6 +106,7 @@ async def run_spatial_3d_batch_job(
     live_opts = _live_options(job, options)
     quality = str(live_opts.get("spatial_quality") or "balanced").strip().lower()
     focal_mode = str(live_opts.get("spatial_focal_mode") or "auto").strip().lower()
+    engine = str(live_opts.get("spatial_engine") or "sharp").strip().lower()
     skip_existing = bool(live_opts.get("spatial_skip_existing", True)) and not bool(live_opts.get("force_reoptimize", False))
 
     hw_st = get_spatial_3d_status()
@@ -150,6 +153,7 @@ async def run_spatial_3d_batch_job(
                 "phase": phase,
                 "subStep": sub_step,
                 "quality": quality,
+                "engine": engine,
                 "focalMode": focal_mode,
                 "hasGpu": bool(hw_st.get("hasGpu")),
                 "gpuName": str(hw_st.get("gpuName") or ""),
@@ -185,12 +189,15 @@ async def run_spatial_3d_batch_job(
     try:
         _emit_spatial_telemetry("scanning_folders", active=True, overall_pct=2.0)
 
-        # Warm up ML-SHARP installation in parallel with folder scanning if needed!
+        # Warm up ML-SHARP (or LaMa AI inpainter) in parallel with folder scanning!
         sharp_warmup_task: asyncio.Task[Any] | None = None
-        if not is_sharp_installed():
+        if engine == "depth_lama":
+            job.log("[Spatial-3D] Đang khởi tạo Depth-Anything-V2 + LaMa AI Inpainting...")
+            sharp_warmup_task = asyncio.create_task(asyncio.to_thread(_get_or_load_lama_inpainter))
+        elif not is_sharp_installed():
             job.set(status="running", step="optimizing")
             _emit_spatial_telemetry("installing_sharp", active=True, overall_pct=4.0)
-            job.log("[Spatial-3D] Đang cài đặt & khởi tạo Apple Spatial 3D song song với bước quét thư mục...")
+            job.log("[Spatial-3D] Đang cài đặt & khởi tạo Spatial 3D song song với bước quét thư mục...")
             sharp_warmup_task = asyncio.create_task(asyncio.to_thread(ensure_sharp_installed, True))
 
         candidates: list[dict[str, Any]] = []
@@ -562,6 +569,7 @@ async def run_spatial_3d_batch_job(
                 job.check_cancelled()
                 cur_opts = _live_options(job, options)
                 cur_q = str(cur_opts.get("spatial_quality") or quality or "balanced").strip().lower()
+                cur_engine = str(cur_opts.get("spatial_engine") or engine or "sharp").strip().lower()
 
                 active_infer_count += 1
                 latest_active_name = pkt["img_name"]
@@ -569,7 +577,7 @@ async def run_spatial_3d_batch_job(
                 if pkt["bf_entry"] is not None:
                     pkt["bf_entry"].update({
                         "status": "active",
-                        "stage": "Đang dựng Video 3D" if is_vid_pkt else "Đang xử lý Apple Spatial 3D",
+                        "stage": "Đang dựng Video 3D" if is_vid_pkt else ("Đang xử lý Depth + LaMa AI" if cur_engine == "depth_lama" else "Đang xử lý Spatial 3D"),
                         "percent": 62,
                     })
                 job.set(status="running", step="optimizing", current_file=pkt["img_name"])
@@ -595,24 +603,38 @@ async def run_spatial_3d_batch_job(
                         await upload_queue.put({**pkt, "blob": blob, "meta": meta, "quality": "video_depth"})
                     else:
                         img_rgb = pkt.pop("img_rgb")
-                        raw_pred = await asyncio.to_thread(
-                            predict_raw_splats_from_rgb,
-                            img_rgb,
-                            pkt["f_px"],
-                            pkt["f_35mm"],
-                        )
-                        del img_rgb
-                        latest_infer_ms = float(raw_pred.get("infer_ms") or 0.0)
-                        if latest_infer_ms > 0:
-                            infer_times_ms.append(latest_infer_ms)
+                        if cur_engine == "depth_lama":
+                            blob, meta = await asyncio.to_thread(
+                                generate_depth_lama_vbsplat_from_rgb,
+                                img_rgb,
+                                pkt["f_px"],
+                                pkt["f_35mm"],
+                                quality=cur_q,
+                            )
+                            del img_rgb
+                            latest_infer_ms = float(meta.get("inferMs") or 0.0)
+                            if latest_infer_ms > 0:
+                                infer_times_ms.append(latest_infer_ms)
+                            await upload_queue.put({**pkt, "blob": blob, "meta": meta, "quality": cur_q})
+                        else:
+                            raw_pred = await asyncio.to_thread(
+                                predict_raw_splats_from_rgb,
+                                img_rgb,
+                                pkt["f_px"],
+                                pkt["f_35mm"],
+                            )
+                            del img_rgb
+                            latest_infer_ms = float(raw_pred.get("infer_ms") or 0.0)
+                            if latest_infer_ms > 0:
+                                infer_times_ms.append(latest_infer_ms)
 
-                        if pkt["bf_entry"] is not None:
-                            pkt["bf_entry"].update({"status": "active", "stage": "Đang đóng gói .vbsplat", "percent": 78})
+                            if pkt["bf_entry"] is not None:
+                                pkt["bf_entry"].update({"status": "active", "stage": "Đang đóng gói .vbsplat", "percent": 78})
 
-                        # Offload gzip compression to CPU thread pool so GPU immediately starts NEXT image!
-                        t_pack = asyncio.create_task(_pack_and_enqueue_upload(pkt, raw_pred, cur_q))
-                        pending_pack_tasks.add(t_pack)
-                        t_pack.add_done_callback(pending_pack_tasks.discard)
+                            # Offload gzip compression to CPU thread pool so GPU immediately starts NEXT image!
+                            t_pack = asyncio.create_task(_pack_and_enqueue_upload(pkt, raw_pred, cur_q))
+                            pending_pack_tasks.add(t_pack)
+                            t_pack.add_done_callback(pending_pack_tasks.discard)
                 except JobCancelled as exc:
                     fatal_errors.append(exc)
                     break
