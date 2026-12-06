@@ -356,7 +356,7 @@ class ChangeViewGenerateRequest(BaseModel):
     suffix_text: str = ""
     main_prompt: str = ""
     lora_prompt: str = ""
-    lora_name: str = "None"
+    lora_name: str = "Hyper-Realistic Portrait v20"
     lora_weight: float = 0.9
     seed: int = 0
     randomize_seed: bool = True
@@ -482,6 +482,39 @@ async def _infer_via_gradio_space(raw_bytes: bytes, req: ChangeViewGenerateReque
         dist_bucket = normalize_distance_bucket(req.distance)
         slider_dist = 1.4 if dist_bucket >= 1.4 else dist_bucket
 
+        lora_name = str(req.lora_name or "Hyper-Realistic Portrait v20")
+        lora_prompt = str(req.lora_prompt or "").strip()
+        if lora_name != "None" and not lora_prompt:
+            try:
+                lp_resp = await client.post(
+                    f"{base}/gradio_api/call/on_lora_change",
+                    headers={**auth_headers, "Content-Type": "application/json"},
+                    json={"data": [lora_name]},
+                    timeout=10.0,
+                )
+                if not lp_resp.is_error:
+                    lp_ev = str((lp_resp.json() or {}).get("event_id") or "")
+                    if lp_ev:
+                        ev_type = ""
+                        async with client.stream("GET", f"{base}/gradio_api/call/on_lora_change/{lp_ev}", headers=auth_headers, timeout=10.0) as lp_sse:
+                            async for ln in lp_sse.aiter_lines():
+                                st = ln.strip()
+                                if st.startswith("event:"):
+                                    ev_type = st[6:].strip()
+                                elif st.startswith("data:") and ev_type == "complete":
+                                    arr = json.loads(st[5:].strip())
+                                    if isinstance(arr, list) and arr:
+                                        lora_prompt = str(arr[0] or "")
+                                    break
+            except Exception:
+                pass
+            if not lora_prompt and lora_name.startswith("Hyper-Realistic Portrait"):
+                lora_prompt = (
+                    "transform the image into an ultra-realistic photorealistic photograph with strict identity "
+                    "preservation, enhance pore-level skin textures, Apply cool-toned soft-box lighting with subtle "
+                    "highlights and shadows, and preserve soft natural skin texture."
+                )
+
         call_payload = {
             "data": [
                 {"path": remote_path, "orig_name": "input.png", "mime_type": "image/png", "meta": {"_type": "gradio.FileData"}},
@@ -491,8 +524,8 @@ async def _infer_via_gradio_space(raw_bytes: bytes, req: ChangeViewGenerateReque
                 str(req.prefix_text or ""),
                 str(req.suffix_text or ""),
                 cam_prompt,
-                str(req.lora_prompt or ""),
-                str(req.lora_name or "None"),
+                lora_prompt,
+                lora_name,
                 float(req.lora_weight or 0.9),
                 int(req.seed or 0),
                 bool(req.randomize_seed),
