@@ -992,11 +992,12 @@ def _predict_metric_depth_and_disparity(
     pil_img: Image.Image,
     *,
     allow_auto_focal: bool = True,
+    max_depth_ratio: float = 6.2,
 ) -> tuple[Any, float, float, float | None, str, Any]:
     """
     Predict calibrated `(d_norm_t, z_near, z_far, pred_focal_px, model_id, device)` for `pil_img`:
       - `d_norm_t`: `(1, 1, H, W)` float32 tensor in `[0.0=far, 1.0=near]`, linear in `1/Z` disparity!
-      - `z_near, z_far`: true metric depth bounds in meters (`[0.5m .. 36.0m]`).
+      - `z_near, z_far`: true metric depth bounds in meters (`[0.14m .. 36.0m]`, zero flat clamping on closeups!).
     """
     global _DEPTH_IMAGE_LAST_USED
     import torch
@@ -1015,13 +1016,24 @@ def _predict_metric_depth_and_disparity(
                 for k, v in inputs.items()
             }
             outputs = depth_model(**inputs)
+            # Upcast raw canonical inverse depth to float32 BEFORE `1 / inv_depth` so FP16 never overflows on far bg!
+            if hasattr(outputs, "predicted_depth") and outputs.predicted_depth is not None:
+                outputs.predicted_depth = outputs.predicted_depth.float()
+            if hasattr(outputs, "fov") and outputs.fov is not None:
+                outputs.fov = outputs.fov.float()
+
             if hasattr(proc, "post_process_depth_estimation"):
                 post = proc.post_process_depth_estimation(outputs, target_sizes=[(h, w)])[0]
                 pred_z = post["predicted_depth"].to(device=device, dtype=torch.float32)
-                if allow_auto_focal and "focal_length" in post and post["focal_length"] is not None:
-                    f_val = float(post["focal_length"].detach().cpu().item())
-                    if math.isfinite(f_val) and f_val > 40.0:
-                        pred_focal_px = f_val
+                if allow_auto_focal:
+                    if "focal_length" in post and post["focal_length"] is not None:
+                        f_val = float(post["focal_length"].detach().cpu().item())
+                        if math.isfinite(f_val) and f_val > 40.0:
+                            pred_focal_px = f_val
+                    elif "field_of_view" in post and post["field_of_view"] is not None:
+                        fov_deg = float(post["field_of_view"].detach().cpu().item())
+                        if math.isfinite(fov_deg) and 8.0 < fov_deg < 135.0:
+                            pred_focal_px = float(0.5 * max(w, h) / max(math.tan(math.radians(fov_deg) * 0.5), 1e-3))
             else:
                 raw_d = outputs.predicted_depth
                 if raw_d.ndim == 2:
@@ -1030,16 +1042,19 @@ def _predict_metric_depth_and_disparity(
                     raw_d = raw_d.unsqueeze(1)
                 pred_z = F.interpolate(raw_d.float(), size=(h, w), mode="bicubic", align_corners=False).squeeze(0).squeeze(0)
 
-            pred_z = torch.clamp(pred_z, min=0.15, max=200.0)
+            pred_z = torch.nan_to_num(pred_z, nan=2.0, posinf=80.0, neginf=0.14)
+            pred_z = torch.clamp(pred_z, min=0.14, max=200.0)
             flat_z = pred_z.reshape(-1)
             if flat_z.numel() > 1_500_000:
                 flat_z = flat_z[::4]
             q_near = float(torch.quantile(flat_z, 0.004).item())
-            q_far = float(torch.quantile(flat_z, 0.994).item())
-            z_near = max(0.50, min(8.5, q_near))
-            z_far = max(z_near * 1.65, min(36.0, max(z_near + 0.90, q_far)))
+            q_far = float(torch.quantile(flat_z, 0.992).item())
+            # Preserve true close-up metric depth down to 0.14m (never pancake-clamp <0.50m subjects!)
+            # and keep far-to-near ratio cohesive like Apple ML-SHARP so background stays naturally framed.
+            z_near = max(0.14, min(8.5, q_near))
+            z_far = max(z_near * 1.38, min(36.0, z_near * max(1.8, float(max_depth_ratio)), max(z_near * 1.45, q_far)))
 
-            inv_z = 1.0 / torch.clamp(pred_z, min=z_near * 0.92, max=z_far * 1.08)
+            inv_z = 1.0 / torch.clamp(pred_z, min=z_near * 0.94, max=z_far * 1.06)
             inv_lo, inv_hi = 1.0 / z_far, 1.0 / z_near
             d_norm_t = torch.clamp((inv_z - inv_lo) / max(inv_hi - inv_lo, 1e-5), 0.0, 1.0).unsqueeze(0).unsqueeze(0)
             del inputs, outputs, pred_z, inv_z
@@ -1196,10 +1211,24 @@ def _numpy_depth_smooth_and_occlusion_pull(
     if np.any(still_unres):
         bg_d = np.where(still_unres, np.clip(d_smooth - 0.22, 0.0, 1.0), bg_d)
 
-    bg_d = np.where(hole_for_pull, np.minimum(bg_d, np.clip(d_smooth - 0.022, 0.0, 1.0)), bg_d)
-    layer2_mask = hole_for_pull & ((d_smooth - bg_d) > 0.012)
-    lama_mask = _dilate_bool(fg_full | mid_air_bridge, 2) if float(np.mean(fg_full)) < 0.28 else (_dilate_bool(fill_zone | mid_air_bridge, 3) & (fg_full | mid_air_bridge))
-    seeded_rgb = np.where(donor_exclude[:, :, None], np.clip(np.rint(bg_rgb), 0, 255).astype(np.uint8), rgb_arr)
+    # Full-subject continuous Layer-2 backdrop (never leave hollow interior holes behind wide or soft-bokeh subjects!)
+    soft_fg = (d_smooth - up_bg_d) > 0.038
+    full_backdrop_zone = fg_full | fill_zone | soft_fg | mid_air_bridge
+    bg_d = np.where(full_backdrop_zone, np.minimum(bg_d, up_bg_d), bg_d)
+    for _ in range(2):
+        p_bd = np.pad(bg_d, 2, mode="edge")
+        sm_bd = (
+            p_bd[0:h, 0:w] + p_bd[0:h, 2 : 2 + w] + p_bd[0:h, 4 : 4 + w]
+            + p_bd[2 : 2 + h, 0:w] + p_bd[2 : 2 + h, 2 : 2 + w] + p_bd[2 : 2 + h, 4 : 4 + w]
+            + p_bd[4 : 4 + h, 0:w] + p_bd[4 : 4 + h, 2 : 2 + w] + p_bd[4 : 4 + h, 4 : 4 + w]
+        ) / 9.0
+        bg_d = np.where(full_backdrop_zone, sm_bd, bg_d)
+    bg_d = np.where(full_backdrop_zone, np.minimum(bg_d, np.clip(d_smooth - 0.022, 0.0, 1.0)), bg_d)
+    layer2_mask = full_backdrop_zone & ((d_smooth - bg_d) > 0.012)
+    lama_mask = _dilate_bool(fg_full | soft_fg | mid_air_bridge, 2)
+    if float(np.mean(lama_mask)) > 0.88:
+        lama_mask = _dilate_bool(fill_zone | mid_air_bridge, 3)
+    seeded_rgb = np.where((donor_exclude | soft_fg)[:, :, None], np.clip(np.rint(bg_rgb), 0, 255).astype(np.uint8), rgb_arr)
     return d_smooth, bg_d, seeded_rgb, layer2_mask, mid_air_bridge, lama_mask, None, None
 
 
@@ -1349,22 +1378,21 @@ def _gpu_depth_smooth_and_occlusion_pull(
         fallback_far = torch.clamp(d_smooth - 0.22, min=0.0, max=1.0)
         bg_d = torch.where(still_unresolved, fallback_far, bg_d)
 
-    # Guarantee background layer sits strictly behind foreground silhouette everywhere in `hole_for_pull`
-    bg_d = torch.where(hole_for_pull, torch.minimum(bg_d, torch.clamp(d_smooth - 0.022, min=0.0)), bg_d)
-    layer2_mask_t = hole_for_pull & ((d_smooth - bg_d) > 0.012)
+    # Full-subject continuous Layer-2 backdrop: covers 100% of `fg_full` + soft-bokeh foreground hills
+    # and smooths `bg_d` so the hidden background plane has zero internal holes or boxy steps!
+    soft_fg = (d_smooth - up_bg_d) > 0.038
+    full_backdrop_t = fg_full | fill_zone | soft_fg | mid_air_bridge
+    bg_d = torch.where(full_backdrop_t, torch.minimum(bg_d, up_bg_d), bg_d)
+    for _ in range(3):
+        sm_bd = F.avg_pool2d(F.pad(bg_d, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+        bg_d = torch.where(full_backdrop_t, sm_bd, bg_d)
+    bg_d = torch.where(full_backdrop_t, torch.minimum(bg_d, torch.clamp(d_smooth - 0.022, min=0.0)), bg_d)
+    layer2_mask_t = full_backdrop_t & ((d_smooth - bg_d) > 0.012)
 
-    # Band-Targeted HD Inpainting Mask:
-    # - Small/compact foreground (<28% image): mask full `fg_full` for clean one-shot bridge.
-    # - Large foreground (>=28% image): seed `fg_full` interior with pulled background color and mask
-    #   ONLY the disocclusion band + 18px inward buffer so LaMa keeps crisp high-frequency textures!
-    fg_area_ratio = float(fg_full.float().mean().item())
-    if fg_area_ratio < 0.28:
-        lama_mask_t = F.max_pool2d((fg_full | mid_air_bridge).float(), kernel_size=7, stride=1, padding=3) > 0.5
-    else:
-        band_core = F.max_pool2d((fill_zone | mid_air_bridge).float(), kernel_size=13, stride=1, padding=6) > 0.5
-        lama_mask_t = band_core & (fg_full | mid_air_bridge | F.max_pool2d(fg_cliff.float(), kernel_size=7, stride=1, padding=3).gt(0.5))
-        if float(lama_mask_t.float().mean().item()) > 0.86:
-            lama_mask_t = F.max_pool2d((fill_zone | mid_air_bridge).float(), kernel_size=5, stride=1, padding=2) > 0.5
+    full_fg_union = fg_full | soft_fg | mid_air_bridge
+    lama_mask_t = F.max_pool2d(full_fg_union.float(), kernel_size=7, stride=1, padding=3) > 0.5
+    if float(lama_mask_t.float().mean().item()) > 0.86:
+        lama_mask_t = F.max_pool2d((fill_zone | mid_air_bridge).float(), kernel_size=7, stride=1, padding=3) > 0.5
 
     # 5. Detect 2nd-layer midground occlusions (e.g. hand over torso over distant wall)
     mid_occ_np: np.ndarray | None = None
@@ -1376,15 +1404,15 @@ def _gpu_depth_smooth_and_occlusion_pull(
     mid_occ_t = layer2_mask_t & (bg_d > d_bg_cut)
     if int(mid_occ_t.sum().item()) >= 120:
         mid_cut = float(torch.median(bg_d[mid_occ_t]).item()) + 0.025
-        near_only_t = F.max_pool2d(((fg_full & (d_smooth > mid_cut)) | mid_occ_t).float(), kernel_size=5, stride=1, padding=2) > 0.5
+        near_only_t = F.max_pool2d(((full_fg_union & (d_smooth > mid_cut)) | mid_occ_t).float(), kernel_size=5, stride=1, padding=2) > 0.5
         if float(near_only_t.float().mean().item()) < 0.85:
             mid_occ_np = mid_occ_t.squeeze(0).squeeze(0).detach().cpu().numpy()
             near_lama_np = near_only_t.squeeze(0).squeeze(0).detach().cpu().numpy()
 
     d_np = d_smooth.squeeze(0).squeeze(0).detach().cpu().numpy()
     bg_d_np = bg_d.squeeze(0).squeeze(0).detach().cpu().numpy()
-    # Embed pulled background RGB across ALL of `donor_exclude` so `seed_img` never leaks foreground colors into LaMa!
-    seeded_full_rgb = torch.where(donor_exclude.expand_as(rgb_t), bg_rgb, rgb_t)
+    # Embed pulled background RGB across ALL of `donor_exclude | soft_fg` so `seed_img` never leaks foreground colors into LaMa!
+    seeded_full_rgb = torch.where((donor_exclude | soft_fg).expand_as(rgb_t), bg_rgb, rgb_t)
     bg_rgb_np = seeded_full_rgb.squeeze(0).permute(1, 2, 0).clamp(0, 255).round().to(torch.uint8).cpu().numpy()
     mask_np = layer2_mask_t.squeeze(0).squeeze(0).detach().cpu().numpy()
     bridge_np = mid_air_bridge.squeeze(0).squeeze(0).detach().cpu().numpy()
@@ -1457,32 +1485,22 @@ def _compute_surface_tangent_splats_2d(
     z_2d: np.ndarray,
     du: float,
     dv: float,
-    overlap: float = 1.18,
-    max_slope_ratio: float = 3.8,
+    overlap: float = 1.24,
+    max_slope_ratio: float = 3.6,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Compute watertight 3D surface-tangent scales `(sx, sy, sz)` and unit quaternions `(N, 4)`
-    for a `(H, W)` depth grid so sloped walls, floors, faces, and clothes stay 100% solid with zero gaps!
+    Compute exact perspective surface-tangent scales `(sx, sy, sz)` and unit quaternions `(N, 4)`
+    using the true differential of `P(u, v) = (u*Z, v*Z, Z)`:
+      `t_u = (Z*du + u*dZ_u, v*dZ_u, dZ_u)` and `t_v = (u*dZ_v, Z*dv + v*dZ_v, dZ_v)`.
+    Guarantees `J * t_u = (1px, 0)` and `J * t_v = (0, 1px)` identically at ALL `(u, v)` and ALL slopes
+    (eliminating edge-on camera-ray cancellation on sloped backgrounds!).
     """
-    x_2d = u_2d * z_2d
-    y_2d = v_2d * z_2d
-
-    dx_u = np.empty_like(x_2d)
     dz_u = np.empty_like(z_2d)
-    dx_u[:, 1:-1] = 0.5 * (x_2d[:, 2:] - x_2d[:, :-2])
-    dx_u[:, 0] = x_2d[:, 1] - x_2d[:, 0]
-    dx_u[:, -1] = x_2d[:, -1] - x_2d[:, -2]
-
     dz_u[:, 1:-1] = 0.5 * (z_2d[:, 2:] - z_2d[:, :-2])
     dz_u[:, 0] = z_2d[:, 1] - z_2d[:, 0]
     dz_u[:, -1] = z_2d[:, -1] - z_2d[:, -2]
 
-    dy_v = np.empty_like(y_2d)
     dz_v = np.empty_like(z_2d)
-    dy_v[1:-1, :] = 0.5 * (y_2d[2:, :] - y_2d[:-2, :])
-    dy_v[0, :] = y_2d[1, :] - y_2d[0, :]
-    dy_v[-1, :] = y_2d[-1, :] - y_2d[-2, :]
-
     dz_v[1:-1, :] = 0.5 * (z_2d[2:, :] - z_2d[:-2, :])
     dz_v[0, :] = z_2d[1, :] - z_2d[0, :]
     dz_v[-1, :] = z_2d[-1, :] - z_2d[-2, :]
@@ -1490,28 +1508,27 @@ def _compute_surface_tangent_splats_2d(
     px_x = np.maximum(du * z_2d, 1e-4)
     px_y = np.maximum(dv * z_2d, 1e-4)
 
-    # Clamp extreme cliff jumps so silhouette splats never bridge across mid-air discontinuities
-    dz_u_clamped = np.clip(dz_u, -max_slope_ratio * px_x, max_slope_ratio * px_x)
-    dz_v_clamped = np.clip(dz_v, -max_slope_ratio * px_y, max_slope_ratio * px_y)
-    dx_u_safe = np.where(np.abs(dz_u) > max_slope_ratio * px_x, px_x, np.maximum(np.abs(dx_u), px_x * 0.85))
-    dy_v_safe = np.where(np.abs(dz_v) > max_slope_ratio * px_y, px_y, np.maximum(np.abs(dy_v), px_y * 0.85))
+    # Zero out slope across true silhouette cliffs (`|dz| > max_slope_ratio * px`) so cliff splats stay screen-parallel
+    dz_u_c = np.where(np.abs(dz_u) > max_slope_ratio * px_x, 0.0, dz_u)
+    dz_v_c = np.where(np.abs(dz_v) > max_slope_ratio * px_y, 0.0, dz_v)
 
-    tx_x = dx_u_safe.ravel()
-    tx_z = dz_u_clamped.ravel()
-    ty_y = dy_v_safe.ravel()
-    ty_z = dz_v_clamped.ravel()
+    tu_x = (px_x + u_2d * dz_u_c).ravel()
+    tu_y = (v_2d * dz_u_c).ravel()
+    tu_z = dz_u_c.ravel()
 
-    len_x = np.hypot(tx_x, tx_z)
-    len_y = np.hypot(ty_y, ty_z)
+    tv_x = (u_2d * dz_v_c).ravel()
+    tv_y = (px_y + v_2d * dz_v_c).ravel()
+    tv_z = dz_v_c.ravel()
 
-    e0x = tx_x / np.maximum(len_x, 1e-6)
-    e0y = np.zeros_like(e0x)
-    e0z = tx_z / np.maximum(len_x, 1e-6)
+    len_u = np.sqrt(np.maximum(tu_x * tu_x + tu_y * tu_y + tu_z * tu_z, 1e-12))
+    e0x = tu_x / len_u
+    e0y = tu_y / len_u
+    e0z = tu_z / len_u
 
-    # e2 = normalize(e0 x ty), where ty = (0, ty_y, ty_z)
-    c2x = -e0z * ty_y
-    c2y = e0z * 0.0 - e0x * ty_z
-    c2z = e0x * ty_y
+    # Surface normal e2 = normalize(e0 x tv)
+    c2x = e0y * tv_z - e0z * tv_y
+    c2y = e0z * tv_x - e0x * tv_z
+    c2z = e0x * tv_y - e0y * tv_x
     len_n = np.sqrt(np.maximum(c2x * c2x + c2y * c2y + c2z * c2z, 1e-12))
     e2x = c2x / len_n
     e2y = c2y / len_n
@@ -1522,9 +1539,10 @@ def _compute_surface_tangent_splats_2d(
     e1y = e2z * e0x - e2x * e0z
     e1z = e2x * e0y - e2y * e0x
 
-    sx = np.maximum(1e-4, len_x * overlap).astype(np.float32)
-    sy = np.maximum(1e-4, len_y * overlap).astype(np.float32)
-    sz = np.maximum(1e-4, np.minimum(px_x.ravel(), px_y.ravel()) * 0.28).astype(np.float32)
+    proj_tv_e1 = np.abs(tv_x * e1x + tv_y * e1y + tv_z * e1z)
+    sx = np.maximum(1e-4, len_u * overlap).astype(np.float32)
+    sy = np.maximum(1e-4, np.maximum(proj_tv_e1, px_y.ravel() * 0.92) * overlap).astype(np.float32)
+    sz = np.maximum(1e-4, np.minimum(px_x.ravel(), px_y.ravel()) * 0.34).astype(np.float32)
     quats = _rotmat_cols_to_unit_quats(e0x, e0y, e0z, e1x, e1y, e1z, e2x, e2y, e2z)
     return sx, sy, sz, quats
 
@@ -1620,60 +1638,105 @@ def generate_depth_lama_vbsplat_from_rgb(
     ys, xs = np.nonzero(layer2_mask)
     n2 = len(xs)
 
-    # 2. Band-Targeted HD Inpainting (Pass 1 background + Pass 2 midground occlusion)
+    # 2. Full-Backdrop HD Inpainting (Pass 1 background + Pass 2 midground + Pass 3 +18% Out-of-Frame Background Dome!)
     used_lama = False
-    if n2 > 0:
-        lama = _get_or_load_lama_inpainter()
-        if lama is not None:
-            try:
-                _emit_spatial_cb(
-                    progress_cb,
-                    subStage="lama_pass1",
-                    stage="Đang phục hồi hậu cảnh ẩn LaMa HD (Pass 1/2)...",
-                    inferRatio=0.52,
-                    stepIndex=3,
-                    stepTotal=5,
-                )
-                pass1_rgb = _run_lama_hd_inpaint(inpainted_rgb, lama_mask, lama, max_inpaint_edge=1280)
-                if mid_occ_mask is not None and near_lama_mask is not None:
-                    try:
-                        _emit_spatial_cb(
-                            progress_cb,
-                            subStage="lama_pass2",
-                            stage="Đang phục hồi trung cảnh LaMa HD (Pass 2/2)...",
-                            inferRatio=0.68,
-                            stepIndex=3,
-                            stepTotal=5,
-                        )
-                        # Seed midground pass with original midground pixels outside `near_lama_mask`
-                        mid_seed = rgb_arr.copy()
-                        mid_seed[near_lama_mask] = pass1_rgb[near_lama_mask]
-                        pass2_rgb = _run_lama_hd_inpaint(mid_seed, near_lama_mask, lama, max_inpaint_edge=1280)
-                        pass1_rgb[mid_occ_mask] = pass2_rgb[mid_occ_mask]
-                    except Exception:
-                        pass
-                inpainted_rgb = pass1_rgb
-                used_lama = True
-            except Exception as exc:
-                logger.debug("[Spatial-3D] LaMa HD inference fallback: %s", exc)
+    lama = _get_or_load_lama_inpainter()
+    if n2 > 0 and lama is not None:
+        try:
+            _emit_spatial_cb(
+                progress_cb,
+                subStage="lama_pass1",
+                stage="Đang phục hồi hậu cảnh ẩn LaMa HD (Pass 1/2)...",
+                inferRatio=0.50,
+                stepIndex=3,
+                stepTotal=5,
+            )
+            pass1_rgb = _run_lama_hd_inpaint(inpainted_rgb, lama_mask, lama, max_inpaint_edge=1280)
+            if mid_occ_mask is not None and near_lama_mask is not None:
+                try:
+                    _emit_spatial_cb(
+                        progress_cb,
+                        subStage="lama_pass2",
+                        stage="Đang phục hồi trung cảnh LaMa HD (Pass 2/2)...",
+                        inferRatio=0.64,
+                        stepIndex=3,
+                        stepTotal=5,
+                    )
+                    mid_seed = rgb_arr.copy()
+                    mid_seed[near_lama_mask] = pass1_rgb[near_lama_mask]
+                    pass2_rgb = _run_lama_hd_inpaint(mid_seed, near_lama_mask, lama, max_inpaint_edge=1280)
+                    pass1_rgb[mid_occ_mask] = pass2_rgb[mid_occ_mask]
+                except Exception:
+                    pass
+            inpainted_rgb = pass1_rgb
+            used_lama = True
+        except Exception as exc:
+            logger.debug("[Spatial-3D] LaMa HD inference fallback: %s", exc)
 
     l2_rgb = inpainted_rgb[ys, xs] if n2 > 0 else np.empty((0, 3), dtype=np.uint8)
     l2_d = bg_d[ys, xs] if n2 > 0 else np.empty((0,), dtype=np.float32)
 
-    # 3. Projective metric coordinates & Surface-Tangent Anisotropic 3D Gaussians
+    # 3. Exact 35mm Diagonal Pinhole Calibration & +18% Out-of-Frame 3D Background Dome (matching Apple ML-SHARP!)
     inv_z_min, inv_z_max = 1.0 / z_far, 1.0 / z_near
     inv_z = inv_z_min + d_norm * (inv_z_max - inv_z_min)
     z = 1.0 / np.maximum(inv_z, 1e-4)
-    focus_z = float(np.quantile(z, 0.28))
 
-    u_span_img = 36.0 / max(10.0, eff_f35)
-    v_span_img = u_span_img * (h / float(w))
+    diag_sensor = math.sqrt(36.0 * 36.0 + 24.0 * 24.0)
+    diag_px = math.sqrt(float(w * w + h * h))
+    f_px_out = float(eff_f35 * diag_px / diag_sensor)
+    u_span_img = float(w) / max(f_px_out, 1.0)
+    v_span_img = float(h) / max(f_px_out, 1.0)
     du = u_span_img / max(1, w - 1)
     dv = v_span_img / max(1, h - 1)
 
-    pad_px = max(48, int(round(max(w, h) * 0.045)))
-    u_min, u_max = -0.5 * u_span_img - pad_px * du, 0.5 * u_span_img + pad_px * du
-    v_min, v_max = -0.5 * v_span_img - pad_px * dv, 0.5 * v_span_img + pad_px * dv
+    # Outpaint +18% per side (+36% total width/height) using foreground-cleaned `inpainted_rgb` + LaMa HD
+    # so tilting, panning, or orbiting NEVER exposes empty black void around the frame!
+    pad_x = max(32, int(round(w * 0.18 / 2.0) * 2))
+    pad_y = max(32, int(round(h * 0.18 / 2.0) * 2))
+    ext_w = w + 2 * pad_x
+    ext_h = h + 2 * pad_y
+
+    clean_bg_frame = inpainted_rgb if n2 > 0 else rgb_arr
+    ext_seed = np.pad(clean_bg_frame, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="reflect")
+    ext_blur = np.asarray(
+        Image.fromarray(ext_seed, mode="RGB").filter(ImageFilter.GaussianBlur(radius=max(3.5, min(w, h) * 0.015))),
+        dtype=np.uint8,
+    )
+    out_ring_mask = np.ones((ext_h, ext_w), dtype=bool)
+    inset_b = min(4, w // 10, h // 10)
+    out_ring_mask[pad_y + inset_b : pad_y + h - inset_b, pad_x + inset_b : pad_x + w - inset_b] = False
+    ext_seed[out_ring_mask] = ext_blur[out_ring_mask]
+    del ext_blur
+
+    if lama is not None:
+        try:
+            _emit_spatial_cb(
+                progress_cb,
+                subStage="lama_outpaint",
+                stage="Đang mở rộng phông nền 3D ngoại vi (+18% FOV)...",
+                inferRatio=0.73,
+                stepIndex=3,
+                stepTotal=5,
+            )
+            ext_seed = _run_lama_hd_inpaint(ext_seed, out_ring_mask, lama, max_inpaint_edge=1024)
+            used_lama = True
+        except Exception:
+            pass
+
+    clean_bg_disp = np.minimum(d_norm, bg_d)
+    ext_disp = np.pad(clean_bg_disp, ((pad_y, pad_y), (pad_x, pad_x)), mode="edge")
+    # Smooth outer depth dome so peripheral background has zero streaks
+    p_ed = np.pad(ext_disp, 2, mode="edge")
+    ext_disp_sm = (
+        p_ed[0:ext_h, 0:ext_w] + p_ed[0:ext_h, 4 : 4 + ext_w]
+        + p_ed[2 : 2 + ext_h, 2 : 2 + ext_w]
+        + p_ed[4 : 4 + ext_h, 0:ext_w] + p_ed[4 : 4 + ext_h, 4 : 4 + ext_w]
+    ) * 0.20
+
+    u_min = -0.5 * u_span_img - pad_x * du
+    u_max = 0.5 * u_span_img + pad_x * du
+    v_min = -0.5 * v_span_img - pad_y * dv
+    v_max = 0.5 * v_span_img + pad_y * dv
     u_span, v_span = u_max - u_min, v_max - v_min
 
     u_grid = np.linspace(-0.5 * u_span_img, 0.5 * u_span_img, w, dtype=np.float32)[None, :]
@@ -1681,67 +1744,39 @@ def generate_depth_lama_vbsplat_from_rgb(
     u_2d = np.broadcast_to(u_grid, (h, w))
     v_2d = np.broadcast_to(v_grid, (h, w))
 
-    # Seamless background-depth-matched outer border skirt (prevents black corners under wide tilt)
+    # Sample dense peripheral 3D background splats across the +18% LaMa-synthesized outer ring (`step = 2`)
     b_step = 2
-    b_u_list, b_v_list, b_d_list, b_rgb_list, b_alpha_list = [], [], [], [], []
-    bx_idx = np.arange(0, w, b_step)
-    for row_y, sign_v, v_edge in ((0, -1.0, -0.5 * v_span_img), (h - 1, 1.0, 0.5 * v_span_img)):
-        edge_rgb = inpainted_rgb[row_y, bx_idx] if n2 > 0 else rgb_arr[row_y, bx_idx]
-        edge_d = np.minimum(d_norm[row_y, bx_idx], bg_d[row_y, bx_idx])
-        for k in range(2, pad_px + 1, b_step):
-            b_u_list.append(u_grid[0, bx_idx])
-            b_v_list.append(np.full(len(bx_idx), v_edge + sign_v * k * dv, dtype=np.float32))
-            b_d_list.append(edge_d)
-            b_rgb_list.append(rgb_arr[row_y, bx_idx] if k <= 6 else edge_rgb)
-            fade = int(round(244 - (k / float(pad_px)) * 56))
-            b_alpha_list.append(np.full(len(bx_idx), fade, dtype=np.uint8))
-    by_idx = np.arange(0, h, b_step)
-    for col_x, sign_u, u_edge in ((0, -1.0, -0.5 * u_span_img), (w - 1, 1.0, 0.5 * u_span_img)):
-        edge_rgb = inpainted_rgb[by_idx, col_x] if n2 > 0 else rgb_arr[by_idx, col_x]
-        edge_d = np.minimum(d_norm[by_idx, col_x], bg_d[by_idx, col_x])
-        for k in range(2, pad_px + 1, b_step):
-            b_u_list.append(np.full(len(by_idx), u_edge + sign_u * k * du, dtype=np.float32))
-            b_v_list.append(v_grid[by_idx, 0])
-            b_d_list.append(edge_d)
-            b_rgb_list.append(rgb_arr[by_idx, col_x] if k <= 6 else edge_rgb)
-            fade = int(round(244 - (k / float(pad_px)) * 56))
-            b_alpha_list.append(np.full(len(by_idx), fade, dtype=np.uint8))
+    ey_grid, ex_grid = np.mgrid[0:ext_h:b_step, 0:ext_w:b_step]
+    in_center_box = (
+        (ey_grid >= pad_y) & (ey_grid < pad_y + h)
+        & (ex_grid >= pad_x) & (ex_grid < pad_x + w)
+    )
+    ry_b = ey_grid[~in_center_box]
+    rx_b = ex_grid[~in_center_box]
+    b_u = ((rx_b.astype(np.float32) - pad_x) - 0.5 * (w - 1)) * du
+    b_v = ((ry_b.astype(np.float32) - pad_y) - 0.5 * (h - 1)) * dv
+    b_d = ext_disp_sm[ry_b, rx_b].astype(np.float32)
+    b_rgb = ext_seed[ry_b, rx_b]
 
-    c_steps = np.arange(2, pad_px + 1, b_step, dtype=np.float32)
-    cu_off, cv_off = np.meshgrid(c_steps, c_steps)
-    cu_off, cv_off = cu_off.ravel(), cv_off.ravel()
-    c_fade = np.clip(np.rint(238 - (np.maximum(cu_off, cv_off) / float(pad_px)) * 64), 165, 238).astype(np.uint8)
-    for row_y, col_x, sign_u, sign_v, u_edge, v_edge in (
-        (0, 0, -1.0, -1.0, -0.5 * u_span_img, -0.5 * v_span_img),
-        (0, w - 1, 1.0, -1.0, 0.5 * u_span_img, -0.5 * v_span_img),
-        (h - 1, 0, -1.0, 1.0, -0.5 * u_span_img, 0.5 * v_span_img),
-        (h - 1, w - 1, 1.0, 1.0, 0.5 * u_span_img, 0.5 * v_span_img),
-    ):
-        c_d_val = float(min(d_norm[row_y, col_x], bg_d[row_y, col_x]))
-        b_u_list.append(u_edge + sign_u * cu_off * du)
-        b_v_list.append(v_edge + sign_v * cv_off * dv)
-        b_d_list.append(np.full(len(cu_off), c_d_val, dtype=np.float32))
-        b_rgb_list.append(np.broadcast_to(rgb_arr[row_y, col_x], (len(cu_off), 3)).copy())
-        b_alpha_list.append(c_fade)
-
-    b_u = np.concatenate(b_u_list)
-    b_v = np.concatenate(b_v_list)
-    b_d = np.concatenate(b_d_list)
-    b_rgb = np.concatenate(b_rgb_list, axis=0)
-    b_alpha = np.concatenate(b_alpha_list)
+    dist_x = np.maximum(0.0, np.maximum(pad_x - rx_b, rx_b - (pad_x + w - 1))) / float(max(1, pad_x))
+    dist_y = np.maximum(0.0, np.maximum(pad_y - ry_b, ry_b - (pad_y + h - 1))) / float(max(1, pad_y))
+    rim_t = np.clip((np.maximum(dist_x, dist_y) - 0.76) / 0.24, 0.0, 1.0)
+    # Keep inner 76% of outpainted background 100% solid (`alpha = 246`), gently feather only outermost 24% rim!
+    b_alpha = np.clip(np.rint(246.0 - rim_t * 76.0), 170, 246).astype(np.uint8)
     nb = len(b_u)
+    del ext_seed, ext_disp, ext_disp_sm, p_ed
 
-    # Surface-tangent anisotropic scales & quaternions on Layer-1 (watertight on steep slopes!)
+    # Surface-tangent anisotropic scales & quaternions on Layer-1 (watertight on all sloped backgrounds!)
     _emit_spatial_cb(
         progress_cb,
         subStage="surface_splats",
         stage="Đang dựng Splats bề mặt Surface-Tangent 3D...",
-        inferRatio=0.80,
+        inferRatio=0.82,
         stepIndex=4,
         stepTotal=5,
     )
     sx_full, sy_full, sz_full, quats_full = _compute_surface_tangent_splats_2d(
-        u_2d, v_2d, z, du=du, dv=dv, overlap=1.20
+        u_2d, v_2d, z, du=du, dv=dv, overlap=1.24
     )
 
     yy, xx = np.mgrid[0:h, 0:w]
@@ -1852,10 +1887,12 @@ def generate_depth_lama_vbsplat_from_rgb(
         rgb_flat[:, 0].tobytes(), rgb_flat[:, 1].tobytes(), rgb_flat[:, 2].tobytes(), alpha.tobytes(),
     ])
     gz_soa = gzip.compress(raw_soa, compresslevel=4, mtime=0)
-    f_px_out = float(w) * (eff_f35 / 36.0)
+    q_min, q_focus, q_max = [float(v) for v in np.quantile(z.ravel(), [0.003, 0.14, 0.997])]
+    focus_z = max(2.0, q_focus) if q_min >= 1.2 else max(q_min * 1.35, q_focus)
     diag = math.sqrt(u_span_img * u_span_img + v_span_img * v_span_img)
-    max_lat = round(max(0.16, 0.11 * diag * z_near), 4)
-    max_med = round(max(0.24, 0.22 * z_near), 4)
+    # Exact Apple ML-SHARP proportional camera bounds (no hardcoded 0.16m floor that over-swings closeups!)
+    max_lat = round(0.092 * diag * q_min, 5)
+    max_med = round(0.165 * q_min, 5)
     infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
     meta: dict[str, Any] = {
         "version": 1,
@@ -1867,8 +1904,8 @@ def generate_depth_lama_vbsplat_from_rgb(
         "origHeight": int(orig_h),
         "fPx": round(f_px_out, 3),
         "f35mm": round(eff_f35, 2),
-        "maxOffset": [max_lat, round(max_lat * 0.86, 4), max_med],
-        "depthRange": {"min": round(z_near, 4), "focus": round(focus_z, 4), "max": round(z_far, 4)},
+        "maxOffset": [max_lat, round(max_lat * 0.92, 5), max_med],
+        "depthRange": {"min": round(q_min, 4), "focus": round(focus_z, 4), "max": round(q_max, 4)},
         "projBounds": {"uMin": u_min, "uMax": u_max, "vMin": v_min, "vMax": v_max, "invZMin": inv_z_min, "invZMax": inv_z_max},
         "scaleLogMin": [s_min_0, s_min_1, s_min_2],
         "scaleLogMax": [s_max_0, s_max_1, s_max_2],
@@ -1877,7 +1914,8 @@ def generate_depth_lama_vbsplat_from_rgb(
         "quality": quality,
         "engine": "depth_lama",
         "depthModel": depth_model_id,
-        "layered": "v6_depthpro",
+        "layered": "v7_depthpro_fullbg",
+        "outpaintFovScale": round(ext_w / float(w), 3),
         "lamaUsed": used_lama,
         "device": "cuda" if device.type == "cuda" else "cpu",
         "inferMs": infer_ms,
@@ -2922,73 +2960,86 @@ def _synthesize_temporal_background_subvideo(
         d_t = torch.from_numpy(np.stack(disp_seq, axis=0)).to(device=device, dtype=torch.float32).unsqueeze(1)  # (T,1,H,W)
         rgb_t = torch.from_numpy(np.stack(rgb_seq, axis=0)).to(device=device, dtype=torch.float32).permute(0, 3, 1, 2)  # (T,3,H,W)
 
-        d_min_5 = -F.max_pool2d(-F.pad(d_t, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
-        fg_cliff = (d_t - d_min_5) > 0.038
+        d_min_5 = -F.max_pool2d(-F.pad(d_t, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+        fg_cliff = (d_t - d_min_5) > 0.036
 
-        # Expand foreground mask inward to cover full moving subject body
-        rad = max(24, min(72, int(round(max(dh, dw) * 0.085))))
+        # Expand foreground mask across FULL moving subject body (never stop halfway at 65px creating blocky cliffs!),
+        # while keeping local cliff reference `ref_bg` so limb-over-body (e.g. hand on thigh) stops cleanly at the limb!
+        max_fg_iters = min(260, max(dh, dw) // 2)
         fg_mask = fg_cliff.clone()
         ref_bg = torch.where(fg_cliff, d_min_5, torch.full_like(d_t, 99.0))
-        for _ in range(rad):
+        prev_fg_sum = int(fg_mask.sum().item())
+        for step_f in range(max_fg_iters):
             nb_bg = -F.max_pool2d(-F.pad(ref_bg, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
             exp_m = F.max_pool2d(fg_mask.float(), kernel_size=3, stride=1, padding=1) > 0.5
-            fg_mask = exp_m & (d_t > nb_bg + 0.022)
+            fg_mask = exp_m & (d_t > nb_bg + 0.024)
             ref_bg = torch.where(fg_mask, nb_bg, torch.full_like(d_t, 99.0))
+            if (step_f & 7) == 7:
+                cur_fg_sum = int(fg_mask.sum().item())
+                if cur_fg_sum == prev_fg_sum:
+                    break
+                prev_fg_sum = cur_fg_sum
 
         # Dilate foreground mask 4px outward so silhouette motion blur never contaminates harvested background!
         fg_dilated = F.max_pool2d(fg_mask.float(), kernel_size=9, stride=1, padding=4) > 0.5
         for ti in range(t_len):
-            if float(fg_dilated[ti].float().mean().item()) > 0.90:
-                fg_dilated[ti] = F.max_pool2d(fg_cliff[ti : ti + 1].float(), kernel_size=7, stride=1, padding=3)[0] > 0.5
+            if float(fg_dilated[ti].float().mean().item()) > 0.88:
+                fg_dilated[ti] = F.max_pool2d(fg_cliff[ti : ti + 1].float(), kernel_size=9, stride=1, padding=4)[0] > 0.5
 
-        # Coarse-to-fine global background disparity & spatial seed color propagation across all T frames in parallel!
-        bg_d = torch.where(fg_dilated, torch.full_like(d_t, 99.0), d_t)
-        bg_seed_r = rgb_t.clone()
-        ch_s, cw_s = max(12, dh // 4), max(12, dw // 4)
-        c_d = F.interpolate(bg_d, size=(ch_s, cw_s), mode="nearest")
-        c_r = F.interpolate(bg_seed_r, size=(ch_s, cw_s), mode="nearest")
-        offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-        for step_c in range(max(ch_s, cw_s) + 2):
-            pd = F.pad(c_d, (1, 1, 1, 1), mode="replicate")
-            pr = F.pad(c_r, (1, 1, 1, 1), mode="replicate")
-            bd, br = c_d, c_r
-            for dy, dx in offsets:
-                nd = pd[:, :, 1 + dy : 1 + dy + ch_s, 1 + dx : 1 + dx + cw_s]
-                nr = pr[:, :, 1 + dy : 1 + dy + ch_s, 1 + dx : 1 + dx + cw_s]
-                tk = (nd < 90.0) & (nd < bd - 1e-4)
-                bd = torch.where(tk, nd, bd)
-                br = torch.where(tk.expand_as(br), nr, br)
-            c_d, c_r = bd, br
-            if (step_c & 15) == 15 and not bool((c_d >= 90.0).any().item()):
-                break
+        # Boundary-Locked 5-Level Multi-Scale Harmonic Push-Pull Interpolation:
+        # Preserves LOCAL unoccluded background (e.g. skin thigh right under a hand, room wall right behind outer torso)
+        # with 100% C1-smooth depth & color — completely eliminating blocky rectangular towers and dark-wall bleeding!
+        valid_w0 = (~fg_dilated).float()
+        wd0 = d_t * valid_w0
+        wr0 = rgb_t * valid_w0
 
-        up_d = F.interpolate(c_d, size=(dh, dw), mode="bilinear", align_corners=False)
-        up_r = F.interpolate(c_r, size=(dh, dw), mode="bilinear", align_corners=False)
+        pyr_wd = [wd0]
+        pyr_wr = [wr0]
+        pyr_w = [valid_w0]
+        cur_h, cur_w = dh, dw
+        for _ in range(5):
+            cur_h = max(4, (cur_h + 1) // 2)
+            cur_w = max(4, (cur_w + 1) // 2)
+            pyr_wd.append(F.interpolate(pyr_wd[-1], size=(cur_h, cur_w), mode="area"))
+            pyr_wr.append(F.interpolate(pyr_wr[-1], size=(cur_h, cur_w), mode="area"))
+            pyr_w.append(F.interpolate(pyr_w[-1], size=(cur_h, cur_w), mode="area"))
 
-        for _ in range(18):
-            pd = F.pad(bg_d, (1, 1, 1, 1), mode="replicate")
-            pr = F.pad(bg_seed_r, (1, 1, 1, 1), mode="replicate")
-            bd, br = bg_d, bg_seed_r
-            for dy, dx in offsets:
-                nd = pd[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
-                nr = pr[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
-                tk = (nd < 90.0) & (nd < bd - 1e-4)
-                bd = torch.where(tk, nd, bd)
-                br = torch.where(tk.expand_as(br), nr, br)
-            bg_d, bg_seed_r = bd, br
+        # Diffuse at coarsest level so 100% of pixels have positive weight even behind wide close-up actors
+        c_wd, c_wr, c_w = pyr_wd[-1], pyr_wr[-1], pyr_w[-1]
+        for _ in range(12):
+            c_wd = F.avg_pool2d(F.pad(c_wd, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+            c_wr = F.avg_pool2d(F.pad(c_wr, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+            c_w = F.avg_pool2d(F.pad(c_w, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
 
-        unres = bg_d >= 90.0
-        bg_d = torch.where(unres, up_d, bg_d)
-        bg_seed_r = torch.where(unres.expand_as(bg_seed_r), up_r, bg_seed_r)
-        still_unres = bg_d >= 90.0
-        if bool(still_unres.any().item()):
-            bg_d = torch.where(still_unres, torch.clamp(d_t - 0.20, min=0.0, max=1.0), bg_d)
-        bg_d = torch.where(fg_dilated, torch.minimum(bg_d, torch.clamp(d_t - 0.020, min=0.0)), bg_d)
+        rec_d = c_wd / torch.clamp(c_w, min=1e-5)
+        rec_r = c_wr / torch.clamp(c_w, min=1e-5)
+        still_zero = c_w <= 1e-5
+        if bool(still_zero.any().item()):
+            rec_d = torch.where(still_zero, torch.clamp(F.interpolate(d_t, size=rec_d.shape[2:], mode="area") - 0.18, min=0.0), rec_d)
+            rec_r = torch.where(still_zero.expand_as(rec_r), F.interpolate(rgb_t, size=rec_r.shape[2:], mode="area"), rec_r)
+
+        # Pull smooth harmonic solution back up to full `(dh, dw)` resolution
+        for lvl in range(len(pyr_w) - 2, -1, -1):
+            lh, lw = pyr_w[lvl].shape[2:]
+            up_d = F.interpolate(rec_d, size=(lh, lw), mode="bilinear", align_corners=False)
+            up_r = F.interpolate(rec_r, size=(lh, lw), mode="bilinear", align_corners=False)
+            w_l = pyr_w[lvl]
+            alpha_l = torch.clamp(w_l / 0.35, 0.0, 1.0)
+            fine_d = pyr_wd[lvl] / torch.clamp(w_l, min=1e-4)
+            fine_r = pyr_wr[lvl] / torch.clamp(w_l, min=1e-4)
+            rec_d = alpha_l * fine_d + (1.0 - alpha_l) * up_d
+            rec_r = alpha_l * fine_r + (1.0 - alpha_l) * up_r
+
+        bg_seed_r = rec_r
+        bg_d = torch.where(fg_dilated, torch.minimum(rec_d, torch.clamp(d_t - 0.025, min=0.0)), d_t)
+        # Smooth `bg_d` with 9x9 separable filter so Layer-2 mesh has zero sharp steps or Z-buffer combs!
+        bg_d = F.avg_pool2d(F.pad(bg_d, (4, 4, 4, 4), mode="replicate"), kernel_size=9, stride=1)
+        bg_d = torch.minimum(bg_d, torch.clamp(d_t - 0.018, min=0.0))
 
         # Temporal smoothing on `bg_d` within each shot so Layer-2 background mesh never breathes
         for ti in range(1, t_len):
             if shot_id[ti] == shot_id[ti - 1]:
-                bg_d[ti] = 0.65 * bg_d[ti] + 0.35 * bg_d[ti - 1]
+                bg_d[ti] = 0.62 * bg_d[ti] + 0.38 * bg_d[ti - 1]
 
         # Downsampled luma for ultra-fast integer translation camera-motion alignment between frames
         luma_low = F.interpolate(

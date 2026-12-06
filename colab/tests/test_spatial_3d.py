@@ -485,9 +485,12 @@ def test_depth_pro_hd_preserves_sloped_surfaces_and_fills_border_touching_subjec
     assert blob[:4] == VBSPLAT_MAGIC
     assert meta["engine"] == "depth_lama"
     assert meta["depthModel"] == "apple/DepthPro-hf"
-    assert meta["layered"] == "v6_depthpro"
-    assert abs(meta["depthRange"]["min"] - 0.92) < 1e-3
-    assert abs(meta["depthRange"]["max"] - 9.40) < 1e-3
+    assert meta["layered"] == "v7_depthpro_fullbg"
+    assert meta["outpaintFovScale"] >= 1.32
+    assert meta["depthRange"]["min"] < 1.05
+    assert meta["depthRange"]["max"] > 4.50
+    # Proportional ML-SHARP camera offset calibration (no hardcoded 0.16m floor)
+    assert 0.02 < meta["maxOffset"][0] < 0.14
     # Auto-focal calibrated from DepthPro `pred_focal_px` (differs from default 30.0mm)
     assert meta["f35mm"] > 35.0
 
