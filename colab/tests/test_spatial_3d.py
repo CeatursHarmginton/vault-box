@@ -438,135 +438,77 @@ def test_spatial_3d_formats_seconds_and_retries_transient_upload_error(tmp_path:
     assert "-> VAULTDATA/" not in done_lines[0]
 
 
-def test_depth_pro_hd_preserves_sloped_surfaces_and_fills_border_touching_subjects() -> None:
-    from types import SimpleNamespace
+def test_ml_sharp_native_max_preset_preserves_all_valid_gaussians_unpruned() -> None:
     from colab.src.ai_spatial_sharp import (
+        QUALITY_PRESETS,
         _numpy_depth_smooth_and_occlusion_pull,
-        generate_depth_lama_vbsplat_from_rgb,
     )
 
+    assert "native_max" in QUALITY_PRESETS
+    assert QUALITY_PRESETS["native_max"]["max_splats"] >= 2_500_000
+    assert QUALITY_PRESETS["native_max"]["min_opacity"] <= 0.0005
+
+    # Generate 18,000 valid synthetic Gaussians with opacities in [0.002 .. 1.0]
+    g = _make_synthetic_gaussians(18_000)
+    g["opacities"] = np.linspace(0.002, 0.99, 18_000, dtype=np.float32)
+
+    blob_max, meta_max = pack_vbsplat_bytes(
+        **g,
+        width=2048,
+        height=1536,
+        f_px=1800.0,
+        f_35mm=35.0,
+        quality="native_max",
+    )
+    assert blob_max[:4] == VBSPLAT_MAGIC
+    assert meta_max["quality"] == "native_max"
+    assert meta_max["numSplats"] == 18_000
+
+    # Alias "max" also maps cleanly to "native_max"
+    _, meta_alias = pack_vbsplat_bytes(
+        **g,
+        width=2048,
+        height=1536,
+        f_px=1800.0,
+        f_35mm=35.0,
+        quality="max",
+    )
+    assert meta_alias["quality"] == "native_max"
+    assert meta_alias["numSplats"] == 18_000
+
+    # Shared NumPy occlusion-pull helper used by Video LDV fallback resolves 100% finite background depth
     w, h = 160, 120
     rgb = np.zeros((h, w, 3), dtype=np.uint8)
-    rgb[:, :] = (40, 120, 210)  # Blue background visible only on right strip
-    # Wide foreground subject touching TOP, BOTTOM, and LEFT borders (0:120, 0:115)
+    rgb[:, :] = (40, 120, 210)
     rgb[:, :115] = (220, 95, 70)
-
-    # Steep continuous sloped disparity on right half + foreground plateau touching 3 borders on left
     xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
-    sloped_bg = np.broadcast_to(0.10 + 0.35 * (1.0 - xx), (h, w)).copy()
-    disp = sloped_bg.copy()
-    disp[:, :115] = 0.88  # Sharp foreground plateau touching 3 borders
-
-    d_smooth, bg_d, seeded_rgb, l2_mask, mid_air_bridge, _, _, _ = _numpy_depth_smooth_and_occlusion_pull(
-        rgb, disp, radius_px=48
-    )
-    # 1. Global 4x pyramid pull MUST resolve 100% of pixels (`bg_d < 1.01` everywhere, zero `99.0` voids!)
+    disp = np.broadcast_to(0.10 + 0.35 * (1.0 - xx), (h, w)).copy()
+    disp[:, :115] = 0.88
+    _, bg_d, seeded_rgb, l2_mask, mid_air_bridge, _, _, _ = _numpy_depth_smooth_and_occlusion_pull(rgb, disp, radius_px=48)
     assert float(np.max(bg_d)) <= 1.0
     assert int(np.sum(l2_mask)) > 500
-    # Seeded background inside foreground zone must pull blue background color (B > R), not foreground red!
     assert float(seeded_rgb[60, 90, 2]) > float(seeded_rgb[60, 90, 0])
-    # Continuous sloped background region (x: 125..155) must have ZERO mid-air bridge deletions!
     assert int(np.sum(mid_air_bridge[:, 125:155])) == 0
 
-    def _fake_metric_predict(pil_im: Image.Image, **kwargs: Any):
-        pw, ph = pil_im.size
-        d_resized = np.asarray(
-            Image.fromarray((disp * 255.0).astype(np.uint8), mode="L").resize((pw, ph), Image.Resampling.BILINEAR),
-            dtype=np.float32,
-        ) / 255.0
-        return d_resized[None, None, :, :], 0.92, 9.40, float(pw) * 1.15, "apple/DepthPro-hf", SimpleNamespace(type="cuda")
 
-    with (
-        patch("colab.src.ai_spatial_sharp._predict_metric_depth_and_disparity", side_effect=_fake_metric_predict),
-        patch("colab.src.ai_spatial_sharp._get_or_load_lama_inpainter", return_value=None),
-    ):
-        blob, meta = generate_depth_lama_vbsplat_from_rgb(rgb, f_px=140.0, f_35mm=30.0, quality="compact")
+def test_da3_headless_runtime_env_and_optional_export_stubs() -> None:
+    import os
+    import sys
+    from colab.src.ai_spatial_sharp import _Da3OptionalExportStub, _prepare_headless_da3_runtime_env
 
-    assert blob[:4] == VBSPLAT_MAGIC
-    assert meta["engine"] == "depth_lama"
-    assert meta["depthModel"] == "apple/DepthPro-hf"
-    assert meta["layered"] == "v7_depthpro_fullbg"
-    assert meta["outpaintFovScale"] >= 1.32
-    assert meta["depthRange"]["min"] < 1.05
-    assert meta["depthRange"]["max"] > 4.50
-    # Proportional ML-SHARP camera offset calibration (no hardcoded 0.16m floor)
-    assert 0.02 < meta["maxOffset"][0] < 0.14
-    # Auto-focal calibrated from DepthPro `pred_focal_px` (differs from default 30.0mm)
-    assert meta["f35mm"] > 35.0
+    _prepare_headless_da3_runtime_env()
+    assert os.environ.get("SDL_AUDIODRIVER") == "dummy"
+    assert os.environ.get("SDL_VIDEODRIVER") == "dummy"
+    xdg_path = os.environ.get("XDG_RUNTIME_DIR") or ""
+    assert xdg_path and Path(xdg_path).is_dir()
 
-    hdr_len = struct.unpack("<I", blob[4:8])[0]
-    raw_soa = gzip.decompress(blob[8 + hdr_len :])
-    n = meta["numSplats"]
-    # Verify surface-tangent anisotropic quaternions are non-trivial (tilted onto slopes)
-    qx = np.frombuffer(raw_soa, dtype=np.uint8, offset=n * 10, count=n)
-    qy = np.frombuffer(raw_soa, dtype=np.uint8, offset=n * 11, count=n)
-    assert np.any(qx != 128) or np.any(qy != 128)
-    # Verify Layer-2 splats (`alpha == 246`) exist and almost zero splats are deleted (`alpha == 0` < 1%)!
-    alphas = np.frombuffer(raw_soa, dtype=np.uint8, offset=n * 16, count=n)
-    assert np.any(alphas == 246)
-    assert float(np.mean(alphas == 0)) < 0.01
-    assert float(np.mean(alphas >= 165)) > 0.99
-
-
-def test_generative_world_3d_outpainting_and_sharp_core_fusion() -> None:
-    from types import SimpleNamespace
-    from colab.src.ai_spatial_sharp import (
-        SDXL_FP16_VAE_ID,
-        WORLD_DIFFUSION_CANDIDATES,
-        generate_generative_world_vbsplat_from_rgb,
-    )
-
-    assert WORLD_DIFFUSION_CANDIDATES[0] == "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
-    assert SDXL_FP16_VAE_ID == "madebyollin/sdxl-vae-fp16-fix"
-
-    w, h = 128, 96
-    rgb = np.zeros((h, w, 3), dtype=np.uint8)
-    rgb[:, :] = (65, 130, 195)
-    rgb[20:76, 40:88] = (235, 180, 120)
-
-    def _fake_world_metric_predict(pil_im: Image.Image, **kwargs: Any):
-        pw, ph = pil_im.size
-        yy, xx = np.mgrid[0:ph, 0:pw]
-        cx, cy = pw // 2, ph // 2
-        fg = (np.abs(xx - cx) < pw * 0.16) & (np.abs(yy - cy) < ph * 0.22)
-        d = np.where(fg, 0.85, 0.20).astype(np.float32)
-        return d[None, None, :, :], 1.10, 11.50, float(pw) * 0.85, "apple/DepthPro-hf", SimpleNamespace(type="cuda")
-
-    g = _make_synthetic_gaussians(12_000)
-    fake_sharp_core = {
-        "xyz": g["xyz"],
-        "scales": g["scales"],
-        "quats": g["quats"],
-        "colors": g["colors_linear"],
-        "opacities": np.full(12_000, 0.95, dtype=np.float32),
-        "width": w,
-        "height": h,
-        "f_px": 110.0,
-        "f_35mm": 30.0,
-        "device": "cuda",
-        "infer_ms": 15.0,
-    }
-
-    with (
-        patch("colab.src.ai_spatial_sharp._predict_metric_depth_and_disparity", side_effect=_fake_world_metric_predict),
-        patch("colab.src.ai_spatial_sharp._get_or_load_world_diffusion_inpainter", return_value=None),
-        patch("colab.src.ai_spatial_sharp._get_or_load_lama_inpainter", return_value=None),
-        patch("colab.src.ai_spatial_sharp.is_sharp_installed", return_value=True),
-        patch("colab.src.ai_spatial_sharp.predict_raw_splats_from_rgb", return_value=dict(fake_sharp_core)),
-        patch("colab.src.ai_spatial_sharp.offload_sharp_from_vram"),
-    ):
-        blob, meta = generate_generative_world_vbsplat_from_rgb(rgb, f_px=110.0, f_35mm=30.0, quality="compact")
-
-    assert blob[:4] == VBSPLAT_MAGIC
-    assert meta["engine"] == "world_3d"
-    assert meta["layered"] == "world_v1"
-    assert meta["sharpCoreFused"] is True
-    assert meta["outpaintFovScale"] > 1.35
-    assert meta["width"] == w and meta["height"] == h
-    # Wide fly-through camera bounds must exceed standard single-view limits
-    assert meta["maxOffset"][0] >= 0.36
-    assert meta["maxOffset"][2] >= 0.55
-    assert meta["numSplats"] > (w * h) + 12_000
+    stub = _Da3OptionalExportStub("_vb_test_da3_stub")
+    try:
+        nested = stub.subpkg.SomeExporter(flag=True)
+        assert isinstance(nested, _Da3OptionalExportStub)
+    finally:
+        for k in [m for m in list(sys.modules) if m.startswith("_vb_test_da3_stub")]:
+            sys.modules.pop(k, None)
 
 
 def test_ldv_2x2_16bit_atlas_roundtrip_and_temporal_background_harvesting() -> None:
@@ -817,29 +759,15 @@ def test_spatial_3d_per_file_granular_progress_and_concurrent_active_priority(tm
     assert c_job.last_progress_at > 100.0
     assert c_job.view()["isStalled"] is False
 
-    # Verify Depth Pro HD engine emits granular image sub-stage callbacks
-    from colab.src.ai_spatial_sharp import generate_depth_lama_vbsplat_from_rgb
-    img_events: list[dict[str, Any]] = []
-    rgb_sm = np.full((64, 80, 3), 128, dtype=np.uint8)
-
-    def _fake_dp(pil_im: Image.Image, **kwargs: Any):
-        pw, ph = pil_im.size
-        d = np.linspace(0.2, 0.8, ph * pw, dtype=np.float32).reshape(1, 1, ph, pw)
-        return d, 1.0, 8.0, float(pw), "apple/DepthPro-hf", SimpleNamespace(type="cuda")
-
-    with (
-        patch("colab.src.ai_spatial_sharp._predict_metric_depth_and_disparity", side_effect=_fake_dp),
-        patch("colab.src.ai_spatial_sharp._get_or_load_lama_inpainter", return_value=None),
-    ):
-        generate_depth_lama_vbsplat_from_rgb(rgb_sm, f_px=80.0, quality="compact", progress_cb=img_events.append)
-
-    sub_stages = [e.get("subStage") for e in img_events]
-    assert "depth_pro" in sub_stages
-    assert "occlusion_pull" in sub_stages
-    assert "surface_splats" in sub_stages
+    # Verify Apple ML-SHARP packing emits granular sub-stage callbacks with Native Max preset
+    from colab.src.ai_spatial_sharp import pack_raw_splats_result
+    pack_events: list[dict[str, Any]] = []
+    _, packed_meta = pack_raw_splats_result(dict(fake_raw_pred), quality="native_max", progress_cb=pack_events.append)
+    sub_stages = [e.get("subStage") for e in pack_events]
     assert "packing_vbsplat" in sub_stages
     assert "packed_vbsplat" in sub_stages
-    assert img_events[-1]["inferRatio"] == 1.0
+    assert pack_events[-1]["inferRatio"] == 1.0
+    assert packed_meta["quality"] == "native_max"
 
 
 
