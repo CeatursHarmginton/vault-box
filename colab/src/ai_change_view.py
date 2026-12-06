@@ -566,11 +566,12 @@ async def _infer_via_gradio_space(raw_bytes: bytes, req: ChangeViewGenerateReque
 async def run_change_view_generate_bytes(req: ChangeViewGenerateRequest) -> tuple[bytes, dict[str, Any]]:
     raw_bytes = await _load_input_bytes(req)
     mode = str(req.execution_mode or "auto").strip().lower()
-    if mode == "space_relay":
+    has_gpu, _, _ = _probe_gpu()
+    # Whenever this worker runs on CPU (no CUDA GPU), always route to HuggingFace Space API.
+    if mode == "space_relay" or not has_gpu:
         return await _infer_via_gradio_space(raw_bytes, req)
 
-    has_gpu, _, _ = _probe_gpu()
-    if mode == "auto" and (not has_gpu or (not is_change_view_installed() and _PIPELINE is None)):
+    if mode == "auto" and not is_change_view_installed() and _PIPELINE is None:
         return await _infer_via_gradio_space(raw_bytes, req)
 
     async with _INFER_ASYNC_LOCK:
