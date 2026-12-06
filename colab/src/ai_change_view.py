@@ -243,10 +243,27 @@ def ensure_change_view_installed(preload_weights: bool = False) -> dict[str, Any
             importlib.invalidate_caches()
 
     if preload_weights and has_gpu:
-        _get_or_load_pipeline()
-        _schedule_idle_offload()
+        preload_change_view_cache()
 
     return get_change_view_status()
+
+
+def preload_change_view_cache() -> dict[str, Any]:
+    """Download Qwen Image Edit weights and LoRAs to HF disk cache without occupying VRAM."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    has_gpu, gpu_name, vram_gb = _probe_gpu()
+    repo_id = MODEL_BF16_REPO if vram_gb >= 38.0 else MODEL_4BIT_REPO
+    logger.info(
+        "[Change-View] Pre-downloading %s + Lightning/Angles LoRAs (%s, %.1f GB VRAM)...",
+        repo_id,
+        gpu_name or "CPU",
+        vram_gb,
+    )
+    snapshot_download(repo_id=repo_id)
+    hf_hub_download(repo_id=LORA_LIGHTNING_REPO, filename=LORA_LIGHTNING_WEIGHT)
+    hf_hub_download(repo_id=LORA_ANGLES_REPO, filename=LORA_ANGLES_WEIGHT)
+    return {"ok": True, "repo": repo_id, "hasGpu": has_gpu, "vramGb": vram_gb}
 
 
 def _get_or_load_pipeline() -> Any:
