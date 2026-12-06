@@ -16,6 +16,24 @@ REPO_ROOT = COLAB_ROOT.parent
 if str(COLAB_ROOT) not in sys.path:
     sys.path.insert(0, str(COLAB_ROOT))
 
+
+def _colab_js_paths() -> list[Path]:
+    base = REPO_ROOT / "frontend" / "static" / "js"
+    colab_dir = base / "features" / "colab"
+    paths = [base / "colab_transfer.js"]
+    if colab_dir.exists():
+        paths.extend(sorted(colab_dir.glob("*.js")))
+    return paths
+
+
+def _read_colab_js() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in _colab_js_paths())
+
+
+def _read_colab_css() -> str:
+    colab_css_dir = REPO_ROOT / "frontend" / "static" / "css" / "colab"
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(colab_css_dir.glob("*.css")))
+
 from src.jobs.progress import JobCancelled, JobState
 from src.jobs.transfer_job import run_transfer
 from src.providers import PROVIDERS, drive as drive_mod
@@ -620,11 +638,11 @@ def test_frontend_upscale_options_and_candidate_rules_via_node():
     if not node:
         pytest.skip("node not installed")
 
-    js_path = REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js"
-    # 1. Syntax check entire colab_transfer.js
-    subprocess.run([node, "--check", str(js_path)], check=True)
+    # 1. Syntax check colab_transfer.js and all features/colab/*.js submodules
+    for p in _colab_js_paths():
+        subprocess.run([node, "--check", "--input-type=module"], input=p.read_text(encoding="utf-8"), text=True, check=True)
 
-    js = js_path.read_text(encoding="utf-8")
+    js = _read_colab_js()
     # 2. Verify all 1:1 notebook option controls exist in Optimize UI
     for dom_id in (
         "modeDownscaleBtn",
@@ -647,18 +665,16 @@ def test_frontend_upscale_options_and_candidate_rules_via_node():
         "optUpscaleDeleteSource",
         "optUpscaleOverwriteOutput",
     ):
-        assert f'id="{dom_id}"' in js, f"Missing control {dom_id} in colab_transfer.js"
+        assert f'id="{dom_id}"' in js, f"Missing control {dom_id} in Colab JS modules"
 
-    # 3. Extract and execute candidate + multi-category filter functions in Node
-    start = js.index("function hasUpscaledSuffix(item)")
-    end = js.index("function parentRemotePath(path)", start)
-    snippet = js[start:end]
+    # 3. Execute candidate + multi-category filter functions from colab_options.js in Node
+    options_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_options.js").as_uri())
 
     test_script = f"""
+    import {{ getDefaultOptimizeFileFilter, createColabOptions }} from {options_uri};
     function escapeHtml(s) {{ return String(s ?? ""); }}
     function $(id) {{ return null; }}
-    const document = {{ querySelectorAll: () => [] }};
-    const OPT_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "bmp", "tiff", "tif"]);
+    globalThis.document = {{ querySelectorAll: () => [] }};
     function isVideoFile(item) {{
       const n = String(item?.name || item?.path || "").toLowerCase();
       return /\\.(mp4|mkv|avi|mov|webm|m4v|ts)$/.test(n);
@@ -671,7 +687,9 @@ def test_frontend_upscale_options_and_candidate_rules_via_node():
       const n = String(item?.name || item?.path || "").toLowerCase();
       return /\\.(zip|rar|7z|tar|gz)$/.test(n);
     }}
-    {snippet}
+    const {{ passesFileFilter, isOptimizeCandidate, isOptimizeInput }} = createColabOptions({{
+      $, escapeHtml, isArchiveFile, isImageFile, isVideoFile
+    }});
 
     const vidPlain = {{ name: "movie.mp4", size: 50 * 1024 * 1024 }};
     const vidUpscaled = {{ name: "movie-upscaled.mp4", size: 80 * 1024 * 1024 }};
@@ -740,7 +758,7 @@ def test_frontend_upscale_options_and_candidate_rules_via_node():
       throw new Error("Even with filter OFF, Downscale must still skip -upscaled video");
     }}
     """
-    subprocess.run([node, "-e", test_script], check=True)
+    subprocess.run([node, "--input-type=module"], input=test_script, text=True, check=True)
 
 
 def test_folder_download_upscale_and_multi_category_file_filter(tmp_path):
@@ -938,36 +956,44 @@ def test_upscale_live_telemetry_emoji_free_logs_and_server_capability_badges():
     # 4. Verify Frontend JS: server capability badges (only when online!) + emoji-free log formatter
     node = shutil.which("node")
     if node:
-        colab_js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
+        colab_js = _read_colab_js()
         assert 'id="optUpscaleLiveCard"' in colab_js
         assert 'id="optServerCapsBar"' in colab_js
         assert 'id="colabTransferServerCapsBar"' in colab_js
 
         # Check ES module syntax for modified JS files
-        for js_rel in (
-            "frontend/static/js/colab_transfer.js",
-            "frontend/static/js/colab_clipboard.js",
-            "frontend/static/js/features/cloud_tasks/cloud_tasks.js",
-            "frontend/static/js/features/theater/theater_subtitles.js",
-        ):
+        for js_path in [
+            *_colab_js_paths(),
+            REPO_ROOT / "frontend/static/js/colab_clipboard.js",
+            REPO_ROOT / "frontend/static/js/features/cloud_tasks/cloud_tasks.js",
+            REPO_ROOT / "frontend/static/js/features/theater/theater_subtitles.js",
+        ]:
             subprocess.run(
                 [node, "--check", "--input-type=module"],
-                input=(REPO_ROOT / js_rel).read_text(encoding="utf-8"),
+                input=js_path.read_text(encoding="utf-8"),
                 text=True,
                 check=True,
             )
 
-        cap_start = colab_js.index("function getConnectedServerFeatures(server)")
-        cap_end = colab_js.index("function pickOptimalColabServer(servers, currentServerId)")
-        log_start = colab_js.index("function formatColabLogLineHtml(line)")
-        log_end = colab_js.index("function renderColabJobLogs(")
+        servers_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_servers.js").as_uri())
+        logs_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_logs.js").as_uri())
 
         node_script = f"""
 import {{ parseColabConnectClipboard }} from {json.dumps((REPO_ROOT / "frontend/static/js/colab_clipboard.js").as_uri())};
+import {{ createColabServers }} from {servers_uri};
+import {{ createColabLogs }} from {logs_uri};
 const escapeHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const getEffectiveServerStatus = (s) => s?.status || "offline";
-{colab_js[cap_start:cap_end]}
-{colab_js[log_start:log_end]}
+const dummyCtx = {{
+  $: () => null, api: async () => ({{}}), state: {{}}, escapeHtml, fmtSize: String, fmtSpeed: String,
+  toast: () => {{}}, openAdvancedModal: () => {{}}, closeAdvancedModal: () => {{}}, readClipboardText: async () => "",
+  transferPercent: () => 0, loadJobs: () => {{}},
+  cs: {{ cachedColabActiveJobs: [], cachedColabServers: [] }},
+  st: {{ isJobDismissed: () => false }},
+  options: {{ colabErrorText: String }},
+  evaluateJobRuntimeAlert: () => ({{ isRuntimeDisconnected: false }}),
+}};
+const {{ renderServerCapabilityBadgesHtml, formatServerSelectLabel }} = createColabServers(dummyCtx);
+const {{ formatColabLogLineHtml }} = createColabLogs(dummyCtx);
 
 const parsed = parseColabConnectClipboard('VAULTBOX_COLAB_CONNECT: {{"mode":"server","serverUrl":"https://relay.example.com","roomId":"vb-123","serverToken":"tok","features":{{"aiSubtitles":true,"aiUpscale":true,"hasGpu":true,"gpuName":"Tesla T4"}}}}');
 const onlineSrv = {{ id: "s1", name: "Server 2", status: "idle", colabReady: true, features: parsed.features }};
@@ -1076,21 +1102,26 @@ def test_tpu_v5e_detection_analytical_batch_notebook_syntax_and_ui_badges(monkey
     assert chosen_tpu_clean == "realesr-general-x4v3"
 
     # 4. Verify Frontend TPU server badges & live XLA telemetry rendering
-    colab_js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
-    colab_css = (REPO_ROOT / "frontend" / "static" / "colab_transfer.css").read_text(encoding="utf-8")
+    colab_js = _read_colab_js()
+    colab_css = _read_colab_css()
     assert ".vb-srv-cap-badge.cap-tpu" in colab_css
     assert "Compiling TPU XLA" in colab_js
     assert "compiling_tpu" in colab_js
 
     node = shutil.which("node")
     if node:
-        cap_start = colab_js.index("function getConnectedServerFeatures(server)")
-        cap_end = colab_js.index("function pickOptimalColabServer(servers, currentServerId)")
+        servers_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_servers.js").as_uri())
         node_script = f"""
 import {{ parseColabConnectClipboard }} from {json.dumps((REPO_ROOT / "frontend/static/js/colab_clipboard.js").as_uri())};
+import {{ createColabServers }} from {servers_uri};
 const escapeHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const getEffectiveServerStatus = (s) => s?.status || "offline";
-{colab_js[cap_start:cap_end]}
+const {{ renderServerCapabilityBadgesHtml, formatServerSelectLabel }} = createColabServers({{
+  $: () => null, api: async () => ({{}}), state: {{}}, escapeHtml,
+  toast: () => {{}}, openAdvancedModal: () => {{}}, closeAdvancedModal: () => {{}}, readClipboardText: async () => "",
+  cs: {{ cachedColabActiveJobs: [], cachedColabServers: [] }},
+  st: {{ isJobDismissed: () => false }},
+  evaluateJobRuntimeAlert: () => ({{ isRuntimeDisconnected: false }}),
+}});
 
 const parsed = parseColabConnectClipboard('VAULTBOX_COLAB_CONNECT: {{"mode":"server","serverUrl":"https://relay.example.com","roomId":"vb-tpu","serverToken":"tok","features":{{"aiSubtitles":true,"aiUpscale":true,"hasGpu":false,"hasTpu":true,"tpuName":"TPU v5e-1","tpuHbmGb":16,"accelerator":"tpu"}}}}');
 const tpuSrv = {{ id: "s_tpu", name: "Colab TPU", status: "idle", colabReady: true, features: parsed.features }};
@@ -1150,12 +1181,14 @@ def test_span_conv3xc_reparam_freeze_nhwc_guard_and_log_copy_spacing():
     # 2. Verify formatColabLogLineHtml preserves copyable whitespace between badge tags and message body
     node = shutil.which("node")
     if node:
-        colab_js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
-        log_start = colab_js.index("function formatColabLogLineHtml(line)")
-        log_end = colab_js.index("function renderColabJobLogs(")
+        logs_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_logs.js").as_uri())
         node_script = f"""
+import {{ createColabLogs }} from {logs_uri};
 const escapeHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-{colab_js[log_start:log_end]}
+const {{ formatColabLogLineHtml }} = createColabLogs({{
+  $: () => null, api: async () => ({{}}), state: {{}}, escapeHtml, fmtSize: String, fmtSpeed: String,
+  transferPercent: () => 0, loadJobs: () => {{}}, cs: {{}}, options: {{ colabErrorText: String }},
+}});
 const stripTags = (h) => h.replace(/<[^>]+>/g, "");
 const t1 = stripTags(formatColabLogLineHtml("[UPSCALE] Hàng đợi: 1 video | Target: 1080p"));
 const t2 = stripTags(formatColabLogLineHtml("[1/1] START  cut.mp4 (854x480 -> 1920x1080)"));
@@ -1229,7 +1262,7 @@ def test_fake_hd_optical_detection_pre_downscale_modes_and_model_key_normalizati
     from backend.app.colab.client import ColabJob, ColabManager
 
     # 1. Every UI model preset option maps cleanly to "auto" or an existing MODEL_ZOO key
-    colab_js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
+    colab_js = _read_colab_js()
     assert "AI_UPSCALE_PRE_DOWNSCALE_OPTIONS" in colab_js
     assert "pre_downscale_mode: upPreDownscale" in colab_js
 
@@ -1316,14 +1349,17 @@ def test_fake_hd_optical_detection_pre_downscale_modes_and_model_key_normalizati
     js_state.update_options({"preDownscaleMode": "480p (Ép về 480p)"})
     assert js_state.payload["options"]["pre_downscale_mode"] == "480p (Ép về 480p)"
 
-    # 6. Verify [RESTORE] log tag formatting in colab_transfer.js
+    # 6. Verify [RESTORE] log tag formatting in Colab logs module
     node = shutil.which("node")
     if node:
-        log_start = colab_js.index("function formatColabLogLineHtml(line)")
-        log_end = colab_js.index("function renderColabJobLogs(")
+        logs_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_logs.js").as_uri())
         node_script = f"""
+import {{ createColabLogs }} from {logs_uri};
 const escapeHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-{colab_js[log_start:log_end]}
+const {{ formatColabLogLineHtml }} = createColabLogs({{
+  $: () => null, api: async () => ({{}}), state: {{}}, escapeHtml, fmtSize: String, fmtSpeed: String,
+  transferPercent: () => 0, loadJobs: () => {{}}, cs: {{}}, options: {{ colabErrorText: String }},
+}});
 const html = formatColabLogLineHtml("[RESTORE] video.mp4 | Phát hiện HD giả (1280x720 -> 640x360)");
 console.log(JSON.stringify({{ hasUpscaleTag: html.includes("tag-upscale") && html.includes("RESTORE") }}));
 """
@@ -1338,7 +1374,7 @@ def test_2k_4k_target_resolution_ultrawide_caps_and_auto_model_scaling():
     assert ai_upscaler.target_short_pixels("1440p (2K)") == 1440
     assert ai_upscaler.target_short_pixels("2160p (4K)") == 2160
 
-    colab_js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
+    colab_js = _read_colab_js()
     assert '"1440p (2K)"' in colab_js
     assert '"2160p (4K)"' in colab_js
 
@@ -1516,7 +1552,7 @@ def test_video_upscale_part_plan_and_options_parsing():
     assert plan_coalesced[1]["start_frame"] == 5400 and plan_coalesced[1]["end_frame"] == 11100
 
     # 5. Frontend DOM & __upscale_resume candidate checks
-    js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
+    js = _read_colab_js()
     for dom_id in (
         "upscaleStrategyCardWrap",
         "optUpscalePartConfigBar",
@@ -1920,8 +1956,7 @@ def test_visual_model_picker_specs_bars_and_smart_preview_dom_contracts():
     if not node:
         pytest.skip("node not installed")
 
-    js_path = REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js"
-    js = js_path.read_text(encoding="utf-8")
+    js = _read_colab_js()
 
     # 1. Verify Smart Sample Preview & Studio DOM controls exist (including Fullscreen, Hold-to-Compare & 60fps Stage)
     for dom_id in (
@@ -1945,23 +1980,27 @@ def test_visual_model_picker_specs_bars_and_smart_preview_dom_contracts():
         "optPvFullscreenBtn",
         "optPvFloatFsBtn",
     ):
-        assert f'id="{dom_id}"' in js, f"Missing Smart Preview control {dom_id} in colab_transfer.js"
+        assert f'id="{dom_id}"' in js, f"Missing Smart Preview control {dom_id} in Colab JS modules"
 
-    # 2. Extract AI_UPSCALE_MODEL_PRESET_OPTIONS .. renderVisualModelPickerHtml and test in Node
-    start = js.index("const AI_UPSCALE_MODEL_PRESET_OPTIONS = [")
-    end = js.index("function bindVisualModelPicker(", start)
-    picker_snippet = js[start:end]
-
-    log_start = js.index("function formatColabLogLineHtml(line)")
-    log_end = js.index("function renderColabJobLogs(", log_start)
-    log_snippet = js[log_start:log_end]
+    # 2. Import AI_UPSCALE_MODEL_PRESET_OPTIONS / renderVisualModelPickerHtml / formatColabLogLineHtml and test in Node
+    pickers_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_pickers.js").as_uri())
+    logs_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_logs.js").as_uri())
 
     script = f"""
+    import {{
+      AI_UPSCALE_MODEL_PRESET_OPTIONS,
+      AI_UPSCALE_MODEL_SPECS,
+      getUpscaleModelSpec,
+      renderVisualModelPickerHtml,
+    }} from {pickers_uri};
+    import {{ createColabLogs }} from {logs_uri};
     function escapeHtml(s) {{
       return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }}
-    {picker_snippet}
-    {log_snippet}
+    const {{ formatColabLogLineHtml }} = createColabLogs({{
+      $: () => null, api: async () => ({{}}), state: {{}}, escapeHtml, fmtSize: String, fmtSpeed: String,
+      transferPercent: () => 0, loadJobs: () => {{}}, cs: {{}}, options: {{ colabErrorText: String }},
+    }});
 
     if (AI_UPSCALE_MODEL_SPECS.length !== AI_UPSCALE_MODEL_PRESET_OPTIONS.length) {{
       throw new Error("Spec count mismatch with preset options");
@@ -1996,7 +2035,7 @@ def test_visual_model_picker_specs_bars_and_smart_preview_dom_contracts():
       throw new Error("[PREVIEW] log line must render with tag-upscale badge");
     }}
     """
-    subprocess.run([node, "-e", script], check=True)
+    subprocess.run([node, "--input-type=module"], input=script, text=True, check=True)
 
 
 def test_preview_segment_planner_and_ffmpeg_clip_builders(tmp_path):
@@ -2248,25 +2287,31 @@ def test_source_parent_folder_resolution_for_rating_tab_multi_subfolder_and_cust
     from colab.src.utils import image_optimizer
 
     # 1. Frontend JS: extractItemParentId + colabFileRef preserve parent_id & avoid stale currentFolderId()
-    js = (REPO_ROOT / "frontend" / "static" / "js" / "colab_transfer.js").read_text(encoding="utf-8")
+    js = _read_colab_js()
     assert "function extractItemParentId(file)" in js
     assert 'targetFolder = currentFolderId() || "/"' not in js
 
-    fn_start = js.index("function extractItemParentId(file)")
-    fn_end = js.index("const OPT_IMAGE_EXTENSIONS =", fn_start)
-    js_snippet = js[fn_start:fn_end]
+    pickers_uri = json.dumps((REPO_ROOT / "frontend/static/js/features/colab/colab_pickers.js").as_uri())
     node_script = f"""
-const currentProvider = () => "drive";
-const activeAccountIdForProvider = () => "acc_1";
-const teraboxRemotePath = (f) => f.path || f.id;
-{js_snippet}
+import {{ createColabPickers }} from {pickers_uri};
+const {{ colabFileRef }} = createColabPickers({{
+  $: () => null, api: async () => ({{}}), state: {{}}, escapeHtml: String, fmtSize: String, deps: {{}}, cs: {{}},
+  currentProvider: () => "drive",
+  activeAccountIdForProvider: () => "acc_1",
+  accountProviderName: String,
+  isAccountExpired: () => false,
+  mergeAccountsById: () => {{}},
+  teraboxRemotePath: (f) => f.path || f.id,
+  currentFolderId: () => "",
+  st: {{ normalizeOptimizePoolMode: (m) => m || "" }},
+}});
 const r1 = colabFileRef({{ id: "vid_1", name: "a.mp4", provider: "drive", parent_id: "id:sub_folder_A" }});
 const r2 = colabFileRef({{ id: "vid_2", name: "b.mp4", provider: "drive", real_parent_id: "vault_real_parent_B" }});
 const r3 = colabFileRef({{ id: "vid_3", name: "c.mp4", provider: "drive", parents: [{{ id: "parents_arr_C" }}] }});
 const r4 = colabFileRef({{ id: "vid_4", name: "d.mp4", provider: "pikpak", parent_id: "*" }});
 console.log(JSON.stringify({{ r1, r2, r3, r4 }}));
 """
-    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+    proc = subprocess.run(["node", "--input-type=module"], input=node_script, capture_output=True, text=True, check=True)
     parsed_refs = json.loads(proc.stdout.strip())
     assert parsed_refs["r1"]["parent_id"] == "sub_folder_A"
     assert parsed_refs["r1"]["meta"]["parent_id"] == "sub_folder_A"
