@@ -900,6 +900,9 @@ class PikPakProvider(BaseProvider):
     async def _download_urls(self, urls: list[str], dest: Path, progress: JobState, file_ref: dict[str, Any]) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
         is_relay = bool(file_ref.get("_pikpak_relay_active"))
+        dl_file_ref = {**file_ref, "name": dest.name, "urls": urls}
+        if not is_relay:
+            dl_file_ref["_pikpak_direct_source"] = True
         try:
             from .links import LinksProvider
             from ..jobs.progress import JobCancelled
@@ -914,7 +917,7 @@ class PikPakProvider(BaseProvider):
                 dest.parent,
                 dest.name,
                 progress,
-                file_ref={**file_ref, "name": dest.name, "urls": urls},
+                file_ref=dl_file_ref,
             )
             valid = [p for p in (paths or []) if p and p.is_file() and p.stat().st_size > 0]
             if valid:
@@ -1468,8 +1471,29 @@ class PikPakProvider(BaseProvider):
         try:
             dest.unlink(missing_ok=True)
             Path(f"{dest}.aria2").unlink(missing_ok=True)
+            Path(f"{dest}.part").unlink(missing_ok=True)
+            dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
         except Exception:
             pass
+
+    @staticmethod
+    def _mark_relay_bypassed(progress: JobState | None, fid: str) -> None:
+        clean = str(fid or "").strip()
+        if not clean or progress is None:
+            return
+        bypassed = getattr(progress, "_pikpak_relay_bypassed_fids", None)
+        if not isinstance(bypassed, set):
+            bypassed = set()
+            setattr(progress, "_pikpak_relay_bypassed_fids", bypassed)
+        bypassed.add(clean)
+
+    @staticmethod
+    def _is_relay_bypassed(progress: JobState | None, fid: str) -> bool:
+        clean = str(fid or "").strip()
+        if not clean or progress is None:
+            return False
+        bypassed = getattr(progress, "_pikpak_relay_bypassed_fids", None)
+        return isinstance(bypassed, set) and clean in bypassed
 
     async def _download_via_relay(
         self,
@@ -1502,31 +1526,37 @@ class PikPakProvider(BaseProvider):
                     rotated_to_single = True
 
                 if entry is not None:
+                    dest: Path | None = None
                     try:
-                        info = await self._file_info(entry.relay_session, entry.relay_fid)
-                        urls = self._extract_download_urls(info)
-                        if not urls:
-                            raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
-                        dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
-                        if self._all_urls_rate_limited(urls) and entry.relay_account_id:
-                            self._record_excluded_relay(progress, entry.relay_account_id)
-                            progress.log(f"[PikPak-Relay] Tài khoản {entry.relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay mới cho {dest.name}...")
-                            rotated_to_single = True
-                        else:
-                            progress.set(step="downloading", current_file=dest.name)
-                            progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
-                            try:
+                        try:
+                            info = await self._file_info(entry.relay_session, entry.relay_fid)
+                            urls = self._extract_download_urls(info)
+                            if not urls:
+                                raise ProviderFailure("DOWNLOAD_FAILED", "PikPak relay did not return download url")
+                            dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
+                            if self._all_urls_rate_limited(urls) and entry.relay_account_id:
+                                self._record_excluded_relay(progress, entry.relay_account_id)
+                                progress.log(f"[PikPak-Relay] Tài khoản {entry.relay_label} bị giới hạn tốc độ (x_limited=1), đổi sang Relay mới cho {dest.name}...")
+                                rotated_to_single = True
+                            else:
+                                progress.set(step="downloading", current_file=dest.name)
+                                progress.log(f"[PikPak-Relay] Downloading via {entry.relay_label}: {dest.name}")
                                 async with self._relay_dl_sem(entry.relay_account_id):
                                     return await self._download_urls(urls, dest, progress, active_file_ref)
-                            except ProviderFailure as dl_exc:
-                                det = dl_exc.details or {}
-                                if det.get("pikpak_throttled") and entry.relay_account_id:
-                                    self._record_throttle_strike(progress, entry.relay_account_id)
-                                    progress.log(f"[PikPak-Relay] Tốc độ tổng qua {entry.relay_label} dưới 128 KB/s, đổi sang Relay khác cho {dest.name}...")
-                                else:
-                                    progress.log(f"[PikPak-Relay] Kết nối tải qua {entry.relay_label} bị ngắt ({_fmt_exc(dl_exc)}), đổi sang Relay khác cho {dest.name}...")
+                        except Exception as dl_exc:
+                            if dl_exc.__class__.__name__ == "JobCancelled":
+                                raise
+                            det = (dl_exc.details or {}) if isinstance(getattr(dl_exc, "details", None), dict) else {}
+                            if det.get("pikpak_throttled") and entry.relay_account_id:
+                                self._record_throttle_strike(progress, entry.relay_account_id)
+                                progress.log(f"[PikPak-Relay] Tốc độ tổng qua {entry.relay_label} dưới 128 KB/s, đổi sang Relay khác cho {dest.name if dest else file_name}...")
+                            else:
+                                if entry.relay_account_id and _is_account_fatal_relay_error(dl_exc):
+                                    self._record_excluded_relay(progress, entry.relay_account_id)
+                                progress.log(f"[PikPak-Relay] Kết nối tải qua {entry.relay_label} bị ngắt ({_fmt_exc(dl_exc)}), đổi sang Relay khác cho {dest.name if dest else file_name}...")
+                            if dest is not None:
                                 self._clean_partial_dest(dest)
-                                rotated_to_single = True
+                            rotated_to_single = True
                     finally:
                         await coordinator.release_entry(self, fid, relay_cfg)
                 if not rotated_to_single:
@@ -1569,6 +1599,8 @@ class PikPakProvider(BaseProvider):
                 last_exc = exc
                 err_code = str(((exc.details or {}) if isinstance(getattr(exc, "details", None), dict) else {}).get("error_code") or "").lower()
                 is_pool_no_space = err_code in {"relay_no_account_with_enough_space", "relay_unavailable", "relay_quota_unavailable"} and not relay_acc_id
+                if not relay_acc_id and "no local pikpak relay accounts" in str(exc).lower():
+                    raise
                 if is_pool_no_space:
                     if not waited_for_space and not self._has_custom_single_relay_hooks():
                         coord = _get_or_create_relay_coordinator(progress)
@@ -1602,22 +1634,7 @@ class PikPakProvider(BaseProvider):
                     await relay_session._push_server_relay_session_update()
         raise last_exc or ProviderFailure("DOWNLOAD_FAILED", f"PikPak relay exhausted retries for {file_name}")
 
-    async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
-        _track_pikpak_job(progress)
-        fid = str(file_ref.get("id") or "")
-        if not fid:
-            raise ProviderFailure("SOURCE_FILE_NOT_FOUND", "PikPak file id missing")
-        payload_source = (progress.payload.get("source") or {}) if isinstance(getattr(progress, "payload", None), dict) else {}
-        relay_cfg = file_ref.get("relayConfig") or payload_source.get("relayConfig") or {}
-        already_relayed = bool((file_ref.get("relay") or {}).get("used"))
-        if isinstance(relay_cfg, dict) and relay_cfg.get("enabled") and not already_relayed:
-            try:
-                return await self._download_via_relay(credentials, file_ref, local_path, progress, relay_cfg)
-            except Exception as exc:
-                if exc.__class__.__name__ == "JobCancelled":
-                    raise
-                progress.log(f"[PikPak-Relay] Fallback to direct source for {file_ref.get('name') or fid}: {_fmt_exc(exc)}")
-
+    async def _download_direct(self, credentials: dict[str, Any], fid: str, file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
         s = PikPakSession(credentials)
         info = await self._file_info(s, fid)
         urls = self._extract_download_urls(info)
@@ -1626,6 +1643,68 @@ class PikPakProvider(BaseProvider):
         dest = (local_path / safe_name(file_ref.get("name") or info.get("name") or fid)) if (local_path.is_dir() or not local_path.suffix) else local_path
         progress.set(step="downloading", current_file=dest.name)
         return await self._download_urls(urls, dest, progress, file_ref)
+
+    async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
+        _track_pikpak_job(progress)
+        fid = str(file_ref.get("id") or "")
+        if not fid:
+            raise ProviderFailure("SOURCE_FILE_NOT_FOUND", "PikPak file id missing")
+        payload_source = (progress.payload.get("source") or {}) if isinstance(getattr(progress, "payload", None), dict) else {}
+        relay_cfg = file_ref.get("relayConfig") or payload_source.get("relayConfig") or {}
+        relay_info = file_ref.get("relay") if isinstance(file_ref.get("relay"), dict) else {}
+        already_relayed = bool(relay_info.get("used"))
+
+        if already_relayed:
+            try:
+                return await self._download_direct(credentials, fid, file_ref, local_path, progress)
+            except Exception as rel_exc:
+                if rel_exc.__class__.__name__ == "JobCancelled":
+                    raise
+                source_fid = str(relay_info.get("sourceId") or "")
+                if str(relay_info.get("provider") or "").lower() == "pikpak" and source_fid:
+                    failed_relay_acc = str(relay_info.get("accountId") or relay_info.get("account_id") or "")
+                    payload_acc = str(payload_source.get("accountId") or payload_source.get("account_id") or "")
+                    payload_creds = payload_source.get("credentials") if isinstance(payload_source.get("credentials"), dict) else {}
+                    src_creds = (
+                        (relay_cfg.get("source_credentials") if isinstance(relay_cfg, dict) else None)
+                        or (relay_info.get("sourceCredentials") if isinstance(relay_info, dict) else None)
+                        or (payload_creds if (payload_creds and (not failed_relay_acc or payload_acc != failed_relay_acc) and payload_creds != credentials) else None)
+                        or {}
+                    )
+                    if isinstance(src_creds, dict) and src_creds and (source_fid != fid or src_creds != credentials):
+                        self._record_excluded_relay(progress, failed_relay_acc)
+                        if local_path.suffix:
+                            self._clean_partial_dest(local_path)
+                        elif file_ref.get("name"):
+                            self._clean_partial_dest(local_path / safe_name(file_ref["name"]))
+                        progress.log(
+                            f"[PikPak-Relay] Pre-relayed item failed ({_fmt_exc(rel_exc)}), "
+                            f"rotating relay / falling back to direct source for {file_ref.get('name') or source_fid}..."
+                        )
+                        fallback_ref: dict[str, Any] = {
+                            "id": source_fid,
+                            "name": file_ref.get("name") or source_fid,
+                            "size": file_ref.get("size") or 0,
+                        }
+                        if isinstance(relay_cfg, dict) and relay_cfg.get("enabled"):
+                            fallback_ref["relayConfig"] = relay_cfg
+                        return await self.download_file(src_creds, fallback_ref, local_path, progress)
+                raise
+
+        if isinstance(relay_cfg, dict) and relay_cfg.get("enabled") and not self._is_relay_bypassed(progress, fid):
+            try:
+                return await self._download_via_relay(credentials, file_ref, local_path, progress, relay_cfg)
+            except Exception as exc:
+                if exc.__class__.__name__ == "JobCancelled":
+                    raise
+                self._mark_relay_bypassed(progress, fid)
+                if local_path.suffix:
+                    self._clean_partial_dest(local_path)
+                elif file_ref.get("name"):
+                    self._clean_partial_dest(local_path / safe_name(file_ref["name"]))
+                progress.log(f"[PikPak-Relay] Fallback to direct source for {file_ref.get('name') or fid}: {_fmt_exc(exc)}")
+
+        return await self._download_direct(credentials, fid, file_ref, local_path, progress)
 
     def _folder_bucket(self, s: PikPakSession) -> dict[str, Any]:
         return _loop_store(f"{self.name}:folders").setdefault(s.account_key(), {})

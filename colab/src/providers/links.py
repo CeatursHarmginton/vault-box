@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import base64
+import contextvars
 import hashlib
 import html
 import json
@@ -29,6 +30,7 @@ import httpx
 
 from ..providers.base import BaseProvider, ProviderFailure, _download_error_payload, safe_name, stream_download
 _default_stream_download = stream_download
+_PIKPAK_DIRECT_SOURCE_CTX = contextvars.ContextVar("_pikpak_direct_source_ctx", default=False)
 from ..jobs.progress import JobState
 from ..config import DOWNLOAD_THREADS
 
@@ -1327,7 +1329,7 @@ class LinksProvider(BaseProvider):
         if len(urls) <= 1:
             cmd.extend(urls)
         
-        min_total_bps = (128 * 1024) if (is_pikpak_dl and not is_pikpak_limited) else 0
+        min_total_bps = (128 * 1024) if (is_pikpak_dl and not is_pikpak_limited and not _PIKPAK_DIRECT_SOURCE_CTX.get()) else 0
         try:
             try:
                 downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress, min_total_bps=min_total_bps)
@@ -7106,6 +7108,8 @@ class LinksProvider(BaseProvider):
             tc = int(opt.get("download_threads") or opt.get("threads_per_item") or opt.get("downloadThreads") or DOWNLOAD_THREADS)
             eff_tc = min(tc, 8) if (urls and any(self._is_pikpak_cdn_url(u) for u in urls)) else tc
             progress.log(f"Downloading via aria2c ({eff_tc} threads)...")
+            is_direct_pikpak = bool((file_ref or {}).get("_pikpak_direct_source"))
+            ctx_tok = _PIKPAK_DIRECT_SOURCE_CTX.set(is_direct_pikpak)
             try:
                 try:
                     if proxy or cookies:
@@ -7123,7 +7127,7 @@ class LinksProvider(BaseProvider):
                 if exc.__class__.__name__ == "JobCancelled":
                     raise
                 relay_obj = (file_ref or {}).get("relay") if isinstance((file_ref or {}).get("relay"), dict) else {}
-                is_pikpak_relay = bool((file_ref or {}).get("_pikpak_relay_active") or str(relay_obj.get("provider") or "").lower() == "pikpak")
+                is_pikpak_relay = (not is_direct_pikpak) and bool((file_ref or {}).get("_pikpak_relay_active") or str(relay_obj.get("provider") or "").lower() == "pikpak")
                 if is_pikpak_relay:
                     if isinstance(exc, ProviderFailure) and (exc.details or {}).get("pikpak_throttled"):
                         raise
@@ -7137,6 +7141,8 @@ class LinksProvider(BaseProvider):
                     raise
                 progress.log(f"aria2c failed ({exc}); falling back to browser-compatible HTTP stream downloader...")
                 return await self._download_http_stream(urls, dest_dir, name, progress, headers=headers, proxy=proxy, cookies=cookies)
+            finally:
+                _PIKPAK_DIRECT_SOURCE_CTX.reset(ctx_tok)
 
     async def validate_credentials(self, credentials: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True}
@@ -7301,6 +7307,50 @@ class LinksProvider(BaseProvider):
         progress.files_downloaded += len(valid_files)
         return valid_files
 
+    async def _fallback_pikpak_pre_relayed(
+        self,
+        relay_info: dict[str, Any],
+        relay_cfg: Any,
+        src_creds: dict[str, Any],
+        dest_dir: Path,
+        local_path: Path,
+        name: str | None,
+        raw_name: str,
+        expected_size: int,
+        progress: JobState,
+        *,
+        exc: ProviderFailure | None = None,
+    ) -> Path:
+        from .pikpak import PikPakProvider
+
+        pp_prov = PikPakProvider()
+        source_fid = str(relay_info["sourceId"])
+        stalled_acc = str(relay_info.get("accountId") or relay_info.get("account_id") or "")
+        if stalled_acc:
+            pp_prov._record_excluded_relay(progress, stalled_acc)
+        if name:
+            pp_prov._clean_partial_dest(dest_dir / name)
+        if local_path.suffix:
+            pp_prov._clean_partial_dest(local_path)
+        relay_enabled = isinstance(relay_cfg, dict) and bool(relay_cfg.get("enabled"))
+        if exc is not None:
+            if relay_enabled:
+                if (exc.details or {}).get("pikpak_throttled"):
+                    progress.log(f"[PikPak-Relay] Link tải sẵn bị nghẽn tốc độ (<128 KB/s), tự động đổi sang tài khoản Relay khác trên Colab cho {name or source_fid}...")
+                else:
+                    progress.log(f"[PikPak-Relay] Link tải sẵn gặp sự cố ({exc.message}), tự động đổi sang Relay khác / fallback nguồn gốc cho {name or source_fid}...")
+            else:
+                progress.log(f"[PikPak-Relay] Link tải sẵn gặp sự cố ({exc.message}), fallback tải trực tiếp từ tài khoản gốc cho {name or source_fid}...")
+        fallback_dest = (dest_dir / name) if (name and Path(name).suffix) else (local_path if local_path.suffix else dest_dir)
+        fallback_ref: dict[str, Any] = {
+            "id": source_fid,
+            "name": raw_name or name or source_fid,
+            "size": expected_size,
+        }
+        if relay_enabled:
+            fallback_ref["relayConfig"] = relay_cfg
+        return await pp_prov.download_file(src_creds, fallback_ref, fallback_dest, progress)
+
     async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
         """Download a single file from a URL.
 
@@ -7423,6 +7473,29 @@ class LinksProvider(BaseProvider):
         except Exception:
             pass
 
+        relay_info = (file_ref or {}).get("relay") if isinstance((file_ref or {}).get("relay"), dict) else {}
+        payload_src = (progress.payload.get("source") or {}) if isinstance(getattr(progress, "payload", None), dict) else {}
+        relay_cfg = (file_ref or {}).get("relayConfig") or payload_src.get("relayConfig") or {}
+        src_creds = (
+            (relay_cfg.get("source_credentials") if isinstance(relay_cfg, dict) else None)
+            or payload_src.get("credentials")
+            or (relay_info.get("sourceCredentials") if isinstance(relay_info, dict) else None)
+            or {}
+        )
+        is_pikpak_pre_relay = (
+            str(relay_info.get("provider") or "").lower() == "pikpak"
+            and bool(relay_info.get("sourceId"))
+            and isinstance(src_creds, dict)
+            and bool(src_creds)
+        )
+        if is_pikpak_pre_relay:
+            source_fid = str(relay_info["sourceId"])
+            bypassed_fids = getattr(progress, "_pikpak_relay_bypassed_fids", None)
+            if isinstance(bypassed_fids, set) and source_fid in bypassed_fids:
+                return await self._fallback_pikpak_pre_relayed(
+                    relay_info, relay_cfg, src_creds, dest_dir, local_path, name, raw_name, expected_size, progress
+                )
+
         downloaded = None
         try:
             downloaded = await self._dispatch_download(
@@ -7431,36 +7504,10 @@ class LinksProvider(BaseProvider):
                 page_url=page_url, credentials=credentials,
             )
         except ProviderFailure as exc:
-            relay_info = (file_ref or {}).get("relay") if isinstance((file_ref or {}).get("relay"), dict) else {}
-            if (
-                str(relay_info.get("provider") or "").lower() == "pikpak"
-                and relay_info.get("sourceId")
-                and isinstance(getattr(progress, "payload", None), dict)
-            ):
-                payload_src = progress.payload.get("source") or {}
-                relay_cfg = (file_ref or {}).get("relayConfig") or payload_src.get("relayConfig") or {}
-                src_creds = (
-                    payload_src.get("credentials")
-                    or (relay_cfg.get("source_credentials") if isinstance(relay_cfg, dict) else None)
-                    or {}
+            if is_pikpak_pre_relay:
+                return await self._fallback_pikpak_pre_relayed(
+                    relay_info, relay_cfg, src_creds, dest_dir, local_path, name, raw_name, expected_size, progress, exc=exc
                 )
-                if isinstance(relay_cfg, dict) and relay_cfg.get("enabled") and isinstance(src_creds, dict) and src_creds:
-                    from .pikpak import PikPakProvider
-
-                    pp_prov = PikPakProvider()
-                    stalled_acc = str(relay_info.get("accountId") or relay_info.get("account_id") or "")
-                    pp_prov._record_excluded_relay(progress, stalled_acc)
-                    if name:
-                        pp_prov._clean_partial_dest(dest_dir / name)
-                    progress.log(f"[PikPak-Relay] Link tải sẵn bị nghẽn tốc độ (<128 KB/s), tự động đổi sang tài khoản Relay khác trên Colab cho {name or relay_info.get('sourceId')}...")
-                    fallback_dest = (dest_dir / name) if name else local_path
-                    return await pp_prov._download_via_relay(
-                        src_creds,
-                        {"id": str(relay_info["sourceId"]), "name": raw_name or name or str(relay_info["sourceId"]), "size": expected_size},
-                        fallback_dest,
-                        progress,
-                        relay_cfg,
-                    )
 
             msg = str(exc.message).lower()
             is_blocked = (

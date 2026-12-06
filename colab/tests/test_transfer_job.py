@@ -8843,6 +8843,227 @@ def test_terabox_precreate_retries_verify_and_transient_errno():
     assert s.refreshed == 1
 
 
+def test_pikpak_pre_relayed_links_falls_back_to_direct_source_when_relay_exhausted(tmp_path, monkeypatch):
+    """When a pre-relayed PikPak links item fails and Colab relay rotation also fails, it must fall back to direct source download."""
+    from src.providers.links import LinksProvider
+    from src.providers.pikpak import PikPakProvider, PikPakSession
+
+    links_prov = LinksProvider()
+    relay_attempts = []
+    direct_calls = []
+
+    async def fail_aria2(*args, **kwargs):
+        raise ProviderFailure("DOWNLOAD_FAILED", "aria2c exited with code 23: relay CDN failed")
+
+    async def fail_relay(self, credentials, file_ref, local_path, progress, relay_cfg):
+        relay_attempts.append(file_ref["id"])
+        raise ProviderFailure("DOWNLOAD_FAILED", "No pikpak relay account has enough free space", {"error_code": "relay_no_account_with_enough_space"})
+
+    async def fake_file_info(self, s, file_id):
+        direct_calls.append((s.access_token, file_id))
+        return {
+            "id": file_id,
+            "name": "movie.mp4",
+            "size": 12,
+            "links": {"application/octet-stream": {"url": "https://cdn-src.mypikpak.com/download/?fid=orig_src_1"}},
+        }
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"DIRECT_SRC_OK")
+        return dest
+
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr(LinksProvider, "_download_aria2", fail_aria2)
+    monkeypatch.setattr(PikPakProvider, "_download_via_relay", fail_relay)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+
+    job = JobState("pp-links-direct-fallback", {
+        "source": {
+            "provider": "links",
+            "credentials": {},
+            "relayConfig": {
+                "enabled": True,
+                "mode": "vaultbox_server",
+                "api_base_url": "https://relay.example",
+                "credentials": {"access_token": "LIC", "device_id": "d1"},
+                "source_credentials": {"access_token": "SRC_AT", "refresh_token": "SRC_RT"},
+            },
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+    item = {
+        "id": "https://dl-z01a-0050.mypikpak.com/download/?fid=dead_relay",
+        "path": "https://dl-z01a-0050.mypikpak.com/download/?fid=dead_relay",
+        "name": "movie.mp4",
+        "size": 12,
+        "provider": "links",
+        "urls": ["https://dl-z01a-0050.mypikpak.com/download/?fid=dead_relay"],
+        "relay": {
+            "used": True,
+            "provider": "pikpak",
+            "accountId": "relay_dead_1",
+            "fileId": "rf_1",
+            "sourceId": "orig_src_1",
+        },
+    }
+
+    saved = asyncio.run(links_prov.download_file({}, item, tmp_path / "movie.mp4", job))
+    assert saved.read_bytes() == b"DIRECT_SRC_OK"
+    assert relay_attempts == ["orig_src_1"]
+    assert direct_calls == [("SRC_AT", "orig_src_1")]
+    assert any("Fallback to direct source" in line for line in job.logs)
+
+
+def test_pikpak_pre_relayed_links_falls_back_to_direct_source_without_relay_config(tmp_path, monkeypatch):
+    """If relayConfig is missing/disabled on a pre-relayed links item, still fall back to direct source when source credentials exist."""
+    from src.providers.links import LinksProvider
+    from src.providers.pikpak import PikPakProvider
+
+    links_prov = LinksProvider()
+    direct_calls = []
+
+    async def fail_aria2(*args, **kwargs):
+        raise ProviderFailure("DOWNLOAD_FAILED", "aria2c exited with code 22: HTTP 403")
+
+    async def fail_relay(*args, **kwargs):
+        raise AssertionError("relay should not be called when relayConfig is disabled")
+
+    async def fake_file_info(self, s, file_id):
+        direct_calls.append((s.access_token, file_id))
+        return {
+            "id": file_id,
+            "name": "clip.mp4",
+            "size": 10,
+            "links": {"application/octet-stream": {"url": "https://cdn-src.mypikpak.com/download/?fid=src_2"}},
+        }
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"DIRECT_NO_CFG")
+        return dest
+
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr(LinksProvider, "_download_aria2", fail_aria2)
+    monkeypatch.setattr(PikPakProvider, "_download_via_relay", fail_relay)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+
+    job = JobState("pp-links-direct-nocfg", {
+        "source": {
+            "provider": "links",
+            "credentials": {"access_token": "SRC_AT_2", "refresh_token": "SRC_RT_2"},
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+    item = {
+        "id": "https://dl-z01a-0050.mypikpak.com/download/?fid=dead_relay_2",
+        "path": "https://dl-z01a-0050.mypikpak.com/download/?fid=dead_relay_2",
+        "name": "clip.mp4",
+        "size": 10,
+        "provider": "links",
+        "urls": ["https://dl-z01a-0050.mypikpak.com/download/?fid=dead_relay_2"],
+        "relay": {"used": True, "provider": "pikpak", "accountId": "relay_1", "fileId": "rf_2", "sourceId": "src_2"},
+    }
+
+    saved = asyncio.run(links_prov.download_file({}, item, tmp_path / "clip.mp4", job))
+    assert saved.read_bytes() == b"DIRECT_NO_CFG"
+    assert direct_calls == [("SRC_AT_2", "src_2")]
+
+
+def test_pikpak_already_relayed_item_falls_back_to_direct_source_on_failure(tmp_path, monkeypatch):
+    """When PikPakProvider.download_file receives an already_relayed item that fails, it rotates/falls back to sourceId + source_credentials."""
+    from src.providers.pikpak import PikPakProvider
+
+    prov = PikPakProvider()
+    calls = []
+
+    async def fake_file_info(self, s, file_id):
+        calls.append((s.access_token, file_id))
+        if s.access_token == "RELAY_AT":
+            raise ProviderFailure("DOWNLOAD_FAILED", "Relay CDN error")
+        return {
+            "id": file_id,
+            "name": "doc.mp4",
+            "size": 8,
+            "links": {"application/octet-stream": {"url": "https://cdn-src.mypikpak.com/download/?fid=orig_3"}},
+        }
+
+    async def fail_relay(self, credentials, file_ref, local_path, progress, relay_cfg):
+        raise ProviderFailure("DOWNLOAD_FAILED", "All relays failed")
+
+    async def fake_download_urls(self, urls, dest, progress, file_ref):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"SRC_RECOVERED")
+        return dest
+
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_download_via_relay", fail_relay)
+    monkeypatch.setattr(PikPakProvider, "_download_urls", fake_download_urls)
+
+    job = JobState("pp-already-relayed-fallback", {
+        "source": {
+            "provider": "pikpak",
+            "accountId": "relay_acc_1",
+            "credentials": {"access_token": "RELAY_AT"},
+            "relayConfig": {
+                "enabled": True,
+                "mode": "vaultbox_server",
+                "source_credentials": {"access_token": "SRC_AT_3", "refresh_token": "SRC_RT_3"},
+            },
+        },
+        "target": {"provider": "drive", "folder": {"id": "root"}},
+        "options": {},
+    })
+    item = {
+        "id": "rf_3",
+        "name": "doc.mp4",
+        "size": 8,
+        "relay": {"used": True, "provider": "pikpak", "accountId": "relay_acc_1", "sourceId": "orig_3"},
+    }
+
+    saved = asyncio.run(prov.download_file({"access_token": "RELAY_AT"}, item, tmp_path, job))
+    assert saved.read_bytes() == b"SRC_RECOVERED"
+    assert calls == [("RELAY_AT", "rf_3"), ("SRC_AT_3", "orig_3")]
+    assert "relay_acc_1" in (getattr(job, "_excluded_pikpak_relay_ids", None) or set())
+
+
+def test_pikpak_direct_source_download_does_not_trigger_relay_128kbps_throttle_kill(tmp_path, monkeypatch):
+    """Direct source downloads must not enforce the 128 KB/s relay throttle abort in aria2c."""
+    from src.providers.links import LinksProvider
+    from src.providers.pikpak import PikPakProvider
+
+    prov = PikPakProvider()
+    seen_min_bps = []
+
+    async def fake_file_info(self, s, file_id):
+        return {
+            "id": file_id,
+            "name": "slow_src.mp4",
+            "size": 5,
+            "links": {"application/octet-stream": {"url": "https://dl-z01a-0050.mypikpak.com/download/?fid=slow_src"}},
+        }
+
+    async def fake_run_aria2(self, cmd, dest_dir, progress, *, min_total_bps=0):
+        seen_min_bps.append(min_total_bps)
+        out = dest_dir / "slow_src.mp4"
+        out.write_bytes(b"SLOW5")
+        return [out]
+
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr(LinksProvider, "_run_aria2_cmd", fake_run_aria2)
+
+    job = JobState("pp-direct-no-throttle-kill", {"source": {"provider": "pikpak"}, "options": {}})
+    saved = asyncio.run(prov.download_file({"access_token": "SRC_AT"}, {"id": "f_slow", "name": "slow_src.mp4"}, tmp_path, job))
+    assert saved.read_bytes() == b"SLOW5"
+    assert seen_min_bps == [0]
+
+
+
 
 
 
