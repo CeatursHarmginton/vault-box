@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2574,7 +2575,10 @@ _DA3_UNAVAILABLE: bool = False
 
 DA3_REPO_GIT = "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
 DA3_VIDEO_CANDIDATES = (
+    "depth-anything/DA3-LARGE-1.1",
+    "depth-anything/DA3-LARGE",
     "depth-anything/da3-large",
+    "depth-anything/DA3-BASE-1.1",
     "depth-anything/da3-base",
 )
 DEPTH_VIDEO_FALLBACK_CANDIDATES = (
@@ -2620,9 +2624,51 @@ def _schedule_idle_video_depth_offload(delay_sec: float = 45.0) -> None:
         _DEPTH_VIDEO_TIMER = t
 
 
+class _Da3OptionalExportStub(types.ModuleType):
+    """Lightweight stub for unused DA3 3D-export modules (`pycolmap`, `open3d`, `evo`) on Python 3.13 Colab."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        child_name = f"{self.__name__}.{name}"
+        child = sys.modules.get(child_name)
+        if child is None:
+            child = _Da3OptionalExportStub(child_name)
+            sys.modules[child_name] = child
+        return child
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self
+
+
+def _prepare_headless_da3_runtime_env() -> None:
+    """Silence MoviePy/SDL2/ALSA headless audio warnings on Colab and stub missing export-only C++ packages."""
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+    xdg_cur = os.environ.get("XDG_RUNTIME_DIR") or ""
+    if not xdg_cur or not Path(xdg_cur).is_dir():
+        xdg_dir = Path(tempfile.gettempdir()) / "vb_xdg_runtime"
+        xdg_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            xdg_dir.chmod(0o700)
+        except Exception:
+            pass
+        os.environ["XDG_RUNTIME_DIR"] = str(xdg_dir)
+
+    # `depth_anything_3.api` eagerly imports `.glb`/`.colmap` exporters (`pycolmap`, `open3d`, `evo`, `gsplat`)
+    # even when only `model.inference(pil_frames)` depth prediction is used (`export_format=None`).
+    for opt_mod in ("pycolmap", "open3d", "evo", "evo.core", "evo.core.trajectory", "gsplat"):
+        root_mod = opt_mod.split(".", 1)[0]
+        if root_mod not in sys.modules and importlib.util.find_spec(root_mod) is None:
+            sys.modules[root_mod] = _Da3OptionalExportStub(root_mod)
+        if opt_mod not in sys.modules and isinstance(sys.modules.get(root_mod), _Da3OptionalExportStub):
+            sys.modules[opt_mod] = _Da3OptionalExportStub(opt_mod)
+
+
 def _try_get_or_load_da3_video_model() -> tuple[Any, Any, str] | None:
     """
-    Attempt to load `ByteDance-Seed/Depth-Anything-3` (`da3-large` / `da3-base`) safely with `--no-deps`
+    Attempt to load `ByteDance-Seed/Depth-Anything-3` (`DA3-LARGE-1.1` / `DA3-LARGE`) safely with `--no-deps`
     so Colab's CUDA PyTorch is never overwritten. Returns `(da3_model, device, model_id)` or `None`.
     """
     global _DA3_VIDEO_MODEL, _DA3_VIDEO_MODEL_ID, _DA3_VIDEO_DEVICE, _DA3_UNAVAILABLE
@@ -2640,39 +2686,48 @@ def _try_get_or_load_da3_video_model() -> tuple[Any, Any, str] | None:
             return _DA3_VIDEO_MODEL, torch.device("cuda"), _DA3_VIDEO_MODEL_ID
 
         try:
-            if importlib.util.find_spec("depth_anything_3") is None:
-                with _INSTALL_LOCK:
-                    if importlib.util.find_spec("depth_anything_3") is None:
-                        missing_light = [
-                            pkg for mod, pkg in (
-                                ("einops", "einops"),
-                                ("omegaconf", "omegaconf"),
-                                ("huggingface_hub", "huggingface_hub"),
-                                ("safetensors", "safetensors"),
-                                ("addict", "addict"),
-                                ("plyfile", "plyfile"),
-                            )
-                            if importlib.util.find_spec(mod) is None
-                        ]
-                        if missing_light:
-                            subprocess.check_call(
-                                [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing_light],
-                            )
+            with _INSTALL_LOCK:
+                missing_core = [
+                    pkg for mod, pkg in (
+                        ("einops", "einops"),
+                        ("omegaconf", "omegaconf"),
+                        ("huggingface_hub", "huggingface_hub"),
+                        ("safetensors", "safetensors"),
+                        ("addict", "addict"),
+                        ("plyfile", "plyfile"),
+                        ("trimesh", "trimesh"),
+                        ("e3nn", "e3nn"),
+                    )
+                    if importlib.util.find_spec(mod) is None
+                ]
+                if missing_core:
+                    subprocess.check_call(
+                        [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing_core],
+                    )
+                if importlib.util.find_spec("pycolmap") is None:
+                    try:
                         subprocess.check_call(
-                            [
-                                sys.executable,
-                                "-m",
-                                "pip",
-                                "install",
-                                "-q",
-                                "--no-cache-dir",
-                                "--no-deps",
-                                "--ignore-requires-python",
-                                DA3_REPO_GIT,
-                            ],
+                            [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "pycolmap"],
                         )
-                        importlib.invalidate_caches()
+                    except Exception:
+                        pass
+                if importlib.util.find_spec("depth_anything_3") is None:
+                    subprocess.check_call(
+                        [
+                            sys.executable,
+                            "-m",
+                            "pip",
+                            "install",
+                            "-q",
+                            "--no-cache-dir",
+                            "--no-deps",
+                            "--ignore-requires-python",
+                            DA3_REPO_GIT,
+                        ],
+                    )
+                importlib.invalidate_caches()
 
+            _prepare_headless_da3_runtime_env()
             from depth_anything_3.api import DepthAnything3
 
             cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "da3_video"
