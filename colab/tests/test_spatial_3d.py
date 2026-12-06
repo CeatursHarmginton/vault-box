@@ -624,3 +624,212 @@ def test_ldv_2x2_16bit_atlas_roundtrip_and_temporal_background_harvesting() -> N
     assert np.allclose(unaligned_on_cut, cur_full)
 
 
+def test_spatial_3d_per_file_granular_progress_and_concurrent_active_priority(tmp_path: Path) -> None:
+    """
+    Verify:
+      1. Video & image Spatial 3D inference emit fine-grained per-file progress (`spatialPercent`,
+         `framesDone`, `framesTotal`, `fps`, `subStage`, `mediaKind`).
+      2. A concurrent upload finishing for another file never overwrites the top Active Box
+         away from the file currently running Spatial 3D inference (`4.mp4`).
+      3. Backend `_upscale_progress_sig` treats per-file `spatialPercent`/`subStage` updates as real progress.
+    """
+    from types import SimpleNamespace
+    from backend.app.colab.client import ColabJob, ColabManager
+
+    cloud_root = tmp_path / "cloud_prog"
+    album_dir = cloud_root / "MixSet"
+    album_dir.mkdir(parents=True)
+    Image.new("RGB", (48, 48), color=(80, 120, 200)).save(album_dir / "1.jpg")
+    (album_dir / "4.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+
+    import threading as _th
+    img_uploaded_ev = _th.Event()
+
+    class _SlowImageUploadProvider(_FakeCloudProvider):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.vid_started_infer = False
+
+        async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> None:
+            if "4.mp4" in str(file_ref.get("name") or ""):
+                # Ensure 1.jpg finishes decode & inference first and sits in upload_file while 4.mp4 runs inference
+                await asyncio.sleep(0.06)
+            return await super().download_file(credentials, file_ref, local_path, progress)
+
+        async def upload_file(self, credentials: dict[str, Any], local_path: Path, target_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+            if "1.jpg" in local_path.name:
+                for _ in range(100):
+                    if self.vid_started_infer:
+                        break
+                    await asyncio.sleep(0.01)
+            res = await super().upload_file(credentials, local_path, target_ref, progress)
+            if "1.jpg" in local_path.name:
+                img_uploaded_ev.set()
+            return res
+
+    prov = _SlowImageUploadProvider(cloud_root)
+    g = _make_synthetic_gaussians(160)
+    fake_raw_pred = {
+        "xyz": g["xyz"],
+        "scales": g["scales"],
+        "quats": g["quats"],
+        "colors": g["colors_linear"],
+        "opacities": g["opacities"],
+        "width": 48,
+        "height": 48,
+        "f_px": 50.0,
+        "f_35mm": 30.0,
+        "device": "cuda",
+        "infer_ms": 18.0,
+    }
+    work_dirs = {
+        "input": tmp_path / "job_p" / "in",
+        "work": tmp_path / "job_p" / "work",
+        "output": tmp_path / "job_p" / "out",
+    }
+    for d in work_dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "mode": "optimize",
+        "is_optimize_page": True,
+        "source": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {},
+            "items": [{"id": "/MixSet", "path": "/MixSet", "name": "MixSet", "type": "folder"}],
+        },
+        "target": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {},
+            "folder": {"id": "/MixSet", "path": "/MixSet"},
+        },
+        "options": {
+            "optimize_mode": "spatial3d",
+            "spatial_3d": True,
+            "spatial_quality": "balanced",
+            "spatial_skip_existing": True,
+        },
+    }
+
+    job = JobState("job_sp_prog", payload)
+    snapshots: list[dict[str, Any]] = []
+    orig_set_up = job.set_upscale_progress
+
+    def _capture_set_up(data: dict[str, Any] | None = None, *, merge: bool = True) -> None:
+        orig_set_up(data, merge=merge)
+        snapshots.append(json.loads(json.dumps(job.upscale_progress)))
+
+    job.set_upscale_progress = _capture_set_up  # type: ignore[method-assign]
+
+    import time as _t
+
+    def _fake_vid_with_progress(in_vid: Path, out_mp4: Path, **kw: Any) -> dict[str, Any]:
+        prov.vid_started_infer = True
+        cb = kw.get("progress_cb")
+        if cb:
+            cb({"subStage": "depth_inference", "stage": "Đang ước lượng chiều sâu Video (36/120f)...", "framesDone": 36, "framesTotal": 120, "fps": 12.0, "etaSeconds": 7.0, "inferRatio": 0.30, "modelName": "DA3-Large"})
+            img_uploaded_ev.wait(timeout=1.5)
+            _t.sleep(0.05)
+            cb({"subStage": "bg_synthesis", "stage": "Đang tách nền & nội suy hậu cảnh 3D (72/120f)...", "framesDone": 72, "framesTotal": 120, "fps": 14.4, "etaSeconds": 3.3, "inferRatio": 0.65, "modelName": "DA3-Large"})
+            _t.sleep(0.03)
+            cb({"subStage": "encoding_atlas", "stage": "Đang mã hóa Video 3D LDV 2-Lớp (120/120f)...", "framesDone": 120, "framesTotal": 120, "fps": 16.0, "etaSeconds": 0.0, "inferRatio": 0.94, "modelName": "DA3-Large"})
+        out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42_depth" + b"\x11" * 64)
+        return {"format": "vbldv-2x2", "frames": 120, "inferMs": 160.0, "device": "cuda"}
+
+    with (
+        patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
+        patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=lambda *a, **kw: dict(fake_raw_pred)),
+        patch("colab.src.jobs.spatial_3d_pipeline.generate_video_depth_mp4_from_path", side_effect=_fake_vid_with_progress),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_sharp_from_vram"),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_video_depth_from_vram"),
+        patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": prov}),
+        patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": prov}),
+    ):
+        asyncio.run(run_spatial_3d_batch_job(job, work_dirs, payload["source"], payload["target"], payload["options"], prov, prov))
+
+    assert prov.vid_started_infer is True
+    # Every snapshot taken while 4.mp4 is actively in Stage 2 Spatial 3D must keep currentFile == "4.mp4"
+    # even when 1.jpg finishes its concurrent upload in Stage 3!
+    snaps_during_vid_infer = [
+        s for s in snapshots
+        if any(f.get("name") == "4.mp4" and f.get("activePhase") == "spatial3d" and f.get("status") == "active" for f in s.get("files", []))
+    ]
+    assert snaps_during_vid_infer
+    assert all(s.get("currentFile") == "4.mp4" and s.get("phase") == "predicting_3d" for s in snaps_during_vid_infer), snaps_during_vid_infer
+    # Confirm 1.jpg transitioned to done while 4.mp4 was still active in spatial3d
+    assert any(
+        any(f.get("name") == "1.jpg" and f.get("status") == "done" for f in s.get("files", []))
+        for s in snaps_during_vid_infer
+    )
+    vid_snaps = [s for s in snapshots if s.get("currentFile") == "4.mp4" and s.get("phase") == "predicting_3d"]
+    assert any(s.get("framesDone") == 36 and s.get("framesTotal") == 120 and s.get("mediaKind") == "video" for s in vid_snaps), vid_snaps
+    assert any(s.get("subStage") == "bg_synthesis" and float(s.get("spatialPercent") or 0) >= 60.0 for s in vid_snaps), vid_snaps
+    # Verify final done entry for 4.mp4 records frames
+    final_files = {f["name"]: f for f in job.upscale_progress.get("files", [])}
+    assert final_files["4.mp4"]["frames"] == 120
+    assert final_files["4.mp4"]["mediaKind"] == "video"
+    assert final_files["1.jpg"]["mediaKind"] == "image"
+
+    # Verify backend stall detection recognizes per-file subStage / spatialPercent changes as real progress
+    mgr = ColabManager.__new__(ColabManager)
+    mgr._persist_jobs_throttled = lambda force=False: None  # type: ignore[method-assign]
+    mgr._emit_job_update = lambda _j: None  # type: ignore[method-assign]
+    c_job = ColabJob(
+        id="c1",
+        mode="optimize",
+        file_id="f1",
+        name="optimize: MixSet",
+        status="running",
+        progress=0.5,
+        downloaded=0,
+        total=0,
+        speed=0.0,
+        message="",
+        output_path=None,
+        remote_job_id=None,
+        relative_dir=None,
+        drive_output_dir=None,
+        account_id=None,
+        created_at=100.0,
+        updated_at=100.0,
+        last_progress_at=100.0,
+        upscale_progress={"phase": "predicting_3d", "currentFile": "4.mp4", "spatialPercent": 30.0, "subStage": "depth_inference"},
+    )
+    mgr._apply_transfer_remote(
+        c_job,
+        {
+            "status": "running",
+            "upscaleProgress": {"phase": "predicting_3d", "currentFile": "4.mp4", "spatialPercent": 65.0, "subStage": "bg_synthesis", "framesDone": 72},
+        },
+    )
+    assert c_job.last_progress_at > 100.0
+    assert c_job.view()["isStalled"] is False
+
+    # Verify Depth Pro HD engine emits granular image sub-stage callbacks
+    from colab.src.ai_spatial_sharp import generate_depth_lama_vbsplat_from_rgb
+    img_events: list[dict[str, Any]] = []
+    rgb_sm = np.full((64, 80, 3), 128, dtype=np.uint8)
+
+    def _fake_dp(pil_im: Image.Image, **kwargs: Any):
+        pw, ph = pil_im.size
+        d = np.linspace(0.2, 0.8, ph * pw, dtype=np.float32).reshape(1, 1, ph, pw)
+        return d, 1.0, 8.0, float(pw), "apple/DepthPro-hf", SimpleNamespace(type="cuda")
+
+    with (
+        patch("colab.src.ai_spatial_sharp._predict_metric_depth_and_disparity", side_effect=_fake_dp),
+        patch("colab.src.ai_spatial_sharp._get_or_load_lama_inpainter", return_value=None),
+    ):
+        generate_depth_lama_vbsplat_from_rgb(rgb_sm, f_px=80.0, quality="compact", progress_cb=img_events.append)
+
+    sub_stages = [e.get("subStage") for e in img_events]
+    assert "depth_pro" in sub_stages
+    assert "occlusion_pull" in sub_stages
+    assert "surface_splats" in sub_stages
+    assert "packing_vbsplat" in sub_stages
+    assert "packed_vbsplat" in sub_stages
+    assert img_events[-1]["inferRatio"] == 1.0
+
+
+

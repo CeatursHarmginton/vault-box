@@ -4,6 +4,7 @@ import asyncio
 import base64
 import gzip
 import importlib.util
+import inspect
 import io
 import json
 import logging
@@ -17,7 +18,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import numpy as np
@@ -28,6 +29,15 @@ from pydantic import BaseModel, Field
 from .security import require_token
 
 logger = logging.getLogger("vaultbox.colab.spatial_sharp")
+
+
+def _emit_spatial_cb(progress_cb: Callable[[dict[str, Any]], None] | None, **fields: Any) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(fields)
+    except Exception:
+        pass
 
 router = APIRouter(prefix="/ai/spatial", tags=["colab-spatial-3d"], dependencies=[Depends(require_token)])
 
@@ -150,25 +160,37 @@ def ensure_sharp_installed(preload_weights: bool = True) -> dict[str, Any]:
     return get_spatial_3d_status()
 
 
+def _trim_host_and_cuda_memory() -> None:
+    """Force Python GC, Linux glibc `malloc_trim(0)` (crucial for Colab 12.7 GB System RAM!), and CUDA cache flush."""
+    import gc
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+    if "torch" in sys.modules:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def offload_sharp_from_vram() -> None:
-    """Move predictor off GPU to CPU RAM and flush CUDA cache so idle VRAM drops back to ~0 GB."""
-    global _SHARP_DEVICE, _IDLE_OFFLOAD_TIMER
+    """Release ML-SHARP from GPU VRAM and free host RAM (`sharp` reloads in <0.7s from local disk cache via mmap)."""
+    global _SHARP_PREDICTOR, _SHARP_DEVICE, _IDLE_OFFLOAD_TIMER
     with _MODEL_LOCK:
         if _IDLE_OFFLOAD_TIMER is not None:
             _IDLE_OFFLOAD_TIMER.cancel()
             _IDLE_OFFLOAD_TIMER = None
-        if _SHARP_PREDICTOR is not None and _SHARP_DEVICE == "cuda":
-            try:
-                import gc
-                import torch
-                _SHARP_PREDICTOR.to("cpu")
-                _SHARP_DEVICE = "cpu"
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                logger.info("[Spatial-3D] Offloaded ML-SHARP from GPU VRAM (idle memory freed).")
-            except Exception:
-                pass
+        if _SHARP_PREDICTOR is not None:
+            _SHARP_PREDICTOR = None
+            _SHARP_DEVICE = "cpu"
+            _trim_host_and_cuda_memory()
+            logger.info("[Spatial-3D] Released ML-SHARP from GPU VRAM & host RAM.")
 
 
 def _schedule_idle_vram_offload(delay_sec: float = _IDLE_VRAM_TIMEOUT_SEC) -> None:
@@ -255,7 +277,10 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
                 ckpt_file = legacy_ckpt
 
         if ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000:
-            state_dict = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+            try:
+                state_dict = torch.load(ckpt_file, map_location="cpu", weights_only=True, mmap=True)
+            except TypeError:
+                state_dict = torch.load(ckpt_file, map_location="cpu", weights_only=True)
         else:
             state_dict = torch.hub.load_state_dict_from_url(
                 SHARP_DEFAULT_MODEL_URL,
@@ -268,7 +293,7 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
         predictor = create_predictor(PredictorParams())
         predictor.load_state_dict(state_dict)
         del state_dict
-        gc.collect()
+        _trim_host_and_cuda_memory()
         predictor.eval()
         predictor.to(device_str)
 
@@ -565,10 +590,20 @@ def predict_raw_splats_from_rgb(
     img_rgb: np.ndarray,
     f_px: float,
     f_35mm: float,
+    *,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run neural 3D Gaussian prediction ONLY (no gzip packing) and immediately flush CUDA activation cache."""
     global _SHARP_LAST_USED
     t0 = time.perf_counter()
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="loading_model",
+        stage="Đang nạp mô hình Apple ML-SHARP...",
+        inferRatio=0.08,
+        stepIndex=1,
+        stepTotal=4,
+    )
     predictor, device = _get_or_load_predictor()
 
     import torch
@@ -578,6 +613,14 @@ def predict_raw_splats_from_rgb(
     height, width = img_rgb.shape[:2]
     internal_shape = (1536, 1536)
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="sharp_infer",
+        stage=f"Đang suy luận 3D Gaussians ({width}x{height})...",
+        inferRatio=0.28,
+        stepIndex=2,
+        stepTotal=4,
+    )
     with torch.inference_mode():
         image_pt = torch.from_numpy(np.ascontiguousarray(img_rgb)).float().to(device).permute(2, 0, 1) / 255.0
         disparity_factor = torch.tensor([f_px / float(width)], dtype=torch.float32, device=device)
@@ -600,6 +643,14 @@ def predict_raw_splats_from_rgb(
         gaussians_ndc = predictor(image_resized_pt, disparity_factor)
         del image_resized_pt
 
+        _emit_spatial_cb(
+            progress_cb,
+            subStage="unproject_gaussians",
+            stage="Đang chiếu điểm 3D & trích xuất tensor...",
+            inferRatio=0.68,
+            stepIndex=3,
+            stepTotal=4,
+        )
         intrinsics = torch.tensor(
             [
                 [f_px, 0.0, width / 2.0, 0.0],
@@ -653,9 +704,22 @@ def predict_raw_splats_from_rgb(
     }
 
 
-def pack_raw_splats_result(raw_pred: dict[str, Any], quality: str = "balanced") -> tuple[bytes, dict[str, Any]]:
+def pack_raw_splats_result(
+    raw_pred: dict[str, Any],
+    quality: str = "balanced",
+    *,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
     """CPU-bound quantization + gzip packing (can run in parallel thread pool while GPU predicts next photo)."""
     t_pack = time.perf_counter()
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="packing_vbsplat",
+        stage="Đang lượng tử hóa & nén .vbsplat...",
+        inferRatio=0.86,
+        stepIndex=4,
+        stepTotal=4,
+    )
     blob, meta = pack_vbsplat_bytes(
         xyz=raw_pred["xyz"],
         scales=raw_pred["scales"],
@@ -671,6 +735,16 @@ def pack_raw_splats_result(raw_pred: dict[str, Any], quality: str = "balanced") 
     meta["device"] = raw_pred["device"]
     meta["inferMs"] = raw_pred["infer_ms"]
     meta["packMs"] = round((time.perf_counter() - t_pack) * 1000.0, 1)
+    _trim_host_and_cuda_memory()
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="packed_vbsplat",
+        stage="Đã đóng gói xong cảnh 3D (.vbsplat)",
+        inferRatio=1.0,
+        stepIndex=4,
+        stepTotal=4,
+        splats=int(meta.get("numSplats") or 0),
+    )
     return blob, meta
 
 
@@ -731,44 +805,32 @@ DEPTH_IMAGE_FALLBACK_CANDIDATES = (
 _WORLD_DIFF_LOCK = threading.Lock()
 _WORLD_DIFF_PIPE: Any = None
 _WORLD_DIFF_UNAVAILABLE = False
-WORLD_DIFFUSION_MODEL_ID = "stabilityai/stable-diffusion-2-inpainting"
+WORLD_DIFFUSION_CANDIDATES = (
+    "sd2-community/stable-diffusion-2-inpainting",
+    "stable-diffusion-v1-5/stable-diffusion-inpainting",
+)
 
 
 def offload_world_diffusion_from_vram() -> None:
-    """Release Generative World Diffusion pipeline from GPU VRAM so Phase 2 has full T4 memory."""
+    """Release Generative World Diffusion pipeline from GPU VRAM & host RAM so Phase 2 has full memory."""
     global _WORLD_DIFF_PIPE
     with _WORLD_DIFF_LOCK:
         if _WORLD_DIFF_PIPE is not None:
-            try:
-                _WORLD_DIFF_PIPE = None
-                import gc
-                import torch
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            _WORLD_DIFF_PIPE = None
+            _trim_host_and_cuda_memory()
 
 
 def offload_image_depth_from_vram() -> None:
-    """Move still-image Apple Depth Pro / fallback depth model off GPU VRAM when idle."""
-    global _DEPTH_IMAGE_DEVICE, _DEPTH_IMAGE_TIMER
+    """Release Apple Depth Pro / fallback image depth model from VRAM & host RAM (cached on local SSD)."""
+    global _DEPTH_IMAGE_PIPE, _DEPTH_IMAGE_DEVICE, _DEPTH_IMAGE_TIMER
     with _DEPTH_IMAGE_LOCK:
         if _DEPTH_IMAGE_TIMER is not None:
             _DEPTH_IMAGE_TIMER.cancel()
             _DEPTH_IMAGE_TIMER = None
-        if _DEPTH_IMAGE_PIPE is not None and _DEPTH_IMAGE_DEVICE == "cuda":
-            try:
-                import gc
-                import torch
-                _, model, _, _ = _DEPTH_IMAGE_PIPE
-                model.to("cpu")
-                _DEPTH_IMAGE_DEVICE = "cpu"
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+        if _DEPTH_IMAGE_PIPE is not None:
+            _DEPTH_IMAGE_PIPE = None
+            _DEPTH_IMAGE_DEVICE = "cpu"
+            _trim_host_and_cuda_memory()
 
 
 def _schedule_idle_image_depth_offload(delay_sec: float = 45.0) -> None:
@@ -840,6 +902,7 @@ def _get_or_load_image_depth_model() -> tuple[Any, Any, Any, str, bool]:
                     DEPTH_PRO_MODEL_ID,
                     cache_dir=str(cache_dir),
                     torch_dtype=dt,
+                    low_cpu_mem_usage=True,
                     attn_implementation="sdpa",
                 )
             except Exception:
@@ -847,6 +910,7 @@ def _get_or_load_image_depth_model() -> tuple[Any, Any, Any, str, bool]:
                     DEPTH_PRO_MODEL_ID,
                     cache_dir=str(cache_dir),
                     torch_dtype=dt,
+                    low_cpu_mem_usage=True,
                 )
             model.eval()
             model.to(dev_str)
@@ -1157,7 +1221,10 @@ def _gpu_depth_smooth_and_occlusion_pull(
     dev = d_norm_t.device
     h, w = int(d_norm_t.shape[2]), int(d_norm_t.shape[3])
 
-    rgb_t = torch.from_numpy(rgb_arr).to(device=dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
+    rgb_writable = np.ascontiguousarray(rgb_arr, dtype=np.uint8)
+    if not rgb_writable.flags.writeable:
+        rgb_writable = rgb_writable.copy()
+    rgb_t = torch.from_numpy(rgb_writable).to(device=dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
     rgb_norm = rgb_t / 255.0
 
     # 1. RGB-guided 5x5 Joint Bilateral depth refinement
@@ -1494,6 +1561,7 @@ def generate_depth_lama_vbsplat_from_rgb(
     f_35mm: float = 30.0,
     *,
     quality: str = "balanced",
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """
     Generate a watertight, multi-layer `.vbsplat` (`VBS1`) scene using Apple Depth Pro (`apple/DepthPro-hf`)
@@ -1511,10 +1579,27 @@ def generate_depth_lama_vbsplat_from_rgb(
     pil_resized = Image.fromarray(img_rgb).resize((w, h), Image.Resampling.LANCZOS)
     rgb_arr = np.asarray(pil_resized, dtype=np.uint8)
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="depth_pro",
+        stage=f"Đang ước lượng chiều sâu Apple Depth Pro ({w}x{h})...",
+        inferRatio=0.08,
+        stepIndex=1,
+        stepTotal=5,
+    )
     # 1. Metric Depth + Auto-Calibrated Focal Length via Apple Depth Pro (with safe V2-Large fallback)
     d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
         pil_resized,
         allow_auto_focal=(abs(float(f_35mm or 30.0) - 30.0) < 0.05),
+    )
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="occlusion_pull",
+        stage="Đang tách lớp & làm mịn biên 3D (GPU)...",
+        inferRatio=0.38,
+        stepIndex=2,
+        stepTotal=5,
+        modelName=depth_model_id,
     )
     radius_px = max(64, min(156, int(round(max(h, w) * 0.115))))
     d_norm, bg_d, inpainted_rgb, layer2_mask, mid_air_bridge, lama_mask, mid_occ_mask, near_lama_mask = _gpu_depth_smooth_and_occlusion_pull(
@@ -1537,9 +1622,25 @@ def generate_depth_lama_vbsplat_from_rgb(
         lama = _get_or_load_lama_inpainter()
         if lama is not None:
             try:
+                _emit_spatial_cb(
+                    progress_cb,
+                    subStage="lama_pass1",
+                    stage="Đang phục hồi hậu cảnh ẩn LaMa HD (Pass 1/2)...",
+                    inferRatio=0.52,
+                    stepIndex=3,
+                    stepTotal=5,
+                )
                 pass1_rgb = _run_lama_hd_inpaint(inpainted_rgb, lama_mask, lama, max_inpaint_edge=1280)
                 if mid_occ_mask is not None and near_lama_mask is not None:
                     try:
+                        _emit_spatial_cb(
+                            progress_cb,
+                            subStage="lama_pass2",
+                            stage="Đang phục hồi trung cảnh LaMa HD (Pass 2/2)...",
+                            inferRatio=0.68,
+                            stepIndex=3,
+                            stepTotal=5,
+                        )
                         # Seed midground pass with original midground pixels outside `near_lama_mask`
                         mid_seed = rgb_arr.copy()
                         mid_seed[near_lama_mask] = pass1_rgb[near_lama_mask]
@@ -1627,6 +1728,14 @@ def generate_depth_lama_vbsplat_from_rgb(
     nb = len(b_u)
 
     # Surface-tangent anisotropic scales & quaternions on Layer-1 (watertight on steep slopes!)
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="surface_splats",
+        stage="Đang dựng Splats bề mặt Surface-Tangent 3D...",
+        inferRatio=0.80,
+        stepIndex=4,
+        stepTotal=5,
+    )
     sx_full, sy_full, sz_full, quats_full = _compute_surface_tangent_splats_2d(
         u_2d, v_2d, z, du=du, dv=dv, overlap=1.20
     )
@@ -1724,6 +1833,14 @@ def generate_depth_lama_vbsplat_from_rgb(
     s2 = np.clip(np.round(((s_log_z - s_min_2) / max(1e-5, s_max_2 - s_min_2)) * 255.0), 0, 255).astype(np.uint8)
     q_quats = np.clip(np.rint((quats_flat * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="packing_vbsplat",
+        stage="Đang lượng tử hóa & nén .vbsplat...",
+        inferRatio=0.92,
+        stepIndex=5,
+        stepTotal=5,
+    )
     raw_soa = b"".join([
         qu.tobytes(), qv.tobytes(), qd.tobytes(),
         s0.tobytes(), s1.tobytes(), s2.tobytes(),
@@ -1765,6 +1882,16 @@ def generate_depth_lama_vbsplat_from_rgb(
     hdr_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     blob = VBSPLAT_MAGIC + struct.pack("<I", len(hdr_bytes)) + hdr_bytes + gz_soa
     meta["compressedBytes"] = len(blob)
+    _trim_host_and_cuda_memory()
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="packed_vbsplat",
+        stage="Đã dựng xong cảnh 3D Depth Pro",
+        inferRatio=1.0,
+        stepIndex=5,
+        stepTotal=5,
+        splats=int(n),
+    )
     return blob, meta
 
 
@@ -1808,11 +1935,25 @@ def _get_or_load_world_diffusion_inpainter() -> Any | None:
 
             cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "world_diffusion"
             cache_dir.mkdir(parents=True, exist_ok=True)
-            pipe = AutoPipelineForInpainting.from_pretrained(
-                WORLD_DIFFUSION_MODEL_ID,
-                torch_dtype=torch.float16,
-                cache_dir=str(cache_dir),
-            )
+            pipe = None
+            loaded_mid = ""
+            last_diff_exc: Exception | None = None
+            for cand_id in WORLD_DIFFUSION_CANDIDATES:
+                try:
+                    pipe = AutoPipelineForInpainting.from_pretrained(
+                        cand_id,
+                        torch_dtype=torch.float16,
+                        low_cpu_mem_usage=True,
+                        cache_dir=str(cache_dir),
+                    )
+                    loaded_mid = cand_id
+                    break
+                except Exception as c_exc:
+                    last_diff_exc = c_exc
+                    logger.warning("[Spatial-3D] World Diffusion candidate %s unavailable: %s", cand_id, c_exc)
+            if pipe is None:
+                assert last_diff_exc is not None
+                raise last_diff_exc
             pipe.set_progress_bar_config(disable=True)
             if hasattr(pipe, "enable_attention_slicing"):
                 pipe.enable_attention_slicing()
@@ -1820,7 +1961,7 @@ def _get_or_load_world_diffusion_inpainter() -> Any | None:
                 pipe.enable_vae_slicing()
             pipe.to("cuda")
             _WORLD_DIFF_PIPE = pipe
-            logger.info("[Spatial-3D] Generative World Diffusion Inpainter ready on CUDA (%s)", WORLD_DIFFUSION_MODEL_ID)
+            logger.info("[Spatial-3D] Generative World Diffusion Inpainter ready on CUDA (%s)", loaded_mid)
             return _WORLD_DIFF_PIPE
         except Exception as exc:
             logger.warning("[Spatial-3D] World Diffusion unavailable, falling back to Multi-Scale LaMa HD: %s", exc)
@@ -1842,6 +1983,7 @@ def _run_generative_world_inpaint_pass(
     prompt: str,
     strength: float = 0.84,
     steps: int = 22,
+    step_cb: Callable[[int, int], None] | None = None,
 ) -> tuple[np.ndarray, str]:
     """
     First pre-harmonizes masked zones via LaMa structural prior, then synthesizes crisp photorealistic
@@ -1866,18 +2008,33 @@ def _run_generative_world_inpaint_pass(
 
             img_in = Image.fromarray(base_filled, mode="RGB").resize((dw, dh), Image.Resampling.LANCZOS)
             msk_in = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L").resize((dw, dh), Image.Resampling.NEAREST)
+            total_steps = max(1, int(round(steps * strength)))
+            pipe_kwargs: dict[str, Any] = {
+                "prompt": prompt,
+                "negative_prompt": "person, human, face, body, hands, text, watermark, frame, border, black bars, blurry, deformed",
+                "image": img_in,
+                "mask_image": msk_in,
+                "num_inference_steps": steps,
+                "strength": strength,
+                "guidance_scale": 6.5,
+            }
+            if step_cb is not None:
+                try:
+                    sig = inspect.signature(diff_pipe.__call__ if callable(diff_pipe) else diff_pipe)
+                    if "callback_on_step_end" in sig.parameters:
+                        def _on_step_end(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
+                            try:
+                                step_cb(min(total_steps, int(step_idx) + 1), total_steps)
+                            except Exception:
+                                pass
+                            return cb_kwargs
+                        pipe_kwargs["callback_on_step_end"] = _on_step_end
+                except Exception:
+                    pass
             with torch.inference_mode():
                 gen = torch.Generator(device="cuda").manual_seed(2026)
-                out_pil = diff_pipe(
-                    prompt=prompt,
-                    negative_prompt="person, human, face, body, hands, text, watermark, frame, border, black bars, blurry, deformed",
-                    image=img_in,
-                    mask_image=msk_in,
-                    num_inference_steps=steps,
-                    strength=strength,
-                    guidance_scale=6.5,
-                    generator=gen,
-                ).images[0]
+                pipe_kwargs["generator"] = gen
+                out_pil = diff_pipe(**pipe_kwargs).images[0]
             if out_pil.size != (w, h):
                 out_pil = out_pil.resize((w, h), Image.Resampling.LANCZOS)
             diff_arr = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
@@ -1901,6 +2058,7 @@ def generate_generative_world_vbsplat_from_rgb(
     f_35mm: float = 30.0,
     *,
     quality: str = "balanced",
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """
     Generate an explorable 3D World `.vbsplat` (`VBS1`, 1.65M - 4.2M Gaussians) on Colab T4 16GB:
@@ -1925,6 +2083,15 @@ def generate_generative_world_vbsplat_from_rgb(
     offload_sharp_from_vram()
     offload_video_depth_from_vram()
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="loading_diffusion",
+        stage="Đang nạp mô hình Generative World Diffusion & LaMa...",
+        inferRatio=0.04,
+        stepIndex=1,
+        stepTotal=6,
+    )
+
     # -------------------------------------------------------------------------
     # PHASE 1A: Generative 3D World Outpainting (+22% per side -> 1.44x FOV)
     # -------------------------------------------------------------------------
@@ -1948,6 +2115,14 @@ def generate_generative_world_vbsplat_from_rgb(
     lama = _get_or_load_lama_inpainter()
     diff_pipe = _get_or_load_world_diffusion_inpainter()
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="world_outpaint",
+        stage="Đang mở rộng không gian ngoại vi 3D (+22% FOV)...",
+        inferRatio=0.08,
+        stepIndex=2,
+        stepTotal=6,
+    )
     world_rgb, world_gen_backend = _run_generative_world_inpaint_pass(
         seed_world,
         outpaint_mask,
@@ -1956,13 +2131,30 @@ def generate_generative_world_vbsplat_from_rgb(
         prompt="seamless wide-angle environment extension, natural background scenery, architectural continuation, consistent lighting, sharp details",
         strength=0.85,
         steps=22,
+        step_cb=lambda s, tot: _emit_spatial_cb(
+            progress_cb,
+            subStage="world_outpaint",
+            stage=f"Đang mở rộng thế giới 3D (Diffusion {s}/{tot})...",
+            inferRatio=round(0.08 + 0.26 * (s / max(1, tot)), 3),
+            stepIndex=2,
+            stepTotal=6,
+        ),
     )
-    # Restore 100% crisp original pixels inside the central camera frustum
+    # Restore 100% crisp original pixels inside the central camera frustum & free outpaint seed buffers
     world_rgb[pad_y : pad_y + ch, pad_x : pad_x + cw] = center_arr
+    del seed_world, blurred_seed, center_arr, center_pil
 
     # -------------------------------------------------------------------------
     # PHASE 1B: Unified Apple Depth Pro Metric Geometry & 2-Strata Disocclusion
     # -------------------------------------------------------------------------
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="world_depth_pro",
+        stage="Đang ước lượng chiều sâu toàn cảnh (Apple Depth Pro)...",
+        inferRatio=0.38,
+        stepIndex=3,
+        stepTotal=6,
+    )
     world_pil = Image.fromarray(world_rgb, mode="RGB")
     d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
         world_pil,
@@ -1976,6 +2168,14 @@ def generate_generative_world_vbsplat_from_rgb(
 
     # Synthesize deep hidden background textures via Diffusion + LaMa before unloading Diffusion VRAM
     if np.any(layer2_mask):
+        _emit_spatial_cb(
+            progress_cb,
+            subStage="world_bg_inpaint",
+            stage="Đang vẽ hậu cảnh 3D ẩn (Diffusion + LaMa)...",
+            inferRatio=0.48,
+            stepIndex=4,
+            stepTotal=6,
+        )
         inpainted_bg_rgb, _ = _run_generative_world_inpaint_pass(
             bg_seed_rgb,
             lama_mask,
@@ -1984,6 +2184,14 @@ def generate_generative_world_vbsplat_from_rgb(
             prompt="clean unobstructed background environment, natural room wall floor sky foliage texture, sharp focus, consistent lighting",
             strength=0.78,
             steps=18,
+            step_cb=lambda s, tot: _emit_spatial_cb(
+                progress_cb,
+                subStage="world_bg_inpaint",
+                stage=f"Đang vẽ hậu cảnh 3D ẩn ({s}/{tot})...",
+                inferRatio=round(0.48 + 0.14 * (s / max(1, tot)), 3),
+                stepIndex=4,
+                stepTotal=6,
+            ),
         )
         if mid_occ_mask is not None and near_lama_mask is not None:
             mid_seed = world_rgb.copy()
@@ -1996,12 +2204,23 @@ def generate_generative_world_vbsplat_from_rgb(
                 prompt="natural continuous midground surface texture, sharp details, consistent lighting",
                 strength=0.72,
                 steps=16,
+                step_cb=lambda s, tot: _emit_spatial_cb(
+                    progress_cb,
+                    subStage="world_mid_inpaint",
+                    stage=f"Đang vẽ trung cảnh 3D ẩn ({s}/{tot})...",
+                    inferRatio=round(0.62 + 0.12 * (s / max(1, tot)), 3),
+                    stepIndex=4,
+                    stepTotal=6,
+                ),
             )
             inpainted_bg_rgb[mid_occ_mask] = mid_inpainted[mid_occ_mask]
     else:
         inpainted_bg_rgb = bg_seed_rgb
 
-    # Release Phase 1 generative inpainting models from GPU VRAM before Phase 2!
+    # Release Phase 1 generative inpainting models & temp masks from GPU VRAM + host RAM before Phase 2!
+    del bg_seed_rgb, lama_mask, mid_occ_mask, near_lama_mask, world_pil
+    diff_pipe = None
+    lama = None
     offload_world_diffusion_from_vram()
     offload_image_depth_from_vram()
 
@@ -2040,6 +2259,14 @@ def generate_generative_world_vbsplat_from_rgb(
     f_px_orig = float(orig_w) * (eff_f35 / 36.0)
     if is_sharp_installed():
         try:
+            _emit_spatial_cb(
+                progress_cb,
+                subStage="sharp_fusion",
+                stage="Đang hợp nhất lõi Apple ML-SHARP 3DGS...",
+                inferRatio=0.78,
+                stepIndex=5,
+                stepTotal=6,
+            )
             sharp_raw = predict_raw_splats_from_rgb(img_rgb, f_px_orig, eff_f35)
             s_xyz = np.asarray(sharp_raw["xyz"], dtype=np.float32)
             s_scales = np.asarray(sharp_raw["scales"], dtype=np.float32)
@@ -2143,11 +2370,17 @@ def generate_generative_world_vbsplat_from_rgb(
             colors_parts.append(col_l3)
             opa_parts.append(opa_l3)
 
+    del sx_w, sy_w, sz_w, quats_w, world_rgb, inpainted_bg_rgb, u_2d, v_2d, z_world, d_norm, bg_d, layer2_mask, mid_air_bridge
     xyz_all = np.concatenate(xyz_parts, axis=0)
+    del xyz_parts
     scales_all = np.concatenate(scales_parts, axis=0)
+    del scales_parts
     quats_all = np.concatenate(quats_parts, axis=0)
+    del quats_parts
     colors_all = np.concatenate(colors_parts, axis=0)
+    del colors_parts
     opa_all = np.concatenate(opa_parts, axis=0)
+    del opa_parts
 
     max_world_splats = WORLD_QUALITY_MAX_SPLATS.get(q_key, WORLD_QUALITY_MAX_SPLATS["balanced"])
     diag_orig = math.sqrt(u_span_orig * u_span_orig + v_span_orig * v_span_orig)
@@ -2155,6 +2388,14 @@ def generate_generative_world_vbsplat_from_rgb(
     wide_lat_y = round(wide_lat_x * 0.82, 4)
     wide_dolly_z = round(max(0.55, min(1.45, 0.52 * z_near)), 4)
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="packing_vbsplat",
+        stage="Đang nén thế giới 3D (.vbsplat)...",
+        inferRatio=0.92,
+        stepIndex=6,
+        stepTotal=6,
+    )
     infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
     blob, meta = pack_vbsplat_bytes(
         xyz=xyz_all,
@@ -2179,6 +2420,17 @@ def generate_generative_world_vbsplat_from_rgb(
             "device": "cuda" if device.type == "cuda" else "cpu",
             "inferMs": infer_ms,
         },
+    )
+    del xyz_all, scales_all, quats_all, colors_all, opa_all
+    _trim_host_and_cuda_memory()
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="packed_vbsplat",
+        stage="Đã dựng xong Thế giới 3D",
+        inferRatio=1.0,
+        stepIndex=6,
+        stepTotal=6,
+        splats=int(meta.get("numSplats") or 0),
     )
     return blob, meta
 
@@ -2226,43 +2478,21 @@ LDV_STAMP_SIZE = 12  # Bottom-right 12x12 barcode: left 6px = 250, right 6px = 1
 
 
 def offload_video_depth_from_vram() -> None:
-    """Move DA3, video & image depth models (and LaMa) off GPU VRAM to CPU RAM when idle."""
-    global _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_TIMER, _DA3_VIDEO_DEVICE, _LAMA_MODEL
+    """Release DA3, video & image depth models, and LaMa from VRAM & host RAM to stay well under Colab's 12.7 GB RAM."""
+    global _DEPTH_VIDEO_PIPE, _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_TIMER, _DA3_VIDEO_MODEL, _DA3_VIDEO_DEVICE, _LAMA_MODEL
     offload_image_depth_from_vram()
     with _LAMA_LOCK:
         if _LAMA_MODEL is not None:
-            try:
-                import torch
-                if hasattr(_LAMA_MODEL, "model") and hasattr(_LAMA_MODEL.model, "to"):
-                    _LAMA_MODEL.model.to("cpu")
-                    _LAMA_MODEL.device = torch.device("cpu")
-            except Exception:
-                pass
+            _LAMA_MODEL = None
     with _DEPTH_VIDEO_LOCK:
         if _DEPTH_VIDEO_TIMER is not None:
             _DEPTH_VIDEO_TIMER.cancel()
             _DEPTH_VIDEO_TIMER = None
-        if _DA3_VIDEO_MODEL is not None and _DA3_VIDEO_DEVICE == "cuda":
-            try:
-                _DA3_VIDEO_MODEL.to("cpu")
-                _DA3_VIDEO_DEVICE = "cpu"
-            except Exception:
-                pass
-        if _DEPTH_VIDEO_PIPE is not None and _DEPTH_VIDEO_DEVICE == "cuda":
-            try:
-                _, model, _ = _DEPTH_VIDEO_PIPE
-                model.to("cpu")
-                _DEPTH_VIDEO_DEVICE = "cpu"
-            except Exception:
-                pass
-        try:
-            import gc
-            import torch
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        _DA3_VIDEO_MODEL = None
+        _DA3_VIDEO_DEVICE = "cpu"
+        _DEPTH_VIDEO_PIPE = None
+        _DEPTH_VIDEO_DEVICE = "cpu"
+    _trim_host_and_cuda_memory()
 
 
 def _schedule_idle_video_depth_offload(delay_sec: float = 45.0) -> None:
@@ -2320,7 +2550,17 @@ def _try_get_or_load_da3_video_model() -> tuple[Any, Any, str] | None:
                                 [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing_light],
                             )
                         subprocess.check_call(
-                            [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--no-deps", DA3_REPO_GIT],
+                            [
+                                sys.executable,
+                                "-m",
+                                "pip",
+                                "install",
+                                "-q",
+                                "--no-cache-dir",
+                                "--no-deps",
+                                "--ignore-requires-python",
+                                DA3_REPO_GIT,
+                            ],
                         )
                         importlib.invalidate_caches()
 
@@ -2814,6 +3054,7 @@ def generate_video_depth_mp4_from_path(
     *,
     max_fps: float = 24.0,
     max_long_edge: int = 768,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     Generate a 2-Layer 16-bit Layered Depth Video (`LDV 2x2`, H.264 `-crf 12`) companion stream on Colab T4:
@@ -2828,6 +3069,14 @@ def generate_video_depth_mp4_from_path(
     offload_world_diffusion_from_vram()
     offload_image_depth_from_vram()
 
+    _emit_spatial_cb(
+        progress_cb,
+        subStage="probing_video",
+        stage="Đang phân tích thông số Video & nạp mô hình 3D...",
+        inferRatio=0.02,
+        framesDone=0,
+        framesTotal=0,
+    )
     orig_w, orig_h, src_fps, dur_sec = _probe_video_info(video_path)
     import torch
     import torch.nn.functional as F
@@ -2849,10 +3098,43 @@ def generate_video_depth_mp4_from_path(
     if device.type != "cuda":
         eff_max_edge = min(eff_max_edge, 512)
     target_fps = round(min(src_fps, max_fps if device.type == "cuda" else 12.0), 3)
+    est_total_frames = max(1, int(round(dur_sec * target_fps))) if dur_sec > 0 else 0
     scale = min(1.0, float(eff_max_edge) / float(max(orig_w, orig_h)))
     dw = max(64, int(round(orig_w * scale / 4.0) * 4))
     dh = max(64, int(round(orig_h * scale / 4.0) * 4))
     atlas_w, atlas_h = dw * 2, dh * 2
+
+    def _emit_vid_prog(
+        sub_stage: str,
+        stage_lbl: str,
+        work_frames: float,
+        *,
+        infer_ratio_override: float | None = None,
+    ) -> None:
+        tot_f = max(est_total_frames, int(round(work_frames))) if est_total_frames > 0 else 0
+        done_f = max(0, int(round(work_frames)))
+        elapsed_s = max(0.05, time.perf_counter() - t0)
+        cur_fps = round(work_frames / elapsed_s, 2) if (work_frames >= 2 and elapsed_s >= 0.4) else 0.0
+        eta_s = round((tot_f - done_f) / max(0.1, cur_fps), 1) if (tot_f > done_f and cur_fps > 0.05) else 0.0
+        if infer_ratio_override is not None:
+            ratio = max(0.0, min(1.0, float(infer_ratio_override)))
+        elif tot_f > 0:
+            ratio = max(0.04, min(0.95, 0.04 + 0.91 * (work_frames / float(tot_f))))
+        else:
+            ratio = min(0.90, 0.08 + 0.78 * (1.0 - math.exp(-work_frames / 120.0)))
+        _emit_spatial_cb(
+            progress_cb,
+            subStage=sub_stage,
+            stage=stage_lbl,
+            framesDone=done_f,
+            framesTotal=tot_f,
+            fps=cur_fps,
+            etaSeconds=eta_s,
+            inferRatio=round(ratio, 3),
+            modelName=str(depth_model_id),
+        )
+
+    _emit_vid_prog("loading_model", f"Đã nạp {depth_model_id} · Đang giải mã Video ({dw}x{dh} @ {target_fps:g}fps)...", 0.0, infer_ratio_override=0.04)
 
     dec_cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -2886,7 +3168,7 @@ def generate_video_depth_mp4_from_path(
 
     da3_chunk_size = 14
     da3_overlap = 4
-    subvideo_len = 36 if device.type == "cuda" else 16
+    subvideo_len = 24 if device.type == "cuda" else 12
 
     prev_da3_tail: np.ndarray | None = None
     prev_da3_tail_pil: list[Image.Image] = []
@@ -2993,6 +3275,13 @@ def generate_video_depth_mp4_from_path(
                         local_chunks.append(disp_chunk)
 
                     pos += max(1, take_new)
+                    cur_f_est = total_frames + min(n_f, pos) * 0.55
+                    tot_lbl = f"/{max(est_total_frames, total_frames + n_f)}f" if est_total_frames > 0 else "f"
+                    _emit_vid_prog(
+                        "depth_inference",
+                        f"Đang ước lượng chiều sâu Video ({total_frames + min(n_f, pos)}{tot_lbl} · {depth_model_id})...",
+                        cur_f_est,
+                    )
 
                 merged_disp = np.concatenate(local_chunks, axis=0)[:n_f]
                 tail_n = min(da3_overlap, len(merged_disp))
@@ -3028,6 +3317,14 @@ def generate_video_depth_mp4_from_path(
             refined_b = _refine_joint_bilateral_gpu(sub_rgb, pred)
             for i in range(len(sub_rgb)):
                 raw_disps.append(refined_b[i])
+            done_in_win = min(n_f, b0 + len(sub_rgb))
+            cur_f_est = total_frames + done_in_win * 0.55
+            tot_lbl = f"/{max(est_total_frames, total_frames + n_f)}f" if est_total_frames > 0 else "f"
+            _emit_vid_prog(
+                "depth_inference",
+                f"Đang ước lượng chiều sâu Video ({total_frames + done_in_win}{tot_lbl} · {depth_model_id})...",
+                cur_f_est,
+            )
         return raw_disps
 
     def _process_subvideo_window(rgb_window: list[np.ndarray]) -> None:
@@ -3073,15 +3370,30 @@ def generate_video_depth_mp4_from_path(
 
             norm_disps.append(ema_depth)
 
+        win_n = len(rgb_window)
+        tot_lbl = f"/{max(est_total_frames, total_frames + win_n)}f" if est_total_frames > 0 else "f"
+        _emit_vid_prog(
+            "bg_synthesis",
+            f"Đang tách nền & nội suy hậu cảnh 3D ({total_frames + win_n}{tot_lbl})...",
+            total_frames + win_n * 0.72,
+        )
         l2_disps, l2_rgbs = _synthesize_temporal_background_subvideo(
             rgb_window, norm_disps, cuts, device=device, lama=lama
         )
 
         assert enc_proc.stdin is not None
-        for d1, d2, r2 in zip(norm_disps, l2_disps, l2_rgbs):
+        for idx_f, (d1, d2, r2) in enumerate(zip(norm_disps, l2_disps, l2_rgbs), 1):
             atlas_frame = pack_ldv_2x2_atlas_frame(d1, d2, r2)
             enc_proc.stdin.write(atlas_frame.tobytes())
             total_frames += 1
+            if (idx_f % 12) == 0 or idx_f == win_n:
+                _emit_vid_prog(
+                    "encoding_atlas",
+                    f"Đang mã hóa Video 3D LDV 2-Lớp ({total_frames}{tot_lbl})...",
+                    float(total_frames),
+                )
+        del raw_disps, norm_disps, l2_disps, l2_rgbs, lumas, luma_diffs
+        _trim_host_and_cuda_memory()
 
     try:
         win_buf: list[np.ndarray] = []
@@ -3108,6 +3420,12 @@ def generate_video_depth_mp4_from_path(
         try:
             if enc_proc.stdin:
                 enc_proc.stdin.close()
+            _emit_vid_prog(
+                "finalizing_mp4",
+                f"Đang hoàn tất luồng MP4 chiều sâu 3D ({total_frames}f)...",
+                float(total_frames),
+                infer_ratio_override=0.97,
+            )
             enc_proc.wait(timeout=45)
         except Exception:
             enc_proc.kill()
