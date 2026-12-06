@@ -8739,6 +8739,111 @@ def test_pikpak_ram_refresh_syncs_new_refresh_token_to_cloudflare_with_retry(mon
     assert sess.has_unsynced_server_tokens() is False
 
 
+def test_terabox_create_folder_retries_transient_error_and_checks_existing():
+    class Session:
+        base = "https://www.terabox.com"
+
+        def __init__(self, *, exists_after_error=False):
+            self.exists_after_error = exists_after_error
+            self.create_calls = 0
+            self.refreshed = 0
+
+        def params(self, **extra):
+            return extra
+
+        def headers(self):
+            return {}
+
+        async def bootstrap_tokens(self, *, force=False):
+            self.refreshed += 1
+
+        async def request_json(self, method, url, *, context, **kwargs):
+            if context.startswith("create folder"):
+                self.create_calls += 1
+                if self.create_calls == 1:
+                    raise ProviderFailure(
+                        "UPLOAD_FAILED",
+                        "TeraBox API error (create folder /photos/VAULTDATA: errno=5, server busy)",
+                        {"errno": 5},
+                    )
+                return {}
+            if context == "list /photos" and self.exists_after_error and self.create_calls >= 1:
+                return {"list": [{"isdir": 1, "server_filename": "VAULTDATA", "path": "/photos/VAULTDATA"}]}
+            return {"list": []}
+
+    async def run():
+        p = TeraBoxProvider()
+        s1 = Session(exists_after_error=False)
+        await p._create_folder(s1, "/photos/VAULTDATA")
+        s2 = Session(exists_after_error=True)
+        await p._create_folder(s2, "/photos/VAULTDATA")
+        return s1.create_calls, s2.create_calls
+
+    calls1, calls2 = asyncio.run(run())
+    assert calls1 == 2
+    assert calls2 == 1
+
+
+def test_terabox_precreate_retries_verify_and_transient_errno():
+    bodies = [
+        {"errno": 400141, "errmsg": "need verify"},
+        {"errno": 5, "errmsg": "server busy"},
+        {"errno": 0, "uploadid": "up_ok"},
+    ]
+
+    class Response:
+        status_code = 200
+        text = ""
+        cookies = {}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class Session:
+        base = "https://www.terabox.com"
+        jstoken = "j"
+        cookies = {}
+
+        def __init__(self):
+            self.posts = 0
+            self.refreshed = 0
+
+        def params(self, **extra):
+            return extra
+
+        def headers(self):
+            return {}
+
+        def client(self):
+            return self
+
+        async def bootstrap_tokens(self, *, force=False):
+            self.refreshed += 1
+            self.jstoken = "fresh"
+
+        async def post(self, *args, **kwargs):
+            self.posts += 1
+            return Response(bodies[self.posts - 1])
+
+    s = Session()
+    out = asyncio.run(
+        TeraBoxProvider()._precreate_upload(
+            s,
+            "/photos/VAULTDATA/a.vbsplat",
+            "/photos/VAULTDATA",
+            10,
+            {"chunks": ["x"], "file": "f", "slice": "s", "crc32": 1},
+        )
+    )
+    assert out["uploadid"] == "up_ok"
+    assert s.posts == 3
+    assert s.refreshed == 1
+
+
+
 
 
 

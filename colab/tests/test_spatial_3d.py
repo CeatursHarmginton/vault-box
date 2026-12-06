@@ -13,7 +13,8 @@ from PIL import Image
 
 from colab.src.ai_spatial_sharp import VBSPLAT_MAGIC, pack_vbsplat_bytes
 from colab.src.jobs.progress import JobState
-from colab.src.jobs.spatial_3d_pipeline import make_spatial_companion_name, run_spatial_3d_batch_job
+from colab.src.jobs.spatial_3d_pipeline import _format_duration_s, make_spatial_companion_name, run_spatial_3d_batch_job
+from colab.src.providers.base import ProviderFailure
 
 
 def _make_synthetic_gaussians(n: int = 5000) -> dict[str, np.ndarray]:
@@ -206,6 +207,9 @@ def test_spatial_3d_batch_saves_into_hidden_vaultdata_and_skips_existing(tmp_pat
 
     assert job2.files_uploaded == 0
     assert job2.files_skipped == 3
+    assert any("DONE  01.jpg |" in line and "splats |" in line and "-> VAULTDATA/" not in line for line in job1.logs), job1.logs
+    assert not any("ms)" in line for line in job1.logs), job1.logs
+    assert any("SKIP  01.jpg | Đã có sẵn trong VAULTDATA" in line for line in job2.logs), job2.logs
 
 
 def test_spatial_3d_multi_folder_and_multi_account_routes_each_file_to_its_own_vaultdata(tmp_path: Path) -> None:
@@ -339,4 +343,97 @@ def test_spatial_3d_multi_folder_and_multi_account_routes_each_file_to_its_own_v
     assert not (acc1_root / "Folder1" / "VAULTDATA" / make_spatial_companion_name("root_photo.jpg")).exists()
     assert (acc2_root / "PhotosAcc2" / "VAULTDATA" / make_spatial_companion_name("c.jpg")).is_file()
     assert not (acc1_root / "Folder1" / "VAULTDATA" / make_spatial_companion_name("c.jpg")).exists()
+
+
+def test_spatial_3d_formats_seconds_and_retries_transient_upload_error(tmp_path: Path) -> None:
+    assert _format_duration_s(12826) == "12.8s"
+    assert _format_duration_s(12697) == "12.7s"
+    assert _format_duration_s(450) == "0.45s"
+    assert _format_duration_s(0) == ""
+
+    cloud_root = tmp_path / "cloud"
+    album_dir = cloud_root / "SetRetry"
+    album_dir.mkdir(parents=True)
+    Image.new("RGB", (48, 48), color=(90, 140, 210)).save(album_dir / "photo_long_name_001.jpg")
+
+    class _FlakyUploadProvider(_FakeCloudProvider):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.upload_calls = 0
+
+        async def upload_file(self, credentials: dict[str, Any], local_path: Path, target_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+            self.upload_calls += 1
+            if self.upload_calls == 1:
+                raise ProviderFailure("UPLOAD_FAILED", "TeraBox API error (create folder /SetRetry/VAULTDATA: errno=5, server busy)")
+            return await super().upload_file(credentials, local_path, target_ref, progress)
+
+    prov = _FlakyUploadProvider(cloud_root)
+    g = _make_synthetic_gaussians(200)
+    fake_raw_pred = {
+        "xyz": g["xyz"],
+        "scales": g["scales"],
+        "quats": g["quats"],
+        "colors": g["colors_linear"],
+        "opacities": g["opacities"],
+        "width": 48,
+        "height": 48,
+        "f_px": 50.0,
+        "f_35mm": 30.0,
+        "device": "cuda",
+        "infer_ms": 12826.0,
+    }
+    work_dirs = {
+        "input": tmp_path / "job" / "in",
+        "work": tmp_path / "job" / "work",
+        "output": tmp_path / "job" / "out",
+    }
+    for d in work_dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "mode": "optimize",
+        "is_optimize_page": True,
+        "source": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {},
+            "items": [{"id": "/SetRetry", "path": "/SetRetry", "name": "SetRetry", "type": "folder"}],
+        },
+        "target": {
+            "provider": "terabox",
+            "accountId": "tb_1",
+            "credentials": {},
+            "folder": {"id": "/SetRetry", "path": "/SetRetry"},
+        },
+        "options": {
+            "optimize_mode": "spatial3d",
+            "spatial_3d": True,
+            "spatial_quality": "balanced",
+            "spatial_skip_existing": True,
+        },
+    }
+
+    async def _fast_sleep(_seconds: float, _job: JobState) -> None:
+        return None
+
+    job = JobState("job_sp_retry", payload)
+    with (
+        patch("colab.src.jobs.spatial_3d_pipeline.is_sharp_installed", return_value=True),
+        patch("colab.src.jobs.spatial_3d_pipeline.predict_raw_splats_from_rgb", side_effect=lambda *a, **kw: dict(fake_raw_pred)),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_sharp_from_vram"),
+        patch("colab.src.jobs.spatial_3d_pipeline.offload_video_depth_from_vram"),
+        patch("colab.src.jobs.spatial_3d_pipeline.sleep_cancellable", side_effect=_fast_sleep),
+        patch.dict("colab.src.jobs.spatial_3d_pipeline.PROVIDERS", {"terabox": prov}),
+        patch.dict("colab.src.jobs.transfer_job.PROVIDERS", {"terabox": prov}),
+    ):
+        asyncio.run(run_spatial_3d_batch_job(job, work_dirs, payload["source"], payload["target"], payload["options"], prov, prov))
+
+    assert prov.upload_calls == 2
+    assert job.files_uploaded == 1
+    assert job.files_failed == 0
+    done_lines = [line for line in job.logs if "DONE  photo_long_name_001.jpg" in line]
+    assert len(done_lines) == 1, job.logs
+    assert "12.8s" in done_lines[0]
+    assert "ms" not in done_lines[0]
+    assert "-> VAULTDATA/" not in done_lines[0]
 

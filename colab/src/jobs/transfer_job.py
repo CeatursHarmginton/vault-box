@@ -3105,7 +3105,14 @@ def _item_upload_target(
         "folder": eff_folder,
     }, PROVIDERS.get(eff_prov, dst)
 
-def _mark_item_skipped(job: JobState, source: dict[str, Any], item: dict[str, Any], reason: str) -> None:
+def _mark_item_skipped(
+    job: JobState,
+    source: dict[str, Any],
+    item: dict[str, Any],
+    reason: str,
+    *,
+    log_skip: bool = True,
+) -> None:
     """Park a queue item: skipped this run, still in the queue for the next one."""
     ref = _queue_item_ref(source, item)
     key = (str(ref.get("provider") or ""), str(ref.get("accountId") or ref.get("account_id") or ""), str(ref.get("id") or ""))
@@ -3122,7 +3129,8 @@ def _mark_item_skipped(job: JobState, source: dict[str, Any], item: dict[str, An
         "endTime": timing.get("endTime"),
         "duration": timing.get("duration"),
     })
-    job.log(f"[SKIP] Kept in queue, moving to the next item: {_item_name(item)} ({reason})")
+    if log_skip:
+        job.log(f"[SKIP] Kept in queue, moving to the next item: {_item_name(item)} ({reason})")
 
 def _mark_remaining_items_completed(job: JobState, source: dict[str, Any]) -> None:
     """Name every item that was not skipped, so the queue drops exactly those."""

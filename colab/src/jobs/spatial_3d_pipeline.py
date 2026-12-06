@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import httpx
+
 from ..ai_spatial_sharp import (
     VBSPLAT_COMPANION_SLOT,
     VIDEO_DEPTH_COMPANION_SLOT,
@@ -25,7 +27,7 @@ from ..ai_spatial_sharp import (
 )
 from ..extract.extractor import extract_archives
 from ..providers import PROVIDERS
-from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name
+from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name, sleep_cancellable
 from ..utils.image_optimizer import IMAGE_EXTENSIONS
 from ..utils.media_converter import is_file_filter_enabled, should_download_file_item
 from .progress import JobCancelled, JobState
@@ -56,6 +58,20 @@ def _is_supported_spatial_video(name: str) -> bool:
 
 def _is_supported_spatial_media(name: str) -> bool:
     return _is_supported_spatial_image(name) or _is_supported_spatial_video(name)
+
+
+def _format_duration_s(ms: float) -> str:
+    """Format elapsed milliseconds concisely in seconds (e.g. '12.8s' or '0.35s')."""
+    if ms <= 0:
+        return ""
+    sec = float(ms) / 1000.0
+    return f"{sec:.1f}s" if sec >= 1.0 else f"{sec:.2f}s"
+
+
+def _is_retryable_upload_exc(exc: BaseException) -> bool:
+    if isinstance(exc, ProviderFailure):
+        return exc.code in {"UPLOAD_FAILED", "PROVIDER_NEEDS_VERIFY", "PROVIDER_RATE_LIMITED"}
+    return isinstance(exc, (httpx.HTTPError, TimeoutError, OSError))
 
 
 def make_spatial_companion_name(source_filename: str) -> str:
@@ -396,7 +412,7 @@ async def run_spatial_3d_batch_job(
                             if bf_entry is not None:
                                 bf_entry.update({"status": "skipped", "skipReason": "Đã có sẵn trong VAULTDATA", "percent": 100})
                             _record_optimized_skip(job, item, "Skipped (Spatial 3D already in VAULTDATA)")
-                            job.log(f"[{idx}/{total_candidates}] [SKIP] Đã có sẵn 3D trong VAULTDATA: {item_name_str}")
+                            job.log(f"[{idx}/{total_candidates}] SKIP  {item_name_str} | Đã có sẵn trong VAULTDATA")
                             _finish_items(job, source, [item])
                             prog = _update_overall_progress()
                             _emit_spatial_telemetry("predicting_3d", active=True, total_items=total_candidates, current_file=item_name_str, overall_pct=prog, sub_step=1)
@@ -534,8 +550,8 @@ async def run_spatial_3d_batch_job(
                     done_items_count += 1
                     if bf_entry is not None:
                         bf_entry.update({"status": "skipped", "skipReason": str(exc), "percent": 100})
-                    job.log(f"[{idx}/{total_candidates}] [Spatial-3D ERROR] Lỗi tải/đọc '{item_name_str}': {exc}")
-                    _mark_item_skipped(job, source, item, str(exc))
+                    job.log(f"[{idx}/{total_candidates}] [ERROR] {item_name_str} | Lỗi tải/đọc: {exc}")
+                    _mark_item_skipped(job, source, item, str(exc), log_skip=False)
                     _update_overall_progress()
 
         # ---------------------------------------------------------------------
@@ -647,8 +663,8 @@ async def run_spatial_3d_batch_job(
                         done_items_count += 1
                         if pkt["bf_entry"] is not None:
                             pkt["bf_entry"].update({"status": "skipped", "skipReason": str(exc), "percent": 100})
-                        job.log(f"[{pkt['idx']}/{total_candidates}] [Spatial-3D ERROR] Lỗi dựng 3D '{pkt['img_name']}': {exc}")
-                        _mark_item_skipped(job, source, pkt["item"], str(exc))
+                        job.log(f"[{pkt['idx']}/{total_candidates}] [ERROR] {pkt['img_name']} | Lỗi dựng 3D: {exc}")
+                        _mark_item_skipped(job, source, pkt["item"], str(exc), log_skip=False)
                         _update_overall_progress()
                 finally:
                     active_infer_count = max(0, active_infer_count - 1)
@@ -697,16 +713,34 @@ async def run_spatial_3d_batch_job(
                     out_file.write_bytes(blob)
                     active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
                     vd_dir_key = f"{scope_key}:{img_sub_dir}/VAULTDATA"
+                    creds = eff_target.get("credentials") or {}
 
-                    # Serialize ONLY the very first upload into a new VAULTDATA folder so parallel workers
-                    # never create duplicate `VAULTDATA` directories on Drive/PikPak!
-                    if vd_dir_key not in vd_dir_ready:
-                        dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
-                        async with dir_lock:
-                            await active_dst.upload_file(eff_target.get("credentials") or {}, out_file, upload_ref, job)
-                            vd_dir_ready.add(vd_dir_key)
-                    else:
-                        await active_dst.upload_file(eff_target.get("credentials") or {}, out_file, upload_ref, job)
+                    async def _do_upload_once() -> None:
+                        # Serialize ONLY the first upload into a new VAULTDATA folder so parallel workers
+                        # never create duplicate `VAULTDATA` directories on Drive/PikPak/TeraBox.
+                        if vd_dir_key not in vd_dir_ready:
+                            dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
+                            async with dir_lock:
+                                if vd_dir_key not in vd_dir_ready:
+                                    await active_dst.upload_file(creds, out_file, upload_ref, job)
+                                    vd_dir_ready.add(vd_dir_key)
+                                    return
+                        await active_dst.upload_file(creds, out_file, upload_ref, job)
+
+                    max_upload_retries = 2
+                    for ul_attempt in range(max_upload_retries + 1):
+                        try:
+                            await _do_upload_once()
+                            break
+                        except JobCancelled:
+                            raise
+                        except Exception as ul_exc:
+                            if ul_attempt >= max_upload_retries or not _is_retryable_upload_exc(ul_exc):
+                                raise
+                            is_rl = isinstance(ul_exc, ProviderFailure) and ul_exc.code == "PROVIDER_RATE_LIMITED"
+                            wait_s = (4.0 if is_rl else 1.5) * (ul_attempt + 1)
+                            job.log(f"[{idx}/{total_candidates}] [RETRY {ul_attempt + 1}/{max_upload_retries}] {img_name} | Thử lại upload sau {wait_s:.0f}s")
+                            await sleep_cancellable(wait_s, job)
 
                     cur_opts = _live_options(job, options)
                     checker.record_uploaded(vd_rel_path, cur_opts, size=len(blob), already_prefixed=True)
@@ -748,10 +782,16 @@ async def run_spatial_3d_batch_job(
                             })
 
                     prog = _update_overall_progress()
-                    job.log(
-                        f"[{done_items_count}/{total_candidates}] [Spatial-3D OK] {img_name} -> VAULTDATA/{comp_name} "
-                        f"({num_splats:,} splats, {mb_size:.2f} MB, {infer_ms:.0f}ms)"
-                    )
+                    stat_parts: list[str] = []
+                    if num_splats > 0:
+                        stat_parts.append(f"{num_splats:,} splats")
+                    elif meta.get("frames"):
+                        stat_parts.append(f"{int(meta['frames'])} frames")
+                    stat_parts.append(f"{mb_size:.2f} MB")
+                    dur_txt = _format_duration_s(infer_ms)
+                    if dur_txt:
+                        stat_parts.append(dur_txt)
+                    job.log(f"[{done_items_count}/{total_candidates}] DONE  {img_name} | " + " | ".join(stat_parts))
                     _emit_spatial_telemetry("uploading_vaultdata", active=True, total_items=total_candidates, current_file=img_name, file_pct=100.0, overall_pct=prog, sub_step=3)
                 except JobCancelled as exc:
                     fatal_errors.append(exc)
@@ -764,8 +804,8 @@ async def run_spatial_3d_batch_job(
                         done_items_count += 1
                         if bf_entry is not None:
                             bf_entry.update({"status": "skipped", "skipReason": str(exc), "percent": 100})
-                        job.log(f"[{idx}/{total_candidates}] [Spatial-3D ERROR] Lỗi upload VAULTDATA '{img_name}': {exc}")
-                        _mark_item_skipped(job, source, up_pkt["item"], str(exc))
+                        job.log(f"[{idx}/{total_candidates}] [ERROR] {img_name} | Lỗi upload VAULTDATA: {exc}")
+                        _mark_item_skipped(job, source, up_pkt["item"], str(exc), log_skip=False)
                         _update_overall_progress()
                 finally:
                     active_ul_count = max(0, active_ul_count - 1)

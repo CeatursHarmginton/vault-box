@@ -176,17 +176,24 @@ class TeraBoxSession:
                 # retries on a delay instead of failing the whole job.
                 raise ProviderFailure("PROVIDER_NEEDS_VERIFY", f"TeraBox wants verification ({context})", {"errno": code, "body": data})
             failure_code = "UPLOAD_FAILED" if any(token in context for token in ("upload", "precreate", "create folder", "rename", "filemanager")) else "DOWNLOAD_FAILED"
-            raise ProviderFailure(failure_code, f"TeraBox API error ({context})", {"errno": code, "body": data})
+            errmsg = str(data.get("errmsg") or data.get("msg") or "").strip()
+            detail = f"errno={code}" + (f", {errmsg}" if errmsg else "")
+            raise ProviderFailure(failure_code, f"TeraBox API error ({context}: {detail})", {"errno": code, "body": data})
         return data
 
     async def bootstrap_tokens(self, *, force: bool = False) -> None:
-        if self.jstoken and self.bdstoken and not force:
-            return
-        resp = await self.client().get(f"{self.base}/main?category=all", timeout=30, headers=self.headers(json_accept=False))
-        self.cookies.update({k: v for k, v in resp.cookies.items() if v})
-        html = resp.text
-        self.jstoken = ("" if force else self.jstoken) or _first(JS_PAT, html)
-        self.bdstoken = ("" if force else self.bdstoken) or _first(BD_PAT, html)
+        lock = getattr(self, "_token_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._token_lock = lock
+        async with lock:
+            if self.jstoken and self.bdstoken and not force:
+                return
+            resp = await self.client().get(f"{self.base}/main?category=all", timeout=30, headers=self.headers(json_accept=False))
+            self.cookies.update({k: v for k, v in resp.cookies.items() if v})
+            html = resp.text
+            self.jstoken = ("" if force else self.jstoken) or _first(JS_PAT, html)
+            self.bdstoken = ("" if force else self.bdstoken) or _first(BD_PAT, html)
 
     async def ready(self) -> None:
         if not self.cookies.get("ndus"):
@@ -269,25 +276,100 @@ class TeraBoxProvider(BaseProvider):
         return [path]
 
     async def _create_folder(self, s: TeraBoxSession, path: str) -> None:
-        try:
-            await s.request_json("POST", f"{s.base}/api/create", context=f"create folder {path}", params=s.params(a="commit"), data={"path": path, "isdir": "1", "block_list": "[]"}, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
-        except ProviderFailure as exc:
-            text = f"{exc.message} {exc.details}".lower()
-            if not any(token in text for token in ("repeat", "exist", "already", "-8")):
-                raise
+        p = PurePosixPath(path)
+        parent = str(p.parent) or "/"
+        name = p.name
+        # Serialize folder creation per session so parallel upload workers do not burst /api/create together.
+        create_lock = dict_lock(owner_store(f"{self.name}:create_lock", s), "create")
+        async with create_lock:
+            for attempt in range(4):
+                try:
+                    await s.request_json(
+                        "POST",
+                        f"{s.base}/api/create",
+                        context=f"create folder {path}",
+                        params=s.params(a="commit"),
+                        data={"path": path, "isdir": "1", "block_list": "[]"},
+                        headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    return
+                except ProviderFailure as exc:
+                    if exc.code == "INVALID_PROVIDER_CREDENTIALS":
+                        raise
+                    text = f"{exc.message} {exc.details}".lower()
+                    errno = (exc.details or {}).get("errno")
+                    if errno == -8 or any(token in text for token in ("repeat", "exist", "already", "-8")):
+                        return
+                    try:
+                        if name and await self._find_child_folder(s, parent, name):
+                            return
+                    except Exception:
+                        pass
+                    if attempt >= 3:
+                        raise
+                    if (
+                        exc.code in {"PROVIDER_NEEDS_VERIFY", "PROVIDER_RATE_LIMITED"}
+                        or is_verify_error({"errno": errno, "message": exc.message})
+                    ) and hasattr(s, "bootstrap_tokens"):
+                        try:
+                            await s.bootstrap_tokens(force=True)
+                        except Exception:
+                            pass
+                    delay = (1.2 if exc.code == "PROVIDER_RATE_LIMITED" else 0.5) * (attempt + 1)
+                    await asyncio.sleep(delay)
+                except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                    try:
+                        if name and await self._find_child_folder(s, parent, name):
+                            return
+                    except Exception:
+                        pass
+                    if attempt >= 3:
+                        raise ProviderFailure("UPLOAD_FAILED", f"TeraBox create folder network error ({path}): {exc}") from exc
+                    await asyncio.sleep(0.5 * (attempt + 1))
 
     async def _find_child_folder(self, s: TeraBoxSession, parent: str, name: str) -> str:
-        data = await s.request_json("GET", f"{s.base}/api/list", context=f"list {parent}", params=s.params(order="time", desc=1, dir=parent or "/", num=1000, page=1, showempty=0), headers=s.headers())
-        for item in data.get("list") or []:
-            if item.get("isdir") and item.get("server_filename") == name and item.get("path"):
-                return str(item["path"])
+        page_size = 1000
+        for page in range(1, 11):
+            ctx = f"list {parent}" if page == 1 else f"list {parent} page={page}"
+            data: dict[str, Any] | None = None
+            for attempt in range(3):
+                try:
+                    data = await s.request_json(
+                        "GET",
+                        f"{s.base}/api/list",
+                        context=ctx,
+                        params=s.params(order="time", desc=1, dir=parent or "/", num=page_size, page=page, showempty=0),
+                        headers=s.headers(),
+                    )
+                    break
+                except ProviderFailure as exc:
+                    if exc.code in {"INVALID_PROVIDER_CREDENTIALS", "SOURCE_FILE_NOT_FOUND"} or attempt >= 2:
+                        raise
+                    if exc.code == "PROVIDER_NEEDS_VERIFY" and hasattr(s, "bootstrap_tokens"):
+                        try:
+                            await s.bootstrap_tokens(force=True)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                except (httpx.HTTPError, TimeoutError, OSError):
+                    if attempt >= 2:
+                        raise
+                    await asyncio.sleep(0.5 * (attempt + 1))
+            page_items = (data or {}).get("list") or []
+            for item in page_items:
+                if item.get("isdir") and item.get("server_filename") == name and item.get("path"):
+                    return str(item["path"])
+            if len(page_items) < page_size:
+                break
         return ""
 
     async def _ensure_relative_parent(self, s: TeraBoxSession, parent: str, relative_path: str) -> str:
         cache = self._folder_cache(s)
         locks = self._folder_locks(s)
         current = parent.rstrip("/") or "/"
-        for part in [p for p in Path(relative_path).parent.as_posix().split("/") if p and p != "."]:
+        clean_rel = str(relative_path or "").replace("\\", "/")
+        parent_rel = PurePosixPath(clean_rel).parent.as_posix()
+        for part in [p for p in parent_rel.split("/") if p and p != "."]:
             key = (current, part)
             known = cache.get(key)
             if known:
@@ -400,30 +482,61 @@ class TeraBoxProvider(BaseProvider):
             "content-crc32": str(hashes["crc32"]),
         }
         last: dict[str, Any] = {}
-        for attempt in range(2):
-            resp = await s.client().post(f"{s.base}/api/precreate", params=s.params(jsToken=s.jstoken), data=form, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
+        for attempt in range(4):
+            try:
+                resp = await s.client().post(
+                    f"{s.base}/api/precreate",
+                    params=s.params(jsToken=s.jstoken),
+                    data=form,
+                    headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"},
+                )
+            except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                if attempt < 3:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                raise ProviderFailure("UPLOAD_FAILED", f"TeraBox precreate network error ({remote_path}): {exc}") from exc
             s.cookies.update({k: v for k, v in resp.cookies.items() if v})
             try:
                 payload = resp.json()
             except Exception as exc:
-                if attempt == 0:
-                    await s.bootstrap_tokens(force=True)
+                if attempt < 3:
+                    if hasattr(s, "bootstrap_tokens"):
+                        try:
+                            await s.bootstrap_tokens(force=True)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.4 * (attempt + 1))
                     continue
                 raise ProviderFailure("UPLOAD_FAILED", f"TeraBox returned non-JSON during precreate {remote_path}") from exc
             last = payload
             errno = str(payload.get("errno", payload.get("errcode", "")))
-            if errno in TOKEN_EXPIRED and attempt == 0:
-                await s.bootstrap_tokens(force=True)
-                continue
+            errmsg = str(payload.get("errmsg") or payload.get("msg") or "").strip()
+            code = int(errno) if errno.lstrip("-").isdigit() else -1
+            if resp.status_code in (401, 403):
+                raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", f"TeraBox rejected credentials during precreate {remote_path}")
             if resp.status_code >= 400:
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
                 raise ProviderFailure("UPLOAD_FAILED", f"TeraBox precreate HTTP {resp.status_code}", {"body": resp.text[:300]})
             if payload.get("errno", payload.get("errcode")) not in (None, 0, "0"):
-                code = int(errno) if errno.lstrip("-").isdigit() else -1
                 if code in {111, -62, 6, -6, 4000023}:
                     raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "TeraBox session invalid (precreate)", {"errno": code, "body": payload})
                 if code in {31034, -32}:
                     raise ProviderFailure("PROVIDER_RATE_LIMITED", "TeraBox rate limited (precreate)", {"errno": code, "body": payload})
-                raise ProviderFailure("UPLOAD_FAILED", f"TeraBox precreate failed", {"body": payload})
+                verify_err = errno in TOKEN_EXPIRED or is_verify_error({"errno": code, "message": errmsg})
+                if attempt < 3:
+                    if verify_err and hasattr(s, "bootstrap_tokens"):
+                        try:
+                            await s.bootstrap_tokens(force=True)
+                        except Exception:
+                            pass
+                    await asyncio.sleep((0.8 if verify_err else 0.5) * (attempt + 1))
+                    continue
+                detail = f"errno={code}" + (f", {errmsg}" if errmsg else "")
+                if is_verify_error({"errno": code, "message": errmsg}):
+                    raise ProviderFailure("PROVIDER_NEEDS_VERIFY", f"TeraBox precreate wants verification ({detail})", {"errno": code, "body": payload})
+                raise ProviderFailure("UPLOAD_FAILED", f"TeraBox precreate failed ({detail})", {"errno": code, "body": payload})
             return payload
         raise ProviderFailure("UPLOAD_FAILED", "TeraBox precreate failed", {"body": last})
 
