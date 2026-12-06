@@ -355,6 +355,9 @@ def pack_vbsplat_bytes(
     f_px: float,
     f_35mm: float = 30.0,
     quality: str = "balanced",
+    max_splats_override: int | None = None,
+    max_offset_override: list[float] | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """
     Compress 3D Gaussians into VaultBox Compact Splat (.vbsplat / VBS1) format:
@@ -364,7 +367,7 @@ def pack_vbsplat_bytes(
     - Stores Structure-of-Arrays (SoA) gzipped stream (~4-6 MB instead of 60 MB .ply).
     """
     preset = QUALITY_PRESETS.get(str(quality or "balanced").lower(), QUALITY_PRESETS["balanced"])
-    max_splats = int(preset["max_splats"])
+    max_splats = int(max_splats_override) if (max_splats_override and max_splats_override > 0) else int(preset["max_splats"])
     min_opacity = float(preset["min_opacity"])
 
     xyz = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
@@ -538,13 +541,15 @@ def pack_vbsplat_bytes(
             "focus": round(focus_depth, 4),
             "max": round(q_max, 4),
         },
-        "maxOffset": [max_lat_m, max_lat_m, max_med_m],
+        "maxOffset": list(max_offset_override) if max_offset_override else [max_lat_m, max_lat_m, max_med_m],
         "rawBytes": len(raw_soa),
         "quality": quality,
         "lodOrdered": True,
         "tierOffsets": tier_offsets,
         "compressedSoaBytes": len(compressed_soa),
     }
+    if extra_meta:
+        meta.update(extra_meta)
     header_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     blob = VBSPLAT_MAGIC + struct.pack("<I", len(header_bytes)) + header_bytes + compressed_soa
     meta["compressedBytes"] = len(blob)
@@ -690,33 +695,63 @@ def generate_vbsplat_from_image_path(
 
 
 # ============================================================================
-# DEPTH-ANYTHING-V2 + LAMA AI INPAINTING 2-LAYER ENGINE (Fast & Crisp)
+# ENGINE 2: APPLE DEPTH PRO + MULTI-LAYER SURFACE-ORIENTED HD INPAINT ENGINE
+# (Replaces legacy Depth-V2 + LaMa: True Metric Depth, Auto Focal, Zero Black Holes)
 # ============================================================================
 _LAMA_LOCK = threading.Lock()
 _LAMA_MODEL: Any = None
 _LAMA_UNAVAILABLE = False
 
 _DEPTH_LAMA_LONG_EDGES: dict[str, int] = {
-    "compact": 640,
-    "balanced": 800,
-    "ultra": 960,
-    "hd_boost": 1120,
+    "compact": 1280,
+    "balanced": 1600,
+    "ultra": 1920,
+    "hd_boost": 2160,
+}
+
+WORLD_QUALITY_MAX_SPLATS: dict[str, int] = {
+    "compact": 1_650_000,
+    "balanced": 2_550_000,
+    "ultra": 3_400_000,
+    "hd_boost": 4_200_000,
 }
 
 _DEPTH_IMAGE_LOCK = threading.Lock()
-_DEPTH_IMAGE_PIPE: tuple[Any, Any] | None = None
+_DEPTH_IMAGE_PIPE: tuple[Any, Any, str, bool] | None = None  # (proc, model, model_id, is_metric_depth)
 _DEPTH_IMAGE_DEVICE: str = "cpu"
 _DEPTH_IMAGE_LAST_USED: float = 0.0
 _DEPTH_IMAGE_TIMER: threading.Timer | None = None
-DEPTH_IMAGE_MODEL_CANDIDATES = (
+
+DEPTH_PRO_MODEL_ID = "apple/DepthPro-hf"
+DEPTH_IMAGE_FALLBACK_CANDIDATES = (
     "depth-anything/Depth-Anything-V2-Large-hf",
     "depth-anything/Depth-Anything-V2-Base-hf",
-    "depth-anything/Depth-Anything-V2-Small-hf",
 )
+
+_WORLD_DIFF_LOCK = threading.Lock()
+_WORLD_DIFF_PIPE: Any = None
+_WORLD_DIFF_UNAVAILABLE = False
+WORLD_DIFFUSION_MODEL_ID = "stabilityai/stable-diffusion-2-inpainting"
+
+
+def offload_world_diffusion_from_vram() -> None:
+    """Release Generative World Diffusion pipeline from GPU VRAM so Phase 2 has full T4 memory."""
+    global _WORLD_DIFF_PIPE
+    with _WORLD_DIFF_LOCK:
+        if _WORLD_DIFF_PIPE is not None:
+            try:
+                _WORLD_DIFF_PIPE = None
+                import gc
+                import torch
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def offload_image_depth_from_vram() -> None:
-    """Move still-image Depth-Anything-V2 model off GPU VRAM when idle."""
+    """Move still-image Apple Depth Pro / fallback depth model off GPU VRAM when idle."""
     global _DEPTH_IMAGE_DEVICE, _DEPTH_IMAGE_TIMER
     with _DEPTH_IMAGE_LOCK:
         if _DEPTH_IMAGE_TIMER is not None:
@@ -726,7 +761,7 @@ def offload_image_depth_from_vram() -> None:
             try:
                 import gc
                 import torch
-                _, model = _DEPTH_IMAGE_PIPE
+                _, model, _, _ = _DEPTH_IMAGE_PIPE
                 model.to("cpu")
                 _DEPTH_IMAGE_DEVICE = "cpu"
                 gc.collect()
@@ -752,42 +787,92 @@ def _schedule_idle_image_depth_offload(delay_sec: float = 45.0) -> None:
         _DEPTH_IMAGE_TIMER = t
 
 
-def _get_or_load_image_depth_model() -> tuple[Any, Any, Any]:
+def _get_or_load_image_depth_model() -> tuple[Any, Any, Any, str, bool]:
+    """
+    Load `apple/DepthPro-hf` (true metric depth in meters + auto focal length) in FP16 on CUDA,
+    gracefully falling back to `Depth-Anything-V2-Large-hf` if DepthPro is unreachable.
+    Returns `(processor, model, torch_device, model_id, is_metric_depth)`.
+    """
     global _DEPTH_IMAGE_PIPE, _DEPTH_IMAGE_DEVICE, _DEPTH_IMAGE_LAST_USED
+    offload_sharp_from_vram()
     with _DEPTH_IMAGE_LOCK:
         if importlib.util.find_spec("transformers") is None:
             subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "transformers"],
+                [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "transformers>=4.48.0"],
             )
             importlib.invalidate_caches()
 
         import torch
-        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-
         dev_str = "cuda" if torch.cuda.is_available() else "cpu"
         cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "depth_image"
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         if _DEPTH_IMAGE_PIPE is not None:
-            proc, model = _DEPTH_IMAGE_PIPE
+            proc, model, mid, is_metric = _DEPTH_IMAGE_PIPE
             if _DEPTH_IMAGE_DEVICE != dev_str:
-                model.to(dev_str)
+                if is_metric and dev_str == "cuda":
+                    model.to(device=dev_str, dtype=torch.float16)
+                elif is_metric:
+                    model.to(device=dev_str, dtype=torch.float32)
+                else:
+                    model.to(dev_str)
                 _DEPTH_IMAGE_DEVICE = dev_str
             _DEPTH_IMAGE_LAST_USED = time.monotonic()
-            return proc, model, torch.device(dev_str)
+            return proc, model, torch.device(dev_str), mid, is_metric
+
+        # 1. Primary SOTA: Apple Depth Pro (`apple/DepthPro-hf`)
+        try:
+            import transformers as _tf
+            if not hasattr(_tf, "DepthProForDepthEstimation"):
+                try:
+                    subprocess.check_call(
+                        [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "-U", "transformers>=4.48.0"],
+                    )
+                    importlib.invalidate_caches()
+                except Exception:
+                    pass
+            from transformers import DepthProForDepthEstimation, DepthProImageProcessor
+
+            dt = torch.float16 if dev_str == "cuda" else torch.float32
+            proc = DepthProImageProcessor.from_pretrained(DEPTH_PRO_MODEL_ID, cache_dir=str(cache_dir))
+            try:
+                model = DepthProForDepthEstimation.from_pretrained(
+                    DEPTH_PRO_MODEL_ID,
+                    cache_dir=str(cache_dir),
+                    torch_dtype=dt,
+                    attn_implementation="sdpa",
+                )
+            except Exception:
+                model = DepthProForDepthEstimation.from_pretrained(
+                    DEPTH_PRO_MODEL_ID,
+                    cache_dir=str(cache_dir),
+                    torch_dtype=dt,
+                )
+            model.eval()
+            model.to(dev_str)
+            _DEPTH_IMAGE_PIPE = (proc, model, DEPTH_PRO_MODEL_ID, True)
+            _DEPTH_IMAGE_DEVICE = dev_str
+            _DEPTH_IMAGE_LAST_USED = time.monotonic()
+            logger.info("[Spatial-3D] Apple Depth Pro ready: %s (%s)", DEPTH_PRO_MODEL_ID, dev_str)
+            return proc, model, torch.device(dev_str), DEPTH_PRO_MODEL_ID, True
+        except Exception as dp_exc:
+            logger.warning("[Spatial-3D] Apple Depth Pro unavailable (%s); falling back to Depth-Anything-V2-Large", dp_exc)
+
+        # 2. Safe Fallback: Depth-Anything-V2-Large
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
         last_exc: Exception | None = None
-        for model_id in DEPTH_IMAGE_MODEL_CANDIDATES:
+        for model_id in DEPTH_IMAGE_FALLBACK_CANDIDATES:
             try:
                 proc = AutoImageProcessor.from_pretrained(model_id, cache_dir=str(cache_dir))
                 model = AutoModelForDepthEstimation.from_pretrained(model_id, cache_dir=str(cache_dir))
                 model.eval()
                 model.to(dev_str)
-                _DEPTH_IMAGE_PIPE = (proc, model)
+                _DEPTH_IMAGE_PIPE = (proc, model, model_id, False)
                 _DEPTH_IMAGE_DEVICE = dev_str
                 _DEPTH_IMAGE_LAST_USED = time.monotonic()
-                logger.info("[Spatial-3D] Image Depth model ready: %s (%s)", model_id, dev_str)
-                return proc, model, torch.device(dev_str)
+                logger.info("[Spatial-3D] Fallback Image Depth model ready: %s (%s)", model_id, dev_str)
+                return proc, model, torch.device(dev_str), model_id, False
             except Exception as exc:
                 last_exc = exc
                 logger.warning("[Spatial-3D] Could not load %s: %s", model_id, exc)
@@ -835,33 +920,253 @@ def _get_or_load_lama_inpainter() -> Any | None:
             return None
 
 
-def _gpu_depth_smooth_and_occlusion_pull(
-    rgb_arr: np.ndarray,
-    d_norm_t: Any,
-    radius_px: int = 60,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+def _predict_metric_depth_and_disparity(
+    pil_img: Image.Image,
+    *,
+    allow_auto_focal: bool = True,
+) -> tuple[Any, float, float, float | None, str, Any]:
     """
-    Run RGB-guided 5x5 Joint Bilateral depth sharpening, mid-air cliff-band detection,
-    deep inward occlusion synthesis, full-foreground LaMa masking (plus optional 2nd-layer
-    midground occlusion mask), and GPU background pull directly on PyTorch CUDA/CPU.
+    Predict calibrated `(d_norm_t, z_near, z_far, pred_focal_px, model_id, device)` for `pil_img`:
+      - `d_norm_t`: `(1, 1, H, W)` float32 tensor in `[0.0=far, 1.0=near]`, linear in `1/Z` disparity!
+      - `z_near, z_far`: true metric depth bounds in meters (`[0.5m .. 36.0m]`).
     """
+    global _DEPTH_IMAGE_LAST_USED
     import torch
     import torch.nn.functional as F
 
-    # d_norm_t shape: (1, 1, H, W) on device (cuda or cpu)
+    w, h = pil_img.size
+    proc, depth_model, device, model_id, is_metric = _get_or_load_image_depth_model()
+    pred_focal_px: float | None = None
+
+    with torch.inference_mode():
+        inputs = proc(images=pil_img if is_metric else [pil_img], return_tensors="pt")
+        if is_metric:
+            model_dtype = next(depth_model.parameters()).dtype
+            inputs = {
+                k: (v.to(device=device, dtype=model_dtype) if v.is_floating_point() else v.to(device=device))
+                for k, v in inputs.items()
+            }
+            outputs = depth_model(**inputs)
+            if hasattr(proc, "post_process_depth_estimation"):
+                post = proc.post_process_depth_estimation(outputs, target_sizes=[(h, w)])[0]
+                pred_z = post["predicted_depth"].to(device=device, dtype=torch.float32)
+                if allow_auto_focal and "focal_length" in post and post["focal_length"] is not None:
+                    f_val = float(post["focal_length"].detach().cpu().item())
+                    if math.isfinite(f_val) and f_val > 40.0:
+                        pred_focal_px = f_val
+            else:
+                raw_d = outputs.predicted_depth
+                if raw_d.ndim == 2:
+                    raw_d = raw_d.unsqueeze(0).unsqueeze(0)
+                elif raw_d.ndim == 3:
+                    raw_d = raw_d.unsqueeze(1)
+                pred_z = F.interpolate(raw_d.float(), size=(h, w), mode="bicubic", align_corners=False).squeeze(0).squeeze(0)
+
+            pred_z = torch.clamp(pred_z, min=0.15, max=200.0)
+            flat_z = pred_z.reshape(-1)
+            if flat_z.numel() > 1_500_000:
+                flat_z = flat_z[::4]
+            q_near = float(torch.quantile(flat_z, 0.004).item())
+            q_far = float(torch.quantile(flat_z, 0.994).item())
+            z_near = max(0.50, min(8.5, q_near))
+            z_far = max(z_near * 1.65, min(36.0, max(z_near + 0.90, q_far)))
+
+            inv_z = 1.0 / torch.clamp(pred_z, min=z_near * 0.92, max=z_far * 1.08)
+            inv_lo, inv_hi = 1.0 / z_far, 1.0 / z_near
+            d_norm_t = torch.clamp((inv_z - inv_lo) / max(inv_hi - inv_lo, 1e-5), 0.0, 1.0).unsqueeze(0).unsqueeze(0)
+            del inputs, outputs, pred_z, inv_z
+        else:
+            pixel_values = inputs["pixel_values"].to(device)
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    outputs = depth_model(pixel_values=pixel_values)
+            else:
+                outputs = depth_model(pixel_values=pixel_values)
+            pred = F.interpolate(
+                outputs.predicted_depth.unsqueeze(1).float(),
+                size=(h, w),
+                mode="bicubic",
+                align_corners=False,
+            )
+            flat_p = pred.reshape(-1)
+            if flat_p.numel() > 1_500_000:
+                flat_p = flat_p[::4]
+            q_lo = torch.quantile(flat_p, 0.005)
+            q_hi = torch.quantile(flat_p, 0.995)
+            d_norm_t = torch.clamp((pred - q_lo) / torch.clamp(q_hi - q_lo, min=1e-5), 0.0, 1.0)
+            z_near, z_far = 1.15, 6.80
+            del pixel_values, outputs, pred
+
+    _DEPTH_IMAGE_LAST_USED = time.monotonic()
+    _schedule_idle_image_depth_offload()
+    return d_norm_t, float(z_near), float(z_far), pred_focal_px, model_id, device
+
+
+def _numpy_depth_smooth_and_occlusion_pull(
+    rgb_arr: np.ndarray,
+    d_in: np.ndarray,
+    radius_px: int = 84,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Pure-NumPy equivalent of `_gpu_depth_smooth_and_occlusion_pull` for CPU-only / test environments without PyTorch."""
+    d_2d = np.asarray(d_in, dtype=np.float32)
+    if d_2d.ndim == 4:
+        d_2d = d_2d[0, 0]
+    elif d_2d.ndim == 3:
+        d_2d = d_2d[0]
+    h, w = d_2d.shape[:2]
+    rgb_f = np.asarray(rgb_arr, dtype=np.float32) / 255.0
+
+    pad_d = np.pad(d_2d, 2, mode="edge")
+    pad_c = np.pad(rgb_f, ((2, 2), (2, 2), (0, 0)), mode="edge")
+    acc = np.zeros_like(d_2d)
+    wsum = np.zeros_like(d_2d)
+    inv_2d2 = -0.5 / (0.040 * 0.040)
+    inv_2c2 = -0.5 / (0.052 * 0.052)
+    inv_2s2 = -0.5 / (1.35 * 1.35)
+    for dy in (-2, -1, 0, 1, 2):
+        for dx in (-2, -1, 0, 1, 2):
+            nb_d = pad_d[2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
+            nb_c = pad_c[2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
+            dd = nb_d - d_2d
+            cd2 = np.mean((nb_c - rgb_f) ** 2, axis=2)
+            wt = math.exp((dx * dx + dy * dy) * inv_2s2) * np.exp(dd * dd * inv_2d2 + cd2 * inv_2c2)
+            acc += nb_d * wt
+            wsum += wt
+    d_smooth = acc / np.maximum(wsum, 1e-6)
+
+    p5 = np.pad(d_smooth, 2, mode="edge")
+    nb5 = [p5[r : r + h, c : c + w] for r in range(5) for c in range(5)]
+    d_min_5 = np.minimum.reduce(nb5)
+
+    p3 = np.pad(d_smooth, 1, mode="edge")
+    nb3 = [p3[r : r + h, c : c + w] for r in range(3) for c in range(3)]
+    d_min_3 = np.minimum.reduce(nb3)
+    d_max_3 = np.maximum.reduce(nb3)
+
+    fg_cliff = (d_smooth - d_min_5) > 0.036
+    mid_air_bridge = ((d_max_3 - d_min_3) > 0.082) & (d_smooth < d_max_3 - 0.020) & (d_smooth > d_min_3 + 0.020)
+
+    def _dilate_bool(m: np.ndarray, r_px: int = 1) -> np.ndarray:
+        cur = m
+        for _ in range(r_px):
+            pm = np.pad(cur, 1, mode="edge")
+            cur = np.logical_or.reduce([pm[ry : ry + cur.shape[0], cx : cx + cur.shape[1]] for ry in range(3) for cx in range(3)])
+        return cur
+
+    ref_bg_d = np.where(fg_cliff, d_min_5, 99.0).astype(np.float32)
+    fill_zone = fg_cliff.copy()
+    for _ in range(radius_px):
+        pr = np.pad(ref_bg_d, 1, mode="edge")
+        nb_bg = np.minimum.reduce([pr[ry : ry + h, cx : cx + w] for ry in range(3) for cx in range(3)])
+        fill_zone = _dilate_bool(fill_zone, 1) & (d_smooth > nb_bg + 0.024)
+        ref_bg_d = np.where(fill_zone, nb_bg, 99.0).astype(np.float32)
+
+    fg_full = fill_zone.copy()
+    ref_fg_bg = ref_bg_d.copy()
+    prev_cnt = int(np.sum(fg_full))
+    for step_i in range(min(320, max(h, w) // 2)):
+        pr = np.pad(ref_fg_bg, 1, mode="edge")
+        nb_bg = np.minimum.reduce([pr[ry : ry + h, cx : cx + w] for ry in range(3) for cx in range(3)])
+        fg_full = _dilate_bool(fg_full, 1) & (d_smooth > nb_bg + 0.020)
+        ref_fg_bg = np.where(fg_full, nb_bg, 99.0).astype(np.float32)
+        if (step_i & 7) == 7:
+            cur_cnt = int(np.sum(fg_full))
+            if cur_cnt == prev_cnt:
+                break
+            prev_cnt = cur_cnt
+
+    hole_for_pull = fill_zone | mid_air_bridge
+    donor_exclude = fg_full | mid_air_bridge
+    if float(np.mean(donor_exclude)) > 0.94:
+        donor_exclude = hole_for_pull
+
+    bg_d = np.where(donor_exclude, 99.0, d_smooth).astype(np.float32)
+    bg_rgb = np.asarray(rgb_arr, dtype=np.float32).copy()
+    offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+
+    # Coarse 4x global flood
+    ch, cw = max(8, h // 4), max(8, w // 4)
+    ys_c = np.linspace(0, h - 1, ch).round().astype(np.intp)
+    xs_c = np.linspace(0, w - 1, cw).round().astype(np.intp)
+    c_bg_d = bg_d[np.ix_(ys_c, xs_c)].copy()
+    c_bg_r = bg_rgb[np.ix_(ys_c, xs_c)].copy()
+    for step_c in range(max(ch, cw) + 4):
+        pd = np.pad(c_bg_d, 1, mode="edge")
+        pr = np.pad(c_bg_r, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        bd, br = c_bg_d.copy(), c_bg_r.copy()
+        for dy, dx in offsets:
+            nd = pd[1 + dy : 1 + dy + ch, 1 + dx : 1 + dx + cw]
+            nr = pr[1 + dy : 1 + dy + ch, 1 + dx : 1 + dx + cw]
+            tk = (nd < 90.0) & (nd < bd - 1e-4)
+            bd = np.where(tk, nd, bd)
+            br = np.where(tk[:, :, None], nr, br)
+        c_bg_d, c_bg_r = bd, br
+        if (step_c & 15) == 15 and not np.any(c_bg_d >= 90.0):
+            break
+
+    up_y = np.clip(np.round(np.linspace(0, ch - 1, h)).astype(np.intp), 0, ch - 1)
+    up_x = np.clip(np.round(np.linspace(0, cw - 1, w)).astype(np.intp), 0, cw - 1)
+    up_bg_d = c_bg_d[np.ix_(up_y, up_x)]
+    up_bg_r = c_bg_r[np.ix_(up_y, up_x)]
+
+    for _ in range(min(48, radius_px + 6)):
+        pd = np.pad(bg_d, 1, mode="edge")
+        pr = np.pad(bg_rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        bd, br = bg_d.copy(), bg_rgb.copy()
+        for dy, dx in offsets:
+            nd = pd[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            nr = pr[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            tk = (nd < 90.0) & (nd < bd - 1e-4)
+            bd = np.where(tk, nd, bd)
+            br = np.where(tk[:, :, None], nr, br)
+        bg_d, bg_rgb = bd, br
+
+    unres = bg_d >= 90.0
+    bg_d = np.where(unres, up_bg_d, bg_d)
+    bg_rgb = np.where(unres[:, :, None], up_bg_r, bg_rgb)
+    still_unres = bg_d >= 90.0
+    if np.any(still_unres):
+        bg_d = np.where(still_unres, np.clip(d_smooth - 0.22, 0.0, 1.0), bg_d)
+
+    bg_d = np.where(hole_for_pull, np.minimum(bg_d, np.clip(d_smooth - 0.022, 0.0, 1.0)), bg_d)
+    layer2_mask = hole_for_pull & ((d_smooth - bg_d) > 0.012)
+    lama_mask = _dilate_bool(fg_full | mid_air_bridge, 2) if float(np.mean(fg_full)) < 0.28 else (_dilate_bool(fill_zone | mid_air_bridge, 3) & (fg_full | mid_air_bridge))
+    seeded_rgb = np.where(donor_exclude[:, :, None], np.clip(np.rint(bg_rgb), 0, 255).astype(np.uint8), rgb_arr)
+    return d_smooth, bg_d, seeded_rgb, layer2_mask, mid_air_bridge, lama_mask, None, None
+
+
+def _gpu_depth_smooth_and_occlusion_pull(
+    rgb_arr: np.ndarray,
+    d_norm_t: Any,
+    radius_px: int = 84,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """
+    RGB-guided 5x5 Joint Bilateral depth sharpening + Multi-Scale Global Pyramid Background Propagation:
+      1. Separates true 1-2px mid-air discontinuity bridge pixels (`mid_air_bridge`) from sloped surfaces
+         so slanted clothes, cheeks, floors, and walls NEVER get deleted to `alpha = 0`!
+      2. Propagates background depth & color globally via a 4x coarse-to-fine pyramid so even wide subjects
+         or subjects touching 3 image borders ALWAYS receive 100% valid finite `bg_d` (`bg_d <= 1.0`, zero voids!).
+      3. Uses Band-Targeted HD Inpainting masking so LaMa produces sharp high-frequency background textures.
+    """
+    if isinstance(d_norm_t, np.ndarray) or importlib.util.find_spec("torch") is None:
+        return _numpy_depth_smooth_and_occlusion_pull(rgb_arr, d_norm_t, radius_px=radius_px)
+
+    import torch
+    import torch.nn.functional as F
+
     dev = d_norm_t.device
     h, w = int(d_norm_t.shape[2]), int(d_norm_t.shape[3])
 
     rgb_t = torch.from_numpy(rgb_arr).to(device=dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)  # (1,3,H,W)
     rgb_norm = rgb_t / 255.0
 
-    # 1. RGB-guided 5x5 Joint Bilateral depth refinement: snaps blurry upsampled depth edges onto RGB silhouettes
+    # 1. RGB-guided 5x5 Joint Bilateral depth refinement
     pad_d = F.pad(d_norm_t, (2, 2, 2, 2), mode="replicate")
     pad_c = F.pad(rgb_norm, (2, 2, 2, 2), mode="replicate")
     acc = torch.zeros_like(d_norm_t)
     wsum = torch.zeros_like(d_norm_t)
-    inv_2d2 = -0.5 / (0.042 * 0.042)
-    inv_2c2 = -0.5 / (0.055 * 0.055)
+    inv_2d2 = -0.5 / (0.040 * 0.040)
+    inv_2c2 = -0.5 / (0.052 * 0.052)
     inv_2s2 = -0.5 / (1.35 * 1.35)
     for dy in (-2, -1, 0, 1, 2):
         for dx in (-2, -1, 0, 1, 2):
@@ -874,31 +1179,38 @@ def _gpu_depth_smooth_and_occlusion_pull(
             wsum = wsum + wt
     d_smooth = acc / torch.clamp(wsum, min=1e-6)
 
-    # 2. Detect foreground silhouettes & mid-air depth transition ramp (`cliff_band`)
+    # 2. True discontinuity cliff vs mid-air bridge detection (preserves all legitimate sloped surfaces!)
     d_min_5 = -F.max_pool2d(-F.pad(d_smooth, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
     d_max_5 = F.max_pool2d(F.pad(d_smooth, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
-    fg_cliff = (d_smooth - d_min_5) > 0.032
-    cliff_band = ((d_max_5 - d_min_5) > 0.038) & (d_smooth < d_max_5 - 0.012) & (d_smooth > d_min_5 + 0.010)
+    d_min_3 = -F.max_pool2d(-F.pad(d_smooth, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+    d_max_3 = F.max_pool2d(F.pad(d_smooth, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
 
-    # 3. Expand fill_zone strictly inward into higher-depth foreground (covering full parallax width)
+    fg_cliff = (d_smooth - d_min_5) > 0.036
+    # Mid-air bridge ONLY matches 1-2px interpolated step pixels floating strictly between near & far plateaus
+    mid_air_bridge = (
+        ((d_max_3 - d_min_3) > 0.082)
+        & (d_smooth < d_max_3 - 0.020)
+        & (d_smooth > d_min_3 + 0.020)
+    )
+
+    # 3. Expand disocclusion `fill_zone` inward into higher-disparity foreground
     ref_bg_d = torch.where(fg_cliff, d_min_5, torch.full_like(d_smooth, 99.0))
     fill_zone = fg_cliff
     for _ in range(radius_px):
         nb_bg = -F.max_pool2d(-F.pad(ref_bg_d, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
         expanded = F.max_pool2d(fill_zone.float(), kernel_size=3, stride=1, padding=1) > 0.5
-        fill_zone = expanded & (d_smooth > nb_bg + 0.025)
+        fill_zone = expanded & (d_smooth > nb_bg + 0.024)
         ref_bg_d = torch.where(fill_zone, nb_bg, torch.full_like(d_smooth, 99.0))
 
-    # Continue expanding inward to capture the ENTIRE foreground object body so LaMa never sees
-    # unmasked foreground interior pixels and never bleeds foreground color into Layer-2!
+    # Expand `fg_full` to identify full foreground body so foreground color never contaminates background pull
     fg_full = fill_zone.clone()
     ref_fg_bg = ref_bg_d.clone()
-    max_body_steps = min(240, max(h, w) // 2)
+    max_body_steps = min(320, max(h, w) // 2)
     prev_cnt = int(fg_full.sum().item())
     for step_i in range(max_body_steps):
         nb_bg = -F.max_pool2d(-F.pad(ref_fg_bg, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
         expanded = F.max_pool2d(fg_full.float(), kernel_size=3, stride=1, padding=1) > 0.5
-        fg_full = expanded & (d_smooth > nb_bg + 0.022)
+        fg_full = expanded & (d_smooth > nb_bg + 0.020)
         ref_fg_bg = torch.where(fg_full, nb_bg, torch.full_like(d_smooth, 99.0))
         if (step_i & 7) == 7:
             cur_cnt = int(fg_full.sum().item())
@@ -906,18 +1218,43 @@ def _gpu_depth_smooth_and_occlusion_pull(
                 break
             prev_cnt = cur_cnt
 
-    # Dilate LaMa mask 3px outward across cliff transition so LaMa context is pure background
-    lama_mask_t = F.max_pool2d((fg_full | cliff_band).float(), kernel_size=7, stride=1, padding=3) > 0.5
-    if float(lama_mask_t.float().mean().item()) > 0.92:
-        lama_mask_t = F.max_pool2d((fill_zone | cliff_band).float(), kernel_size=5, stride=1, padding=2) > 0.5
+    # 4. Multi-Scale Pyramid Global Background Propagation (guarantees 100% coverage even at borders!)
+    hole_for_pull = fill_zone | mid_air_bridge
+    donor_exclude = fg_full | mid_air_bridge
+    if float(donor_exclude.float().mean().item()) > 0.94:
+        donor_exclude = hole_for_pull
 
-    # 4. Exclude mid-air cliff_band pixels from pull sources and pull true background depth & RGB
-    hole_for_pull = fill_zone | cliff_band
-    bg_d = torch.where(hole_for_pull, torch.full_like(d_smooth, 99.0), d_smooth)
+    bg_d = torch.where(donor_exclude, torch.full_like(d_smooth, 99.0), d_smooth)
     bg_rgb = rgb_t.clone()
 
     offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-    for _ in range(radius_px + 6):
+    # Coarse 4x global flood so wide foreground bodies & border-touching subjects always find true background
+    ch, cw = max(16, h // 4), max(16, w // 4)
+    c_bg_d = F.interpolate(bg_d, size=(ch, cw), mode="nearest")
+    c_bg_r = F.interpolate(bg_rgb, size=(ch, cw), mode="nearest")
+    coarse_iters = max(ch, cw) + 4
+    for step_c in range(coarse_iters):
+        pad_cd = F.pad(c_bg_d, (1, 1, 1, 1), mode="replicate")
+        pad_cr = F.pad(c_bg_r, (1, 1, 1, 1), mode="replicate")
+        best_cd = c_bg_d
+        best_cr = c_bg_r
+        for dy, dx in offsets:
+            nd = pad_cd[:, :, 1 + dy : 1 + dy + ch, 1 + dx : 1 + dx + cw]
+            take = (nd < 90.0) & (nd < best_cd - 1e-4)
+            nr = pad_cr[:, :, 1 + dy : 1 + dy + ch, 1 + dx : 1 + dx + cw]
+            best_cd = torch.where(take, nd, best_cd)
+            best_cr = torch.where(take, nr, best_cr)
+        c_bg_d = best_cd
+        c_bg_r = best_cr
+        if (step_c & 15) == 15 and not bool((c_bg_d >= 90.0).any().item()):
+            break
+
+    up_bg_d = F.interpolate(c_bg_d, size=(h, w), mode="bilinear", align_corners=False)
+    up_bg_r = F.interpolate(c_bg_r, size=(h, w), mode="bilinear", align_corners=False)
+
+    # Full-res local minimum background pull near silhouette boundary + seamless coarse fallback deeper inside
+    local_iters = min(72, radius_px + 8)
+    for _ in range(local_iters):
         pad_d2 = F.pad(bg_d, (1, 1, 1, 1), mode="replicate")
         pad_r2 = F.pad(bg_rgb, (1, 1, 1, 1), mode="replicate")
         best_d = bg_d
@@ -931,14 +1268,42 @@ def _gpu_depth_smooth_and_occlusion_pull(
         bg_d = best_d
         bg_rgb = best_r
 
-    layer2_mask_t = hole_for_pull & (bg_d < 90.0) & ((d_smooth - bg_d) > 0.014)
+    unresolved = bg_d >= 90.0
+    if bool(unresolved.any().item()):
+        bg_d = torch.where(unresolved, up_bg_d, bg_d)
+        bg_rgb = torch.where(unresolved.expand_as(bg_rgb), up_bg_r, bg_rgb)
 
-    # 5. Detect 2nd-layer midground occlusions (e.g. hand over leg over background wall)
+    still_unresolved = bg_d >= 90.0
+    if bool(still_unresolved.any().item()):
+        fallback_far = torch.clamp(d_smooth - 0.22, min=0.0, max=1.0)
+        bg_d = torch.where(still_unresolved, fallback_far, bg_d)
+
+    # Guarantee background layer sits strictly behind foreground silhouette everywhere in `hole_for_pull`
+    bg_d = torch.where(hole_for_pull, torch.minimum(bg_d, torch.clamp(d_smooth - 0.022, min=0.0)), bg_d)
+    layer2_mask_t = hole_for_pull & ((d_smooth - bg_d) > 0.012)
+
+    # Band-Targeted HD Inpainting Mask:
+    # - Small/compact foreground (<28% image): mask full `fg_full` for clean one-shot bridge.
+    # - Large foreground (>=28% image): seed `fg_full` interior with pulled background color and mask
+    #   ONLY the disocclusion band + 18px inward buffer so LaMa keeps crisp high-frequency textures!
+    fg_area_ratio = float(fg_full.float().mean().item())
+    if fg_area_ratio < 0.28:
+        lama_mask_t = F.max_pool2d((fg_full | mid_air_bridge).float(), kernel_size=7, stride=1, padding=3) > 0.5
+    else:
+        band_core = F.max_pool2d((fill_zone | mid_air_bridge).float(), kernel_size=13, stride=1, padding=6) > 0.5
+        lama_mask_t = band_core & (fg_full | mid_air_bridge | F.max_pool2d(fg_cliff.float(), kernel_size=7, stride=1, padding=3).gt(0.5))
+        if float(lama_mask_t.float().mean().item()) > 0.86:
+            lama_mask_t = F.max_pool2d((fill_zone | mid_air_bridge).float(), kernel_size=5, stride=1, padding=2) > 0.5
+
+    # 5. Detect 2nd-layer midground occlusions (e.g. hand over torso over distant wall)
     mid_occ_np: np.ndarray | None = None
     near_lama_np: np.ndarray | None = None
-    d_bg_cut = float(torch.quantile(d_smooth, 0.25).item()) + 0.14
+    flat_ds = d_smooth.reshape(-1)
+    if flat_ds.numel() > 1_000_000:
+        flat_ds = flat_ds[::4]
+    d_bg_cut = float(torch.quantile(flat_ds, 0.25).item()) + 0.14
     mid_occ_t = layer2_mask_t & (bg_d > d_bg_cut)
-    if int(mid_occ_t.sum().item()) >= 100:
+    if int(mid_occ_t.sum().item()) >= 120:
         mid_cut = float(torch.median(bg_d[mid_occ_t]).item()) + 0.025
         near_only_t = F.max_pool2d(((fg_full & (d_smooth > mid_cut)) | mid_occ_t).float(), kernel_size=5, stride=1, padding=2) > 0.5
         if float(near_only_t.float().mean().item()) < 0.85:
@@ -947,11 +1312,180 @@ def _gpu_depth_smooth_and_occlusion_pull(
 
     d_np = d_smooth.squeeze(0).squeeze(0).detach().cpu().numpy()
     bg_d_np = bg_d.squeeze(0).squeeze(0).detach().cpu().numpy()
-    bg_rgb_np = bg_rgb.squeeze(0).permute(1, 2, 0).clamp(0, 255).round().to(torch.uint8).cpu().numpy()
+    # Embed pulled background RGB across ALL of `donor_exclude` so `seed_img` never leaks foreground colors into LaMa!
+    seeded_full_rgb = torch.where(donor_exclude.expand_as(rgb_t), bg_rgb, rgb_t)
+    bg_rgb_np = seeded_full_rgb.squeeze(0).permute(1, 2, 0).clamp(0, 255).round().to(torch.uint8).cpu().numpy()
     mask_np = layer2_mask_t.squeeze(0).squeeze(0).detach().cpu().numpy()
-    cliff_np = cliff_band.squeeze(0).squeeze(0).detach().cpu().numpy()
+    bridge_np = mid_air_bridge.squeeze(0).squeeze(0).detach().cpu().numpy()
     lama_mask_np = lama_mask_t.squeeze(0).squeeze(0).detach().cpu().numpy()
-    return d_np, bg_d_np, bg_rgb_np, mask_np, cliff_np, lama_mask_np, mid_occ_np, near_lama_np
+    return d_np, bg_d_np, bg_rgb_np, mask_np, bridge_np, lama_mask_np, mid_occ_np, near_lama_np
+
+
+def _rotmat_cols_to_unit_quats(
+    e0x: np.ndarray, e0y: np.ndarray, e0z: np.ndarray,
+    e1x: np.ndarray, e1y: np.ndarray, e1z: np.ndarray,
+    e2x: np.ndarray, e2y: np.ndarray, e2z: np.ndarray,
+) -> np.ndarray:
+    """Vectorized Shepperd conversion of orthonormal 3x3 column basis `[e0 | e1 | e2]` to `(N, 4)` `[w, x, y, z]`."""
+    r00, r01, r02 = e0x, e1x, e2x
+    r10, r11, r12 = e0y, e1y, e2y
+    r20, r21, r22 = e0z, e1z, e2z
+
+    tr = r00 + r11 + r22
+    n = len(r00)
+    qw = np.empty(n, dtype=np.float32)
+    qx = np.empty(n, dtype=np.float32)
+    qy = np.empty(n, dtype=np.float32)
+    qz = np.empty(n, dtype=np.float32)
+
+    m0 = tr > 0.0
+    if np.any(m0):
+        s = np.sqrt(np.maximum(tr[m0] + 1.0, 1e-10)) * 2.0
+        qw[m0] = 0.25 * s
+        qx[m0] = (r21[m0] - r12[m0]) / s
+        qy[m0] = (r02[m0] - r20[m0]) / s
+        qz[m0] = (r10[m0] - r01[m0]) / s
+
+    rem = ~m0
+    if np.any(rem):
+        m1 = rem & (r00 >= r11) & (r00 >= r22)
+        if np.any(m1):
+            s = np.sqrt(np.maximum(1.0 + r00[m1] - r11[m1] - r22[m1], 1e-10)) * 2.0
+            qw[m1] = (r21[m1] - r12[m1]) / s
+            qx[m1] = 0.25 * s
+            qy[m1] = (r01[m1] + r10[m1]) / s
+            qz[m1] = (r02[m1] + r20[m1]) / s
+
+        m2 = rem & ~m1 & (r11 >= r22)
+        if np.any(m2):
+            s = np.sqrt(np.maximum(1.0 + r11[m2] - r00[m2] - r22[m2], 1e-10)) * 2.0
+            qw[m2] = (r02[m2] - r20[m2]) / s
+            qx[m2] = (r01[m2] + r10[m2]) / s
+            qy[m2] = 0.25 * s
+            qz[m2] = (r12[m2] + r21[m2]) / s
+
+        m3 = rem & ~m1 & ~m2
+        if np.any(m3):
+            s = np.sqrt(np.maximum(1.0 + r22[m3] - r00[m3] - r11[m3], 1e-10)) * 2.0
+            qw[m3] = (r10[m3] - r01[m3]) / s
+            qx[m3] = (r02[m3] + r20[m3]) / s
+            qy[m3] = (r12[m3] + r21[m3]) / s
+            qz[m3] = 0.25 * s
+
+    quats = np.column_stack([qw, qx, qy, qz])
+    q_norm = np.linalg.norm(quats, axis=1, keepdims=True)
+    quats = quats / np.maximum(q_norm, 1e-8)
+    neg = quats[:, 0] < 0
+    quats[neg] *= -1.0
+    return quats
+
+
+def _compute_surface_tangent_splats_2d(
+    u_2d: np.ndarray,
+    v_2d: np.ndarray,
+    z_2d: np.ndarray,
+    du: float,
+    dv: float,
+    overlap: float = 1.18,
+    max_slope_ratio: float = 3.8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Compute watertight 3D surface-tangent scales `(sx, sy, sz)` and unit quaternions `(N, 4)`
+    for a `(H, W)` depth grid so sloped walls, floors, faces, and clothes stay 100% solid with zero gaps!
+    """
+    x_2d = u_2d * z_2d
+    y_2d = v_2d * z_2d
+
+    dx_u = np.empty_like(x_2d)
+    dz_u = np.empty_like(z_2d)
+    dx_u[:, 1:-1] = 0.5 * (x_2d[:, 2:] - x_2d[:, :-2])
+    dx_u[:, 0] = x_2d[:, 1] - x_2d[:, 0]
+    dx_u[:, -1] = x_2d[:, -1] - x_2d[:, -2]
+
+    dz_u[:, 1:-1] = 0.5 * (z_2d[:, 2:] - z_2d[:, :-2])
+    dz_u[:, 0] = z_2d[:, 1] - z_2d[:, 0]
+    dz_u[:, -1] = z_2d[:, -1] - z_2d[:, -2]
+
+    dy_v = np.empty_like(y_2d)
+    dz_v = np.empty_like(z_2d)
+    dy_v[1:-1, :] = 0.5 * (y_2d[2:, :] - y_2d[:-2, :])
+    dy_v[0, :] = y_2d[1, :] - y_2d[0, :]
+    dy_v[-1, :] = y_2d[-1, :] - y_2d[-2, :]
+
+    dz_v[1:-1, :] = 0.5 * (z_2d[2:, :] - z_2d[:-2, :])
+    dz_v[0, :] = z_2d[1, :] - z_2d[0, :]
+    dz_v[-1, :] = z_2d[-1, :] - z_2d[-2, :]
+
+    px_x = np.maximum(du * z_2d, 1e-4)
+    px_y = np.maximum(dv * z_2d, 1e-4)
+
+    # Clamp extreme cliff jumps so silhouette splats never bridge across mid-air discontinuities
+    dz_u_clamped = np.clip(dz_u, -max_slope_ratio * px_x, max_slope_ratio * px_x)
+    dz_v_clamped = np.clip(dz_v, -max_slope_ratio * px_y, max_slope_ratio * px_y)
+    dx_u_safe = np.where(np.abs(dz_u) > max_slope_ratio * px_x, px_x, np.maximum(np.abs(dx_u), px_x * 0.85))
+    dy_v_safe = np.where(np.abs(dz_v) > max_slope_ratio * px_y, px_y, np.maximum(np.abs(dy_v), px_y * 0.85))
+
+    tx_x = dx_u_safe.ravel()
+    tx_z = dz_u_clamped.ravel()
+    ty_y = dy_v_safe.ravel()
+    ty_z = dz_v_clamped.ravel()
+
+    len_x = np.hypot(tx_x, tx_z)
+    len_y = np.hypot(ty_y, ty_z)
+
+    e0x = tx_x / np.maximum(len_x, 1e-6)
+    e0y = np.zeros_like(e0x)
+    e0z = tx_z / np.maximum(len_x, 1e-6)
+
+    # e2 = normalize(e0 x ty), where ty = (0, ty_y, ty_z)
+    c2x = -e0z * ty_y
+    c2y = e0z * 0.0 - e0x * ty_z
+    c2z = e0x * ty_y
+    len_n = np.sqrt(np.maximum(c2x * c2x + c2y * c2y + c2z * c2z, 1e-12))
+    e2x = c2x / len_n
+    e2y = c2y / len_n
+    e2z = c2z / len_n
+
+    # e1 = e2 x e0 (exact right-handed orthonormal frame!)
+    e1x = e2y * e0z - e2z * e0y
+    e1y = e2z * e0x - e2x * e0z
+    e1z = e2x * e0y - e2y * e0x
+
+    sx = np.maximum(1e-4, len_x * overlap).astype(np.float32)
+    sy = np.maximum(1e-4, len_y * overlap).astype(np.float32)
+    sz = np.maximum(1e-4, np.minimum(px_x.ravel(), px_y.ravel()) * 0.28).astype(np.float32)
+    quats = _rotmat_cols_to_unit_quats(e0x, e0y, e0z, e1x, e1y, e1z, e2x, e2y, e2z)
+    return sx, sy, sz, quats
+
+
+def _run_lama_hd_inpaint(
+    seed_rgb: np.ndarray,
+    mask_bool: np.ndarray,
+    lama: Any,
+    max_inpaint_edge: int = 1280,
+) -> np.ndarray:
+    """Run LaMa at optimal Fourier receptive-field resolution (`<=1280px`) and blend sharply back into `seed_rgb`."""
+    h, w = seed_rgb.shape[:2]
+    scale = min(1.0, float(max_inpaint_edge) / float(max(1, w, h)))
+    iw = max(64, int(round(w * scale / 8.0) * 8))
+    ih = max(64, int(round(h * scale / 8.0) * 8))
+
+    seed_pil = Image.fromarray(seed_rgb, mode="RGB")
+    mask_pil = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+    if (iw, ih) != (w, h):
+        seed_in = seed_pil.resize((iw, ih), Image.Resampling.BILINEAR)
+        mask_in = mask_pil.resize((iw, ih), Image.Resampling.NEAREST)
+    else:
+        seed_in = seed_pil
+        mask_in = mask_pil
+
+    out_pil = lama(seed_in, mask_in)
+    if out_pil.size != (w, h):
+        out_pil = out_pil.resize((w, h), Image.Resampling.LANCZOS)
+    out_arr = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
+    res = seed_rgb.copy()
+    res[mask_bool] = out_arr[mask_bool]
+    return res
 
 
 def generate_depth_lama_vbsplat_from_rgb(
@@ -962,16 +1496,14 @@ def generate_depth_lama_vbsplat_from_rgb(
     quality: str = "balanced",
 ) -> tuple[bytes, dict[str, Any]]:
     """
-    Generate a 2-layer `.vbsplat` (`VBS1`) scene using Depth-Anything-V2 (Large/Base)
-    + RGB-guided Joint Bilateral refinement + full-foreground-masked LaMa AI Inpainting.
+    Generate a watertight, multi-layer `.vbsplat` (`VBS1`) scene using Apple Depth Pro (`apple/DepthPro-hf`)
+    + Multi-Scale Pyramid Global Disocclusion + Surface-Tangent Anisotropic Splats + Band-Targeted HD Inpainting.
+    Eliminates missing sloped surfaces, border black holes, and hardcoded depth distortion.
     """
-    global _DEPTH_IMAGE_LAST_USED
-    import torch
-    import torch.nn.functional as F
-
     t0 = time.monotonic()
     orig_h, orig_w = img_rgb.shape[:2]
-    target_edge = _DEPTH_LAMA_LONG_EDGES.get(str(quality or "balanced").lower(), 800)
+    q_key = str(quality or "balanced").lower()
+    target_edge = _DEPTH_LAMA_LONG_EDGES.get(q_key, 1600)
     scale = min(1.0, float(target_edge) / float(max(1, orig_w, orig_h)))
     w = max(64, int(round(orig_w * scale)))
     h = max(64, int(round(orig_h * scale)))
@@ -979,87 +1511,62 @@ def generate_depth_lama_vbsplat_from_rgb(
     pil_resized = Image.fromarray(img_rgb).resize((w, h), Image.Resampling.LANCZOS)
     rgb_arr = np.asarray(pil_resized, dtype=np.uint8)
 
-    # 1. Estimate high-precision relative disparity via Depth-Anything-V2 on GPU
-    proc, depth_model, device = _get_or_load_image_depth_model()
-    inputs = proc(images=[pil_resized], return_tensors="pt")
-    pixel_values = inputs["pixel_values"].to(device)
-    radius_px = max(44, min(96, int(round(max(h, w) * 0.095))))
-    with torch.inference_mode():
-        if device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                outputs = depth_model(pixel_values=pixel_values)
-        else:
-            outputs = depth_model(pixel_values=pixel_values)
-        pred = F.interpolate(
-            outputs.predicted_depth.unsqueeze(1).float(),
-            size=(h, w),
-            mode="bicubic",
-            align_corners=False,
-        )
-        # Quantile-normalize and run RGB-guided depth sharpening + 2-layer occlusion synthesis on GPU!
-        q_lo = torch.quantile(pred, 0.01)
-        q_hi = torch.quantile(pred, 0.99)
-        d_norm_t = torch.clamp((pred - q_lo) / torch.clamp(q_hi - q_lo, min=1e-5), 0.0, 1.0)
-        d_norm, bg_d, inpainted_rgb, layer2_mask, cliff_band, lama_mask, mid_occ_mask, near_lama_mask = _gpu_depth_smooth_and_occlusion_pull(
-            rgb_arr, d_norm_t, radius_px=radius_px
-        )
-    del pixel_values, outputs, pred, d_norm_t
-    _DEPTH_IMAGE_LAST_USED = time.monotonic()
-    _schedule_idle_image_depth_offload()
+    # 1. Metric Depth + Auto-Calibrated Focal Length via Apple Depth Pro (with safe V2-Large fallback)
+    d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
+        pil_resized,
+        allow_auto_focal=(abs(float(f_35mm or 30.0) - 30.0) < 0.05),
+    )
+    radius_px = max(64, min(156, int(round(max(h, w) * 0.115))))
+    d_norm, bg_d, inpainted_rgb, layer2_mask, mid_air_bridge, lama_mask, mid_occ_mask, near_lama_mask = _gpu_depth_smooth_and_occlusion_pull(
+        rgb_arr, d_norm_t, radius_px=radius_px
+    )
+    del d_norm_t
 
-    gy, gx = np.gradient(d_norm)
-    grad = np.hypot(gx, gy)
+    eff_f35 = float(f_35mm or 30.0)
+    if pred_focal_px is not None and pred_focal_px > 40.0 and abs(eff_f35 - 30.0) < 0.05:
+        diag_sensor = math.sqrt(36.0 * 36.0 + 24.0 * 24.0)
+        diag_px = math.sqrt(float(w * w + h * h))
+        eff_f35 = float(np.clip(pred_focal_px * diag_sensor / max(diag_px, 1.0), 15.0, 120.0))
+
     ys, xs = np.nonzero(layer2_mask)
     n2 = len(xs)
 
-    # 2. Run LaMa AI Inpainting with FULL foreground masked (zero foreground color bleeding!)
+    # 2. Band-Targeted HD Inpainting (Pass 1 background + Pass 2 midground occlusion)
     used_lama = False
     if n2 > 0:
         lama = _get_or_load_lama_inpainter()
         if lama is not None:
             try:
-                seed_img = rgb_arr.copy()
-                seed_img[layer2_mask] = inpainted_rgb[layer2_mask]
-                mask_pil = Image.fromarray((lama_mask.astype(np.uint8) * 255), mode="L")
-                out_pil = lama(Image.fromarray(seed_img, mode="RGB"), mask_pil)
-                if out_pil.size != (w, h):
-                    out_pil = out_pil.resize((w, h), Image.Resampling.BILINEAR)
-                pass1_rgb = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
-
-                # Optional Pass 2 for multi-layer midground occlusions (e.g., hand in front of leg)
+                pass1_rgb = _run_lama_hd_inpaint(inpainted_rgb, lama_mask, lama, max_inpaint_edge=1280)
                 if mid_occ_mask is not None and near_lama_mask is not None:
                     try:
-                        mask2_pil = Image.fromarray((near_lama_mask.astype(np.uint8) * 255), mode="L")
-                        out2_pil = lama(Image.fromarray(seed_img, mode="RGB"), mask2_pil)
-                        if out2_pil.size != (w, h):
-                            out2_pil = out2_pil.resize((w, h), Image.Resampling.BILINEAR)
-                        pass2_rgb = np.asarray(out2_pil.convert("RGB"), dtype=np.uint8)
+                        # Seed midground pass with original midground pixels outside `near_lama_mask`
+                        mid_seed = rgb_arr.copy()
+                        mid_seed[near_lama_mask] = pass1_rgb[near_lama_mask]
+                        pass2_rgb = _run_lama_hd_inpaint(mid_seed, near_lama_mask, lama, max_inpaint_edge=1280)
                         pass1_rgb[mid_occ_mask] = pass2_rgb[mid_occ_mask]
                     except Exception:
                         pass
-
                 inpainted_rgb = pass1_rgb
                 used_lama = True
             except Exception as exc:
-                logger.debug("[Spatial-3D] LaMa inference fallback: %s", exc)
+                logger.debug("[Spatial-3D] LaMa HD inference fallback: %s", exc)
 
     l2_rgb = inpainted_rgb[ys, xs] if n2 > 0 else np.empty((0, 3), dtype=np.uint8)
     l2_d = bg_d[ys, xs] if n2 > 0 else np.empty((0,), dtype=np.float32)
 
-    # 4. Build 2-Layer + 4-edge + 4-corner outer border .vbsplat (VBS1)
-    z_near, z_far = 1.35, 5.20
+    # 3. Projective metric coordinates & Surface-Tangent Anisotropic 3D Gaussians
     inv_z_min, inv_z_max = 1.0 / z_far, 1.0 / z_near
     inv_z = inv_z_min + d_norm * (inv_z_max - inv_z_min)
     z = 1.0 / np.maximum(inv_z, 1e-4)
-    focus_z = float(np.median(z))
+    focus_z = float(np.quantile(z, 0.28))
 
-    eff_f35 = float(f_35mm or 30.0)
     u_span_img = 36.0 / max(10.0, eff_f35)
     v_span_img = u_span_img * (h / float(w))
     du = u_span_img / max(1, w - 1)
     dv = v_span_img / max(1, h - 1)
 
-    pad_px = 40
+    pad_px = max(48, int(round(max(w, h) * 0.045)))
     u_min, u_max = -0.5 * u_span_img - pad_px * du, 0.5 * u_span_img + pad_px * du
     v_min, v_max = -0.5 * v_span_img - pad_px * dv, 0.5 * v_span_img + pad_px * dv
     u_span, v_span = u_max - u_min, v_max - v_min
@@ -1069,40 +1576,46 @@ def generate_depth_lama_vbsplat_from_rgb(
     u_2d = np.broadcast_to(u_grid, (h, w))
     v_2d = np.broadcast_to(v_grid, (h, w))
 
+    # Seamless background-depth-matched outer border skirt (prevents black corners under wide tilt)
     b_step = 2
     b_u_list, b_v_list, b_d_list, b_rgb_list, b_alpha_list = [], [], [], [], []
     bx_idx = np.arange(0, w, b_step)
     for row_y, sign_v, v_edge in ((0, -1.0, -0.5 * v_span_img), (h - 1, 1.0, 0.5 * v_span_img)):
+        edge_rgb = inpainted_rgb[row_y, bx_idx] if n2 > 0 else rgb_arr[row_y, bx_idx]
+        edge_d = np.minimum(d_norm[row_y, bx_idx], bg_d[row_y, bx_idx])
         for k in range(2, pad_px + 1, b_step):
             b_u_list.append(u_grid[0, bx_idx])
             b_v_list.append(np.full(len(bx_idx), v_edge + sign_v * k * dv, dtype=np.float32))
-            b_d_list.append(d_norm[row_y, bx_idx])
-            b_rgb_list.append(rgb_arr[row_y, bx_idx])
-            fade = int(round(238 - (k / float(pad_px)) * 68))
+            b_d_list.append(edge_d)
+            b_rgb_list.append(rgb_arr[row_y, bx_idx] if k <= 6 else edge_rgb)
+            fade = int(round(244 - (k / float(pad_px)) * 56))
             b_alpha_list.append(np.full(len(bx_idx), fade, dtype=np.uint8))
     by_idx = np.arange(0, h, b_step)
     for col_x, sign_u, u_edge in ((0, -1.0, -0.5 * u_span_img), (w - 1, 1.0, 0.5 * u_span_img)):
+        edge_rgb = inpainted_rgb[by_idx, col_x] if n2 > 0 else rgb_arr[by_idx, col_x]
+        edge_d = np.minimum(d_norm[by_idx, col_x], bg_d[by_idx, col_x])
         for k in range(2, pad_px + 1, b_step):
             b_u_list.append(np.full(len(by_idx), u_edge + sign_u * k * du, dtype=np.float32))
             b_v_list.append(v_grid[by_idx, 0])
-            b_d_list.append(d_norm[by_idx, col_x])
-            b_rgb_list.append(rgb_arr[by_idx, col_x])
-            fade = int(round(238 - (k / float(pad_px)) * 68))
+            b_d_list.append(edge_d)
+            b_rgb_list.append(rgb_arr[by_idx, col_x] if k <= 6 else edge_rgb)
+            fade = int(round(244 - (k / float(pad_px)) * 56))
             b_alpha_list.append(np.full(len(by_idx), fade, dtype=np.uint8))
-    # Fill the 4 diagonal corner squares so wide camera rotation never hits black corners
+
     c_steps = np.arange(2, pad_px + 1, b_step, dtype=np.float32)
     cu_off, cv_off = np.meshgrid(c_steps, c_steps)
     cu_off, cv_off = cu_off.ravel(), cv_off.ravel()
-    c_fade = np.clip(np.rint(230 - (np.maximum(cu_off, cv_off) / float(pad_px)) * 75), 140, 230).astype(np.uint8)
+    c_fade = np.clip(np.rint(238 - (np.maximum(cu_off, cv_off) / float(pad_px)) * 64), 165, 238).astype(np.uint8)
     for row_y, col_x, sign_u, sign_v, u_edge, v_edge in (
         (0, 0, -1.0, -1.0, -0.5 * u_span_img, -0.5 * v_span_img),
         (0, w - 1, 1.0, -1.0, 0.5 * u_span_img, -0.5 * v_span_img),
         (h - 1, 0, -1.0, 1.0, -0.5 * u_span_img, 0.5 * v_span_img),
         (h - 1, w - 1, 1.0, 1.0, 0.5 * u_span_img, 0.5 * v_span_img),
     ):
+        c_d_val = float(min(d_norm[row_y, col_x], bg_d[row_y, col_x]))
         b_u_list.append(u_edge + sign_u * cu_off * du)
         b_v_list.append(v_edge + sign_v * cv_off * dv)
-        b_d_list.append(np.full(len(cu_off), d_norm[row_y, col_x], dtype=np.float32))
+        b_d_list.append(np.full(len(cu_off), c_d_val, dtype=np.float32))
         b_rgb_list.append(np.broadcast_to(rgb_arr[row_y, col_x], (len(cu_off), 3)).copy())
         b_alpha_list.append(c_fade)
 
@@ -1113,6 +1626,11 @@ def generate_depth_lama_vbsplat_from_rgb(
     b_alpha = np.concatenate(b_alpha_list)
     nb = len(b_u)
 
+    # Surface-tangent anisotropic scales & quaternions on Layer-1 (watertight on steep slopes!)
+    sx_full, sy_full, sz_full, quats_full = _compute_surface_tangent_splats_2d(
+        u_2d, v_2d, z, du=du, dv=dv, overlap=1.20
+    )
+
     yy, xx = np.mgrid[0:h, 0:w]
     coarse_mask = ((yy % 2) == 0) & ((xx % 2) == 0)
     order_idx = np.concatenate([np.flatnonzero(coarse_mask.ravel()), np.flatnonzero(~coarse_mask.ravel())])
@@ -1122,20 +1640,21 @@ def generate_depth_lama_vbsplat_from_rgb(
     u_l1 = u_2d.ravel()[order_idx]
     v_l1 = v_2d.ravel()[order_idx]
     inv_z_l1 = inv_z.ravel()[order_idx]
-    z_l1 = z.ravel()[order_idx]
-    grad_l1 = grad.ravel()[order_idx]
+    sx_l1 = sx_full[order_idx]
+    sy_l1 = sy_full[order_idx]
+    sz_l1 = sz_full[order_idx]
+    quats_l1 = quats_full[order_idx]
     l2_mask_l1 = layer2_mask.ravel()[order_idx]
-    cliff_l1 = cliff_band.ravel()[order_idx]
+    bridge_l1 = mid_air_bridge.ravel()[order_idx]
     rgb_l1 = rgb_arr.reshape(-1, 3)[order_idx]
 
-    px_world_l1 = (u_span_img / float(w)) * z_l1 * 0.96
-    s_xy_l1 = np.maximum(1e-4, px_world_l1 * np.clip(1.0 - grad_l1 * 1.4, 0.78, 1.0))
-    s_z_l1 = np.maximum(1e-4, px_world_l1 * 0.42)
-    # Suppress mid-air transition cliff splats where Layer-2 seals underneath, while keeping crisp foreground edge plateau!
-    alpha_l1 = np.where(l2_mask_l1 & (cliff_l1 | (grad_l1 > 0.065)), 0, 255).astype(np.uint8)
+    # CRITICAL FIX: ONLY suppress 1-2px mid-air bridge splats where Layer-2 seals underneath;
+    # NEVER delete sloped surfaces (`grad > 0.065` bug completely removed)!
+    alpha_l1 = np.where(l2_mask_l1 & bridge_l1, 0, 255).astype(np.uint8)
 
     u_parts, v_parts, inv_z_parts = [u_l1], [v_l1], [inv_z_l1]
-    s_xy_parts, s_z_parts = [s_xy_l1], [s_z_l1]
+    sx_parts, sy_parts, sz_parts = [sx_l1], [sy_l1], [sz_l1]
+    quat_parts = [quats_l1]
     rgb_parts, alpha_parts = [rgb_l1], [alpha_l1]
 
     if n2 > 0:
@@ -1143,24 +1662,41 @@ def generate_depth_lama_vbsplat_from_rgb(
         v_l2 = v_grid[ys, 0]
         inv_z_l2 = inv_z_min + l2_d * (inv_z_max - inv_z_min)
         z_l2 = 1.0 / np.maximum(inv_z_l2, 1e-4)
-        px_world_l2 = (u_span_img / float(w)) * z_l2 * 1.24
-        u_parts.append(u_l2); v_parts.append(v_l2); inv_z_parts.append(inv_z_l2)
-        s_xy_parts.append(np.maximum(1e-4, px_world_l2)); s_z_parts.append(np.maximum(1e-4, px_world_l2 * 0.48))
-        rgb_parts.append(l2_rgb); alpha_parts.append(np.full(n2, 245, dtype=np.uint8))
+        px_world_l2 = np.maximum(1e-4, du * z_l2 * 1.42).astype(np.float32)
+        q_id_l2 = np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n2, 4)).copy()
+        u_parts.append(u_l2)
+        v_parts.append(v_l2)
+        inv_z_parts.append(inv_z_l2)
+        sx_parts.append(px_world_l2)
+        sy_parts.append(px_world_l2)
+        sz_parts.append(np.maximum(1e-4, px_world_l2 * 0.42))
+        quat_parts.append(q_id_l2)
+        rgb_parts.append(l2_rgb)
+        # Alpha 246 tags Layer-2 splats (`<= 248`) so WebGL 4K reference reprojection never overwrites background!
+        alpha_parts.append(np.full(n2, 246, dtype=np.uint8))
 
     if nb > 0:
         inv_z_b = inv_z_min + b_d * (inv_z_max - inv_z_min)
         z_b = 1.0 / np.maximum(inv_z_b, 1e-4)
-        px_world_b = (u_span_img / float(w)) * z_b * 2.15
-        u_parts.append(b_u); v_parts.append(b_v); inv_z_parts.append(inv_z_b)
-        s_xy_parts.append(np.maximum(1e-4, px_world_b)); s_z_parts.append(np.maximum(1e-4, px_world_b * 0.5))
-        rgb_parts.append(b_rgb); alpha_parts.append(b_alpha)
+        px_world_b = np.maximum(1e-4, du * z_b * 2.25).astype(np.float32)
+        q_id_b = np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (nb, 4)).copy()
+        u_parts.append(b_u)
+        v_parts.append(b_v)
+        inv_z_parts.append(inv_z_b)
+        sx_parts.append(px_world_b)
+        sy_parts.append(px_world_b)
+        sz_parts.append(np.maximum(1e-4, px_world_b * 0.45))
+        quat_parts.append(q_id_b)
+        rgb_parts.append(b_rgb)
+        alpha_parts.append(b_alpha)
 
     u_flat = np.concatenate(u_parts)
     v_flat = np.concatenate(v_parts)
     inv_z_flat = np.concatenate(inv_z_parts)
-    s_xy = np.concatenate(s_xy_parts)
-    s_z = np.concatenate(s_z_parts)
+    sx_flat = np.concatenate(sx_parts)
+    sy_flat = np.concatenate(sy_parts)
+    sz_flat = np.concatenate(sz_parts)
+    quats_flat = np.concatenate(quat_parts, axis=0)
     rgb_flat = np.concatenate(rgb_parts, axis=0)
     alpha = np.concatenate(alpha_parts)
 
@@ -1171,23 +1707,34 @@ def generate_depth_lama_vbsplat_from_rgb(
         extra_late = np.delete(extra_idx, np.arange(0, len(extra_idx), 4))
         full_perm = np.concatenate([np.arange(0, coarse_n, dtype=np.int64), extra_early, np.arange(coarse_n, n1, dtype=np.int64), extra_late])
         u_flat, v_flat, inv_z_flat = u_flat[full_perm], v_flat[full_perm], inv_z_flat[full_perm]
-        s_xy, s_z, rgb_flat, alpha = s_xy[full_perm], s_z[full_perm], rgb_flat[full_perm], alpha[full_perm]
+        sx_flat, sy_flat, sz_flat = sx_flat[full_perm], sy_flat[full_perm], sz_flat[full_perm]
+        quats_flat = quats_flat[full_perm]
+        rgb_flat, alpha = rgb_flat[full_perm], alpha[full_perm]
 
-    qu = np.clip(np.round(((u_flat - u_min) / u_span) * 65535.0), 0, 65535).astype("<u2")
-    qv = np.clip(np.round(((v_flat - v_min) / v_span) * 65535.0), 0, 65535).astype("<u2")
+    qu = np.clip(np.round(((u_flat - u_min) / max(1e-8, u_span)) * 65535.0), 0, 65535).astype("<u2")
+    qv = np.clip(np.round(((v_flat - v_min) / max(1e-8, v_span)) * 65535.0), 0, 65535).astype("<u2")
     qd = np.clip(np.round(((inv_z_flat - inv_z_min) / max(1e-6, inv_z_max - inv_z_min)) * 65535.0), 0, 65535).astype("<u2")
 
-    s_log_xy, s_log_z = np.log(s_xy), np.log(s_z)
-    s_min_0, s_max_0 = float(np.min(s_log_xy)) - 0.05, float(np.max(s_log_xy)) + 0.05
-    s_min_2, s_max_2 = float(np.min(s_log_z)) - 0.05, float(np.max(s_log_z)) + 0.05
-    s0 = np.clip(np.round(((s_log_xy - s_min_0) / max(1e-5, s_max_0 - s_min_0)) * 255.0), 0, 255).astype(np.uint8)
+    s_log_x, s_log_y, s_log_z = np.log(sx_flat), np.log(sy_flat), np.log(sz_flat)
+    s_min_0, s_max_0 = float(np.min(s_log_x)) - 0.03, float(np.max(s_log_x)) + 0.03
+    s_min_1, s_max_1 = float(np.min(s_log_y)) - 0.03, float(np.max(s_log_y)) + 0.03
+    s_min_2, s_max_2 = float(np.min(s_log_z)) - 0.03, float(np.max(s_log_z)) + 0.03
+    s0 = np.clip(np.round(((s_log_x - s_min_0) / max(1e-5, s_max_0 - s_min_0)) * 255.0), 0, 255).astype(np.uint8)
+    s1 = np.clip(np.round(((s_log_y - s_min_1) / max(1e-5, s_max_1 - s_min_1)) * 255.0), 0, 255).astype(np.uint8)
     s2 = np.clip(np.round(((s_log_z - s_min_2) / max(1e-5, s_max_2 - s_min_2)) * 255.0), 0, 255).astype(np.uint8)
-    qw = np.full(n, 255, dtype=np.uint8)
-    qxyz = np.full(n, 128, dtype=np.uint8)
+    q_quats = np.clip(np.rint((quats_flat * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
 
-    raw_soa = b"".join([qu.tobytes(), qv.tobytes(), qd.tobytes(), s0.tobytes(), s0.tobytes(), s2.tobytes(), qw.tobytes(), qxyz.tobytes(), qxyz.tobytes(), qxyz.tobytes(), rgb_flat[:, 0].tobytes(), rgb_flat[:, 1].tobytes(), rgb_flat[:, 2].tobytes(), alpha.tobytes()])
-    gz_soa = gzip.compress(raw_soa, compresslevel=3, mtime=0)
+    raw_soa = b"".join([
+        qu.tobytes(), qv.tobytes(), qd.tobytes(),
+        s0.tobytes(), s1.tobytes(), s2.tobytes(),
+        q_quats[:, 0].tobytes(), q_quats[:, 1].tobytes(), q_quats[:, 2].tobytes(), q_quats[:, 3].tobytes(),
+        rgb_flat[:, 0].tobytes(), rgb_flat[:, 1].tobytes(), rgb_flat[:, 2].tobytes(), alpha.tobytes(),
+    ])
+    gz_soa = gzip.compress(raw_soa, compresslevel=4, mtime=0)
     f_px_out = float(w) * (eff_f35 / 36.0)
+    diag = math.sqrt(u_span_img * u_span_img + v_span_img * v_span_img)
+    max_lat = round(max(0.16, 0.11 * diag * z_near), 4)
+    max_med = round(max(0.24, 0.22 * z_near), 4)
     infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
     meta: dict[str, Any] = {
         "version": 1,
@@ -1199,16 +1746,17 @@ def generate_depth_lama_vbsplat_from_rgb(
         "origHeight": int(orig_h),
         "fPx": round(f_px_out, 3),
         "f35mm": round(eff_f35, 2),
-        "maxOffset": [0.16, 0.14, 0.22],
-        "depthRange": {"min": z_near, "focus": round(focus_z, 3), "max": z_far},
+        "maxOffset": [max_lat, round(max_lat * 0.86, 4), max_med],
+        "depthRange": {"min": round(z_near, 4), "focus": round(focus_z, 4), "max": round(z_far, 4)},
         "projBounds": {"uMin": u_min, "uMax": u_max, "vMin": v_min, "vMax": v_max, "invZMin": inv_z_min, "invZMax": inv_z_max},
-        "scaleLogMin": [s_min_0, s_min_0, s_min_2],
-        "scaleLogMax": [s_max_0, s_max_0, s_max_2],
+        "scaleLogMin": [s_min_0, s_min_1, s_min_2],
+        "scaleLogMax": [s_max_0, s_max_1, s_max_2],
         "tierOffsets": [int(np.sum(coarse_mask)), int(n)],
         "rawBytes": len(raw_soa),
         "quality": quality,
         "engine": "depth_lama",
-        "layered": "v5",
+        "depthModel": depth_model_id,
+        "layered": "v6_depthpro",
         "lamaUsed": used_lama,
         "device": "cuda" if device.type == "cuda" else "cpu",
         "inferMs": infer_ms,
@@ -1231,19 +1779,455 @@ def generate_depth_lama_vbsplat_from_image_path(
 
 
 # ============================================================================
-# TEMPORAL 3D VIDEO DEPTH STREAM ENGINE (Colab GPU/CPU -> H.264 `depth.mp4`)
+# ENGINE 3: GENERATIVE 3D WORLD / DEEP FLY-THROUGH ENGINE (`world_3d`)
+# 2-Phase Sequential T4 Pipeline:
+#   Phase 1: Generative Diffusion Panorama Outpainting (+26% FOV) + Multi-Strata
+#            Disocclusion Inpainting -> Offload VRAM
+#   Phase 2: Apple Depth Pro Metric World Geometry + Aligned ML-SHARP Neural Core
+#            Fusion -> 2.5M - 4.2M Gaussians with Deep Fly-Through Camera Bounds
+# ============================================================================
+def _get_or_load_world_diffusion_inpainter() -> Any | None:
+    """Load lightweight FP16 Stable Diffusion 2 Inpainting pipeline (~3.4 GB VRAM on T4)."""
+    global _WORLD_DIFF_PIPE, _WORLD_DIFF_UNAVAILABLE
+    if _WORLD_DIFF_UNAVAILABLE:
+        return None
+    with _WORLD_DIFF_LOCK:
+        if _WORLD_DIFF_PIPE is not None:
+            return _WORLD_DIFF_PIPE
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                return None
+            for pkg in ("diffusers", "accelerate"):
+                if importlib.util.find_spec(pkg) is None:
+                    subprocess.check_call(
+                        [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", pkg],
+                    )
+            importlib.invalidate_caches()
+            from diffusers import AutoPipelineForInpainting
+
+            cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "world_diffusion"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            pipe = AutoPipelineForInpainting.from_pretrained(
+                WORLD_DIFFUSION_MODEL_ID,
+                torch_dtype=torch.float16,
+                cache_dir=str(cache_dir),
+            )
+            pipe.set_progress_bar_config(disable=True)
+            if hasattr(pipe, "enable_attention_slicing"):
+                pipe.enable_attention_slicing()
+            if hasattr(pipe, "enable_vae_slicing"):
+                pipe.enable_vae_slicing()
+            pipe.to("cuda")
+            _WORLD_DIFF_PIPE = pipe
+            logger.info("[Spatial-3D] Generative World Diffusion Inpainter ready on CUDA (%s)", WORLD_DIFFUSION_MODEL_ID)
+            return _WORLD_DIFF_PIPE
+        except Exception as exc:
+            logger.warning("[Spatial-3D] World Diffusion unavailable, falling back to Multi-Scale LaMa HD: %s", exc)
+            _WORLD_DIFF_UNAVAILABLE = True
+            return None
+
+
+def _srgb_uint8_to_linear_float32(rgb_u8: np.ndarray) -> np.ndarray:
+    c = np.asarray(rgb_u8, dtype=np.float32) / 255.0
+    return np.where(c <= 0.04045, c / 12.92, np.power(np.maximum((c + 0.055) / 1.055, 1e-8), 2.4)).astype(np.float32)
+
+
+def _run_generative_world_inpaint_pass(
+    seed_rgb: np.ndarray,
+    mask_bool: np.ndarray,
+    *,
+    diff_pipe: Any | None,
+    lama: Any | None,
+    prompt: str,
+    strength: float = 0.84,
+    steps: int = 22,
+) -> tuple[np.ndarray, str]:
+    """
+    First pre-harmonizes masked zones via LaMa structural prior, then synthesizes crisp photorealistic
+    architectural/environmental detail via FP16 Diffusion Inpainting on GPU.
+    """
+    base_filled = seed_rgb
+    backend_tag = "seed_pull"
+    if lama is not None:
+        try:
+            base_filled = _run_lama_hd_inpaint(seed_rgb, mask_bool, lama, max_inpaint_edge=1280)
+            backend_tag = "lama_hd"
+        except Exception:
+            pass
+
+    if diff_pipe is not None:
+        try:
+            import torch
+            h, w = base_filled.shape[:2]
+            scale = min(1.0, 960.0 / float(max(1, w, h)))
+            dw = max(64, int(round(w * scale / 8.0) * 8))
+            dh = max(64, int(round(h * scale / 8.0) * 8))
+
+            img_in = Image.fromarray(base_filled, mode="RGB").resize((dw, dh), Image.Resampling.LANCZOS)
+            msk_in = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L").resize((dw, dh), Image.Resampling.NEAREST)
+            with torch.inference_mode():
+                gen = torch.Generator(device="cuda").manual_seed(2026)
+                out_pil = diff_pipe(
+                    prompt=prompt,
+                    negative_prompt="person, human, face, body, hands, text, watermark, frame, border, black bars, blurry, deformed",
+                    image=img_in,
+                    mask_image=msk_in,
+                    num_inference_steps=steps,
+                    strength=strength,
+                    guidance_scale=6.5,
+                    generator=gen,
+                ).images[0]
+            if out_pil.size != (w, h):
+                out_pil = out_pil.resize((w, h), Image.Resampling.LANCZOS)
+            diff_arr = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
+
+            # Soft 5px feather blend along mask boundary for zero seam
+            soft_m = np.asarray(
+                Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L").filter(ImageFilter.GaussianBlur(radius=3.5)),
+                dtype=np.float32,
+            )[:, :, None] / 255.0
+            blended = np.clip(np.rint(base_filled.astype(np.float32) * (1.0 - soft_m) + diff_arr.astype(np.float32) * soft_m), 0, 255).astype(np.uint8)
+            return blended, "diffusion_sd2_fp16"
+        except Exception as exc:
+            logger.warning("[Spatial-3D] Diffusion pass fallback to LaMa HD: %s", exc)
+
+    return base_filled, backend_tag
+
+
+def generate_generative_world_vbsplat_from_rgb(
+    img_rgb: np.ndarray,
+    f_px: float,
+    f_35mm: float = 30.0,
+    *,
+    quality: str = "balanced",
+) -> tuple[bytes, dict[str, Any]]:
+    """
+    Generate an explorable 3D World `.vbsplat` (`VBS1`, 1.65M - 4.2M Gaussians) on Colab T4 16GB:
+      - Phase 1: Outpaints +24% peripheral 3D world beyond all 4 borders + synthesizes 2 deep
+        disocclusion background strata using FP16 Diffusion + LaMa, then frees Diffusion VRAM.
+      - Phase 2: Computes unified Apple Depth Pro metric world geometry and fuses metric-aligned
+        Apple ML-SHARP central 3D Gaussians + anisotropic world shell + deep disocclusion layers.
+    """
+    t0 = time.monotonic()
+    orig_h, orig_w = img_rgb.shape[:2]
+    q_key = str(quality or "balanced").lower()
+    center_edge_map = {"compact": 1200, "balanced": 1440, "ultra": 1680, "hd_boost": 1920}
+    target_center_edge = center_edge_map.get(q_key, 1440)
+    c_scale = min(1.0, float(target_center_edge) / float(max(1, orig_w, orig_h)))
+    cw = max(64, int(round(orig_w * c_scale / 2.0) * 2))
+    ch = max(64, int(round(orig_h * c_scale / 2.0) * 2))
+
+    center_pil = Image.fromarray(img_rgb).resize((cw, ch), Image.Resampling.LANCZOS)
+    center_arr = np.asarray(center_pil, dtype=np.uint8)
+
+    # Free SHARP & video models so Phase 1 has maximum clean T4 VRAM
+    offload_sharp_from_vram()
+    offload_video_depth_from_vram()
+
+    # -------------------------------------------------------------------------
+    # PHASE 1A: Generative 3D World Outpainting (+22% per side -> 1.44x FOV)
+    # -------------------------------------------------------------------------
+    pad_x = max(24, int(round(cw * 0.22 / 2.0) * 2))
+    pad_y = max(24, int(round(ch * 0.22 / 2.0) * 2))
+    ww = cw + 2 * pad_x
+    wh = ch + 2 * pad_y
+
+    # Reflection-padded + gently blurred peripheral seed so outpainting matches scene lighting & horizon!
+    seed_world = np.pad(center_arr, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="reflect")
+    blurred_seed = np.asarray(
+        Image.fromarray(seed_world, mode="RGB").filter(ImageFilter.GaussianBlur(radius=max(4.0, min(cw, ch) * 0.018))),
+        dtype=np.uint8,
+    )
+    outpaint_mask = np.ones((wh, ww), dtype=bool)
+    # Overlap 6px into center edges during generation, then restore exact center pixels!
+    inset = min(6, cw // 8, ch // 8)
+    outpaint_mask[pad_y + inset : pad_y + ch - inset, pad_x + inset : pad_x + cw - inset] = False
+    seed_world[outpaint_mask] = blurred_seed[outpaint_mask]
+
+    lama = _get_or_load_lama_inpainter()
+    diff_pipe = _get_or_load_world_diffusion_inpainter()
+
+    world_rgb, world_gen_backend = _run_generative_world_inpaint_pass(
+        seed_world,
+        outpaint_mask,
+        diff_pipe=diff_pipe,
+        lama=lama,
+        prompt="seamless wide-angle environment extension, natural background scenery, architectural continuation, consistent lighting, sharp details",
+        strength=0.85,
+        steps=22,
+    )
+    # Restore 100% crisp original pixels inside the central camera frustum
+    world_rgb[pad_y : pad_y + ch, pad_x : pad_x + cw] = center_arr
+
+    # -------------------------------------------------------------------------
+    # PHASE 1B: Unified Apple Depth Pro Metric Geometry & 2-Strata Disocclusion
+    # -------------------------------------------------------------------------
+    world_pil = Image.fromarray(world_rgb, mode="RGB")
+    d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
+        world_pil,
+        allow_auto_focal=(abs(float(f_35mm or 30.0) - 30.0) < 0.05),
+    )
+    radius_px = max(80, min(192, int(round(max(wh, ww) * 0.135))))
+    d_norm, bg_d, bg_seed_rgb, layer2_mask, mid_air_bridge, lama_mask, mid_occ_mask, near_lama_mask = _gpu_depth_smooth_and_occlusion_pull(
+        world_rgb, d_norm_t, radius_px=radius_px
+    )
+    del d_norm_t
+
+    # Synthesize deep hidden background textures via Diffusion + LaMa before unloading Diffusion VRAM
+    if np.any(layer2_mask):
+        inpainted_bg_rgb, _ = _run_generative_world_inpaint_pass(
+            bg_seed_rgb,
+            lama_mask,
+            diff_pipe=diff_pipe,
+            lama=lama,
+            prompt="clean unobstructed background environment, natural room wall floor sky foliage texture, sharp focus, consistent lighting",
+            strength=0.78,
+            steps=18,
+        )
+        if mid_occ_mask is not None and near_lama_mask is not None:
+            mid_seed = world_rgb.copy()
+            mid_seed[near_lama_mask] = inpainted_bg_rgb[near_lama_mask]
+            mid_inpainted, _ = _run_generative_world_inpaint_pass(
+                mid_seed,
+                near_lama_mask,
+                diff_pipe=diff_pipe,
+                lama=lama,
+                prompt="natural continuous midground surface texture, sharp details, consistent lighting",
+                strength=0.72,
+                steps=16,
+            )
+            inpainted_bg_rgb[mid_occ_mask] = mid_inpainted[mid_occ_mask]
+    else:
+        inpainted_bg_rgb = bg_seed_rgb
+
+    # Release Phase 1 generative inpainting models from GPU VRAM before Phase 2!
+    offload_world_diffusion_from_vram()
+    offload_image_depth_from_vram()
+
+    eff_f35 = float(f_35mm or 30.0)
+    if pred_focal_px is not None and pred_focal_px > 40.0 and abs(eff_f35 - 30.0) < 0.05:
+        # `pred_focal_px` was estimated on expanded `ww x wh`; convert back to original photo's 35mm equiv!
+        diag_sensor = math.sqrt(36.0 * 36.0 + 24.0 * 24.0)
+        diag_center_px = math.sqrt(float(cw * cw + ch * ch))
+        eff_f35 = float(np.clip(pred_focal_px * diag_sensor / max(diag_center_px, 1.0), 16.0, 115.0))
+
+    inv_z_min, inv_z_max = 1.0 / z_far, 1.0 / z_near
+    inv_z_world = inv_z_min + d_norm * (inv_z_max - inv_z_min)
+    z_world = 1.0 / np.maximum(inv_z_world, 1e-4)
+
+    # Coordinate frame anchored to ORIGINAL photo (`orig_w x orig_h`, `f_px_orig`) so WebGL 4K detail
+    # reprojection aligns pixel-for-pixel on the center while outpainted world extends beyond `[-0.5*u_span..+0.5*u_span]`!
+    u_span_orig = 36.0 / max(10.0, eff_f35)
+    v_span_orig = u_span_orig * (ch / float(cw))
+    du = u_span_orig / max(1, cw - 1)
+    dv = v_span_orig / max(1, ch - 1)
+
+    u_world_1d = (np.arange(ww, dtype=np.float32) - (pad_x + 0.5 * (cw - 1))) * du
+    v_world_1d = (np.arange(wh, dtype=np.float32) - (pad_y + 0.5 * (ch - 1))) * dv
+    u_2d, v_2d = np.meshgrid(u_world_1d, v_world_1d)
+
+    # -------------------------------------------------------------------------
+    # PHASE 2: Fuse Aligned ML-SHARP Central 3DGS Core + World Shell + Deep Strata
+    # -------------------------------------------------------------------------
+    xyz_parts: list[np.ndarray] = []
+    scales_parts: list[np.ndarray] = []
+    quats_parts: list[np.ndarray] = []
+    colors_parts: list[np.ndarray] = []
+    opa_parts: list[np.ndarray] = []
+
+    used_sharp_core = False
+    f_px_orig = float(orig_w) * (eff_f35 / 36.0)
+    if is_sharp_installed():
+        try:
+            sharp_raw = predict_raw_splats_from_rgb(img_rgb, f_px_orig, eff_f35)
+            s_xyz = np.asarray(sharp_raw["xyz"], dtype=np.float32)
+            s_scales = np.asarray(sharp_raw["scales"], dtype=np.float32)
+            s_quats = np.asarray(sharp_raw["quats"], dtype=np.float32)
+            s_cols = np.asarray(sharp_raw["colors"], dtype=np.float32)
+            s_opa = np.asarray(sharp_raw["opacities"], dtype=np.float32)
+
+            valid_s = np.isfinite(s_xyz).all(axis=1) & (s_xyz[:, 2] > 0.10) & (s_opa >= 0.008)
+            if int(np.sum(valid_s)) >= 10_000:
+                s_xyz = s_xyz[valid_s]
+                s_scales = s_scales[valid_s]
+                s_quats = s_quats[valid_s]
+                s_cols = s_cols[valid_s]
+                s_opa = s_opa[valid_s]
+
+                # Align SHARP's metric depth scale to Depth Pro's central crop so center & periphery lock seamlessly!
+                z_center_dp = z_world[pad_y : pad_y + ch, pad_x : pad_x + cw]
+                med_dp = float(np.median(z_center_dp))
+                med_sh = float(np.median(s_xyz[:, 2]))
+                scale_align = float(np.clip(med_dp / max(med_sh, 0.15), 0.35, 3.2))
+                s_xyz = s_xyz * scale_align
+                s_scales = s_scales * scale_align
+
+                xyz_parts.append(s_xyz)
+                scales_parts.append(s_scales)
+                quats_parts.append(s_quats)
+                colors_parts.append(s_cols)
+                # Boost crisp foreground opacity >= 0.98 so 4K photo reprojection stays active on center!
+                opa_parts.append(np.where(s_opa > 0.85, np.maximum(s_opa, 0.982), s_opa))
+                used_sharp_core = True
+            sharp_raw.clear()
+            offload_sharp_from_vram()
+        except Exception as exc:
+            logger.warning("[Spatial-3D] SHARP core fusion skipped, using full-density Depth Pro World core: %s", exc)
+
+    sx_w, sy_w, sz_w, quats_w = _compute_surface_tangent_splats_2d(
+        u_2d, v_2d, z_world, du=du, dv=dv, overlap=1.22
+    )
+
+    in_center_box = np.zeros((wh, ww), dtype=bool)
+    # Keep a 14px cross-fade overlap collar inside the original frame when SHARP core is used
+    collar = 14 if used_sharp_core else 0
+    if used_sharp_core and cw > 2 * collar and ch > 2 * collar:
+        in_center_box[pad_y + collar : pad_y + ch - collar, pad_x + collar : pad_x + cw - collar] = True
+
+    shell_keep = (~in_center_box) & ~(layer2_mask & mid_air_bridge)
+    sh_idx = np.flatnonzero(shell_keep.ravel())
+    if len(sh_idx) > 0:
+        u_sh = u_2d.ravel()[sh_idx]
+        v_sh = v_2d.ravel()[sh_idx]
+        z_sh = z_world.ravel()[sh_idx]
+        xyz_sh = np.column_stack([u_sh * z_sh, v_sh * z_sh, z_sh]).astype(np.float32)
+        sc_sh = np.column_stack([sx_w[sh_idx], sy_w[sh_idx], sz_w[sh_idx]]).astype(np.float32)
+        qt_sh = quats_w[sh_idx]
+        col_sh = _srgb_uint8_to_linear_float32(world_rgb.reshape(-1, 3)[sh_idx])
+        # Outpainted peripheral splats get alpha 0.955 (`243/255 <= 248`) so center refTex never projects onto them
+        is_periph = outpaint_mask.ravel()[sh_idx]
+        opa_sh = np.where(is_periph, 0.955, 0.992).astype(np.float32)
+        xyz_parts.append(xyz_sh)
+        scales_parts.append(sc_sh)
+        quats_parts.append(qt_sh)
+        colors_parts.append(col_sh)
+        opa_parts.append(opa_sh)
+
+    # Add Layer-2 & Layer-3 Generative Disocclusion Strata across the ENTIRE world canvas!
+    ys2, xs2 = np.nonzero(layer2_mask)
+    if len(xs2) > 0:
+        u_l2 = u_2d[ys2, xs2]
+        v_l2 = v_2d[ys2, xs2]
+        inv_z_l2 = inv_z_min + bg_d[ys2, xs2] * (inv_z_max - inv_z_min)
+        z_l2 = (1.0 / np.maximum(inv_z_l2, 1e-4)).astype(np.float32)
+        xyz_l2 = np.column_stack([u_l2 * z_l2, v_l2 * z_l2, z_l2]).astype(np.float32)
+        pw_l2 = np.maximum(1e-4, du * z_l2 * 1.48).astype(np.float32)
+        sc_l2 = np.column_stack([pw_l2, pw_l2, pw_l2 * 0.42]).astype(np.float32)
+        qt_l2 = np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (len(xs2), 4)).copy()
+        col_l2 = _srgb_uint8_to_linear_float32(inpainted_bg_rgb[ys2, xs2])
+        opa_l2 = np.full(len(xs2), 0.952, dtype=np.float32)  # `243/255 <= 248` -> protected from fg refTex!
+        xyz_parts.append(xyz_l2)
+        scales_parts.append(sc_l2)
+        quats_parts.append(qt_l2)
+        colors_parts.append(col_l2)
+        opa_parts.append(opa_l2)
+
+        # Deep 3rd backstop stratum slightly further behind steep cliffs for extreme 40°+ fly-through angles
+        deep_mask = (d_norm[ys2, xs2] - bg_d[ys2, xs2]) > 0.14
+        if int(np.sum(deep_mask)) > 64:
+            u_l3 = u_l2[deep_mask]
+            v_l3 = v_l2[deep_mask]
+            d_l3 = np.maximum(0.0, bg_d[ys2, xs2][deep_mask] - 0.06)
+            inv_z_l3 = inv_z_min + d_l3 * (inv_z_max - inv_z_min)
+            z_l3 = (1.0 / np.maximum(inv_z_l3, 1e-4)).astype(np.float32)
+            xyz_l3 = np.column_stack([u_l3 * z_l3, v_l3 * z_l3, z_l3]).astype(np.float32)
+            pw_l3 = np.maximum(1e-4, du * z_l3 * 1.85).astype(np.float32)
+            sc_l3 = np.column_stack([pw_l3, pw_l3, pw_l3 * 0.45]).astype(np.float32)
+            qt_l3 = np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (len(u_l3), 4)).copy()
+            col_l3 = col_l2[deep_mask]
+            opa_l3 = np.full(len(u_l3), 0.945, dtype=np.float32)
+            xyz_parts.append(xyz_l3)
+            scales_parts.append(sc_l3)
+            quats_parts.append(qt_l3)
+            colors_parts.append(col_l3)
+            opa_parts.append(opa_l3)
+
+    xyz_all = np.concatenate(xyz_parts, axis=0)
+    scales_all = np.concatenate(scales_parts, axis=0)
+    quats_all = np.concatenate(quats_parts, axis=0)
+    colors_all = np.concatenate(colors_parts, axis=0)
+    opa_all = np.concatenate(opa_parts, axis=0)
+
+    max_world_splats = WORLD_QUALITY_MAX_SPLATS.get(q_key, WORLD_QUALITY_MAX_SPLATS["balanced"])
+    diag_orig = math.sqrt(u_span_orig * u_span_orig + v_span_orig * v_span_orig)
+    wide_lat_x = round(max(0.36, min(0.85, 0.24 * diag_orig * z_near)), 4)
+    wide_lat_y = round(wide_lat_x * 0.82, 4)
+    wide_dolly_z = round(max(0.55, min(1.45, 0.52 * z_near)), 4)
+
+    infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    blob, meta = pack_vbsplat_bytes(
+        xyz=xyz_all,
+        scales=scales_all,
+        quats=quats_all,
+        colors_linear=colors_all,
+        opacities=opa_all,
+        width=orig_w,
+        height=orig_h,
+        f_px=f_px_orig,
+        f_35mm=eff_f35,
+        quality=q_key,
+        max_splats_override=max_world_splats,
+        max_offset_override=[wide_lat_x, wide_lat_y, wide_dolly_z],
+        extra_meta={
+            "engine": "world_3d",
+            "layered": "world_v1",
+            "worldGenBackend": world_gen_backend,
+            "sharpCoreFused": used_sharp_core,
+            "depthModel": depth_model_id,
+            "outpaintFovScale": round(float(ww) / float(cw), 3),
+            "device": "cuda" if device.type == "cuda" else "cpu",
+            "inferMs": infer_ms,
+        },
+    )
+    return blob, meta
+
+
+def generate_generative_world_vbsplat_from_image_path(
+    image_path: Path,
+    *,
+    quality: str = "balanced",
+    focal_mode: str = "auto",
+) -> tuple[bytes, dict[str, Any]]:
+    img_rgb, f_px, f_35mm = decode_image_for_sharp(image_path, focal_mode=focal_mode)
+    return generate_generative_world_vbsplat_from_rgb(img_rgb, f_px, f_35mm, quality=quality)
+
+
+# ============================================================================
+# TEMPORAL 2-LAYER 16-BIT LAYERED DEPTH VIDEO ENGINE (`LDV 2x2` -> H.264 `-crf 12`)
+#   - Stage 1: DA3-Large Sliding-Window Streaming (or Depth-Anything-V2-Large)
+#   - Stage 2: Bidirectional Optical-Flow Real-Background Harvesting + Keyframe LaMa
+#   - Stage 3: Luma-Linear 16-bit 2x2 Quadrant Atlas (`TL=L1_Coarse`, `TR=L2_Disp`,
+#              `BL=L2_RGB`, `BR=L1_Fine + 12x12 LDV Signature`)
 # ============================================================================
 _DEPTH_VIDEO_LOCK = threading.Lock()
-_DEPTH_VIDEO_PIPE: tuple[Any, Any] | None = None
+_DEPTH_VIDEO_PIPE: tuple[Any, Any, str] | None = None
 _DEPTH_VIDEO_DEVICE: str = "cpu"
 _DEPTH_VIDEO_LAST_USED: float = 0.0
 _DEPTH_VIDEO_TIMER: threading.Timer | None = None
-DEPTH_VIDEO_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
+
+_DA3_VIDEO_MODEL: Any = None
+_DA3_VIDEO_MODEL_ID: str = ""
+_DA3_VIDEO_DEVICE: str = "cpu"
+_DA3_UNAVAILABLE: bool = False
+
+DA3_REPO_GIT = "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
+DA3_VIDEO_CANDIDATES = (
+    "depth-anything/da3-large",
+    "depth-anything/da3-base",
+)
+DEPTH_VIDEO_FALLBACK_CANDIDATES = (
+    "depth-anything/Depth-Anything-V2-Large-hf",
+    "depth-anything/Depth-Anything-V2-Base-hf",
+    "depth-anything/Depth-Anything-V2-Small-hf",
+)
+
+LDV_STAMP_SIZE = 12  # Bottom-right 12x12 barcode: left 6px = 250, right 6px = 12
 
 
 def offload_video_depth_from_vram() -> None:
-    """Move video & image depth models (and LaMa) off GPU VRAM to CPU RAM when idle."""
-    global _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_TIMER, _LAMA_MODEL
+    """Move DA3, video & image depth models (and LaMa) off GPU VRAM to CPU RAM when idle."""
+    global _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_TIMER, _DA3_VIDEO_DEVICE, _LAMA_MODEL
     offload_image_depth_from_vram()
     with _LAMA_LOCK:
         if _LAMA_MODEL is not None:
@@ -1258,18 +2242,27 @@ def offload_video_depth_from_vram() -> None:
         if _DEPTH_VIDEO_TIMER is not None:
             _DEPTH_VIDEO_TIMER.cancel()
             _DEPTH_VIDEO_TIMER = None
-        if _DEPTH_VIDEO_PIPE is not None and _DEPTH_VIDEO_DEVICE == "cuda":
+        if _DA3_VIDEO_MODEL is not None and _DA3_VIDEO_DEVICE == "cuda":
             try:
-                import gc
-                import torch
-                _, model = _DEPTH_VIDEO_PIPE
-                model.to("cpu")
-                _DEPTH_VIDEO_DEVICE = "cpu"
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                _DA3_VIDEO_MODEL.to("cpu")
+                _DA3_VIDEO_DEVICE = "cpu"
             except Exception:
                 pass
+        if _DEPTH_VIDEO_PIPE is not None and _DEPTH_VIDEO_DEVICE == "cuda":
+            try:
+                _, model, _ = _DEPTH_VIDEO_PIPE
+                model.to("cpu")
+                _DEPTH_VIDEO_DEVICE = "cpu"
+            except Exception:
+                pass
+        try:
+            import gc
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def _schedule_idle_video_depth_offload(delay_sec: float = 45.0) -> None:
@@ -1288,7 +2281,74 @@ def _schedule_idle_video_depth_offload(delay_sec: float = 45.0) -> None:
         _DEPTH_VIDEO_TIMER = t
 
 
-def _get_or_load_video_depth_model() -> tuple[Any, Any, Any]:
+def _try_get_or_load_da3_video_model() -> tuple[Any, Any, str] | None:
+    """
+    Attempt to load `ByteDance-Seed/Depth-Anything-3` (`da3-large` / `da3-base`) safely with `--no-deps`
+    so Colab's CUDA PyTorch is never overwritten. Returns `(da3_model, device, model_id)` or `None`.
+    """
+    global _DA3_VIDEO_MODEL, _DA3_VIDEO_MODEL_ID, _DA3_VIDEO_DEVICE, _DA3_UNAVAILABLE
+    if _DA3_UNAVAILABLE:
+        return None
+    import torch
+    if not torch.cuda.is_available():
+        return None
+
+    with _DEPTH_VIDEO_LOCK:
+        if _DA3_VIDEO_MODEL is not None:
+            if _DA3_VIDEO_DEVICE != "cuda":
+                _DA3_VIDEO_MODEL.to("cuda")
+                _DA3_VIDEO_DEVICE = "cuda"
+            return _DA3_VIDEO_MODEL, torch.device("cuda"), _DA3_VIDEO_MODEL_ID
+
+        try:
+            if importlib.util.find_spec("depth_anything_3") is None:
+                with _INSTALL_LOCK:
+                    if importlib.util.find_spec("depth_anything_3") is None:
+                        missing_light = [
+                            pkg for mod, pkg in (
+                                ("einops", "einops"),
+                                ("omegaconf", "omegaconf"),
+                                ("huggingface_hub", "huggingface_hub"),
+                                ("safetensors", "safetensors"),
+                                ("addict", "addict"),
+                                ("plyfile", "plyfile"),
+                            )
+                            if importlib.util.find_spec(mod) is None
+                        ]
+                        if missing_light:
+                            subprocess.check_call(
+                                [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing_light],
+                            )
+                        subprocess.check_call(
+                            [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--no-deps", DA3_REPO_GIT],
+                        )
+                        importlib.invalidate_caches()
+
+            from depth_anything_3.api import DepthAnything3
+
+            cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "da3_video"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            for mid in DA3_VIDEO_CANDIDATES:
+                try:
+                    m = DepthAnything3.from_pretrained(mid, cache_dir=str(cache_dir))
+                    m.eval()
+                    m.to("cuda")
+                    _DA3_VIDEO_MODEL = m
+                    _DA3_VIDEO_MODEL_ID = mid
+                    _DA3_VIDEO_DEVICE = "cuda"
+                    logger.info("[Spatial-3D] DA3-Streaming video model ready: %s (cuda)", mid)
+                    return m, torch.device("cuda"), mid
+                except Exception as inner_exc:
+                    logger.warning("[Spatial-3D] Could not load %s: %s", mid, inner_exc)
+            _DA3_UNAVAILABLE = True
+            return None
+        except Exception as exc:
+            logger.warning("[Spatial-3D] DA3-Streaming unavailable, using Depth-Anything-V2-Large fallback: %s", exc)
+            _DA3_UNAVAILABLE = True
+            return None
+
+
+def _get_or_load_video_depth_model() -> tuple[Any, Any, Any, str]:
     global _DEPTH_VIDEO_PIPE, _DEPTH_VIDEO_DEVICE, _DEPTH_VIDEO_LAST_USED
     with _DEPTH_VIDEO_LOCK:
         if importlib.util.find_spec("transformers") is None:
@@ -1305,21 +2365,31 @@ def _get_or_load_video_depth_model() -> tuple[Any, Any, Any]:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         if _DEPTH_VIDEO_PIPE is not None:
-            proc, model = _DEPTH_VIDEO_PIPE
+            proc, model, mid = _DEPTH_VIDEO_PIPE
             if _DEPTH_VIDEO_DEVICE != dev_str:
                 model.to(dev_str)
                 _DEPTH_VIDEO_DEVICE = dev_str
             _DEPTH_VIDEO_LAST_USED = time.monotonic()
-            return proc, model, torch.device(dev_str)
+            return proc, model, torch.device(dev_str), mid
 
-        proc = AutoImageProcessor.from_pretrained(DEPTH_VIDEO_MODEL_ID, cache_dir=str(cache_dir))
-        model = AutoModelForDepthEstimation.from_pretrained(DEPTH_VIDEO_MODEL_ID, cache_dir=str(cache_dir))
-        model.eval()
-        model.to(dev_str)
-        _DEPTH_VIDEO_PIPE = (proc, model)
-        _DEPTH_VIDEO_DEVICE = dev_str
-        _DEPTH_VIDEO_LAST_USED = time.monotonic()
-        return proc, model, torch.device(dev_str)
+        candidates = DEPTH_VIDEO_FALLBACK_CANDIDATES if dev_str == "cuda" else DEPTH_VIDEO_FALLBACK_CANDIDATES[-1:]
+        last_exc: Exception | None = None
+        for mid in candidates:
+            try:
+                proc = AutoImageProcessor.from_pretrained(mid, cache_dir=str(cache_dir))
+                model = AutoModelForDepthEstimation.from_pretrained(mid, cache_dir=str(cache_dir))
+                model.eval()
+                model.to(dev_str)
+                _DEPTH_VIDEO_PIPE = (proc, model, mid)
+                _DEPTH_VIDEO_DEVICE = dev_str
+                _DEPTH_VIDEO_LAST_USED = time.monotonic()
+                logger.info("[Spatial-3D] Video Depth model ready: %s (%s)", mid, dev_str)
+                return proc, model, torch.device(dev_str), mid
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("[Spatial-3D] Video Depth candidate %s failed: %s", mid, exc)
+        assert last_exc is not None
+        raise last_exc
 
 
 def _probe_video_info(video_path: Path) -> tuple[int, int, float, float]:
@@ -1347,31 +2417,442 @@ def _probe_video_info(video_path: Path) -> tuple[int, int, float, float]:
     return w, h, fps, dur
 
 
-def generate_video_depth_mp4_from_path(
-    video_path: Path,
-    out_mp4_path: Path,
-    *,
-    max_fps: float = 20.0,
-    max_long_edge: int = 512,
-) -> dict[str, Any]:
+def _align_overlap_disparity(
+    prev_tail: np.ndarray,
+    cur_chunk: np.ndarray,
+    overlap: int,
+    has_cut_in_overlap: bool = False,
+) -> np.ndarray:
     """
-    Generate a temporally stabilized, scene-cut-aware H.264 `depth.mp4` companion stream on Colab:
-      - Streams frames directly from ffmpeg -> batched Depth-Anything-V2 -> EMA temporal smoother -> ffmpeg libx264
-      - Zero intermediate PNG disk bloat; ~50-70 FPS on T4 GPU!
+    Affine scale-shift alignment + smooth linear cross-fade across `overlap` shared frames
+    between sliding-window chunks (`DA3-Streaming` style). Resets cleanly on scene cuts.
     """
-    global _DEPTH_VIDEO_LAST_USED
-    t0 = time.perf_counter()
-    orig_w, orig_h, src_fps, dur_sec = _probe_video_info(video_path)
-    proc, model, device = _get_or_load_video_depth_model()
+    ov = min(int(overlap), len(prev_tail), len(cur_chunk))
+    if ov <= 0 or has_cut_in_overlap:
+        return cur_chunk
+
+    cur_head = cur_chunk[:ov]
+    p_flat = prev_tail[-ov:].reshape(-1)[::4]
+    c_flat = cur_head.reshape(-1)[::4]
+
+    p_q20, p_med, p_q80 = [float(v) for v in np.quantile(p_flat, [0.20, 0.50, 0.80])]
+    c_q20, c_med, c_q80 = [float(v) for v in np.quantile(c_flat, [0.20, 0.50, 0.80])]
+    c_iqr = max(c_q80 - c_q20, 1e-4)
+    p_iqr = max(p_q80 - p_q20, 1e-4)
+
+    scale = float(np.clip(p_iqr / c_iqr, 0.45, 2.25))
+    shift = p_med - scale * c_med
+    aligned = cur_chunk * scale + shift
+
+    # Smooth cross-fade across the `ov` shared frames so transition boundary has 0 flicker
+    out = aligned.copy()
+    for k in range(ov):
+        w_prev = float(ov - k) / float(ov + 1)
+        out[k] = w_prev * prev_tail[-ov + k] + (1.0 - w_prev) * aligned[k]
+    return out
+
+
+def pack_ldv_2x2_atlas_frame(
+    disp_l1: np.ndarray,
+    disp_l2: np.ndarray,
+    rgb_l2: np.ndarray,
+) -> np.ndarray:
+    """
+    Pack a `(dh, dw)` frame into a `(2*dh, 2*dw, 3)` uint8 Luma-Linear 16-bit LDV Atlas:
+      - Top-Left `(0:dh, 0:dw)`:     `L1_Disp_Coarse` (`R=G=B = round(disp_l1 * 255)`)
+      - Top-Right `(0:dh, dw:2*dw)`: `L2_Disp` (`R=G=B = round(disp_l2 * 255)`)
+      - Bottom-Left `(dh:2*dh, 0:dw)`: `L2_RGB` (Harvested + AI-inpainted background RGB)
+      - Bottom-Right `(dh:2*dh, dw:2*dw)`: `L1_Disp_Fine` (`R=G=B = round((disp_l1*255 - q_coarse + 0.5)*255)`)
+        + `12x12` `[250 | 12]` self-identifying LDV barcode in bottom-right corner!
+    """
+    dh, dw = disp_l1.shape[:2]
+    d1 = np.clip(np.asarray(disp_l1, dtype=np.float32), 0.0, 1.0)
+    d2 = np.clip(np.asarray(disp_l2, dtype=np.float32), 0.0, 1.0)
+
+    scaled_255 = d1 * 255.0
+    q_coarse_f = np.rint(scaled_255)
+    q_coarse = np.clip(q_coarse_f, 0.0, 255.0).astype(np.uint8)
+    rem = scaled_255 - q_coarse_f  # strictly in [-0.5, +0.5]
+    q_fine = np.clip(np.rint((rem + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+    q_l2 = np.clip(np.rint(d2 * 255.0), 0.0, 255.0).astype(np.uint8)
+
+    atlas = np.empty((dh * 2, dw * 2, 3), dtype=np.uint8)
+    atlas[0:dh, 0:dw, 0] = q_coarse
+    atlas[0:dh, 0:dw, 1] = q_coarse
+    atlas[0:dh, 0:dw, 2] = q_coarse
+
+    atlas[0:dh, dw : 2 * dw, 0] = q_l2
+    atlas[0:dh, dw : 2 * dw, 1] = q_l2
+    atlas[0:dh, dw : 2 * dw, 2] = q_l2
+
+    atlas[dh : 2 * dh, 0:dw] = np.asarray(rgb_l2, dtype=np.uint8)
+
+    atlas[dh : 2 * dh, dw : 2 * dw, 0] = q_fine
+    atlas[dh : 2 * dh, dw : 2 * dw, 1] = q_fine
+    atlas[dh : 2 * dh, dw : 2 * dw, 2] = q_fine
+
+    # Stamp 12x12 self-describing LDV marker (aligned to even YUV420 macroblock edges)
+    st = min(LDV_STAMP_SIZE, dh // 2, dw // 2)
+    half_st = max(2, st // 2)
+    y0 = 2 * dh - st
+    x0 = 2 * dw - 2 * half_st
+    atlas[y0 : 2 * dh, x0 : x0 + half_st] = 250
+    atlas[y0 : 2 * dh, x0 + half_st : 2 * dw] = 12
+    return atlas
+
+
+def unpack_ldv_2x2_atlas_frame(atlas: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Decode `(disp_l1_16bit, disp_l2, rgb_l2, is_valid_ldv)` from a `(2*dh, 2*dw, 3)` LDV frame."""
+    ah, aw = atlas.shape[:2]
+    dh, dw = ah // 2, aw // 2
+    st = min(LDV_STAMP_SIZE, dh // 2, dw // 2)
+    half_st = max(2, st // 2)
+    left_bar = float(atlas[ah - half_st : ah, aw - 2 * half_st : aw - half_st, 1].mean())
+    right_bar = float(atlas[ah - half_st : ah, aw - half_st : aw, 1].mean())
+    is_ldv = (left_bar > 195.0) and (right_bar < 65.0)
+
+    c_luma = atlas[0:dh, 0:dw, 1].astype(np.float32) / 255.0
+    f_luma = atlas[dh:ah, dw:aw, 1].astype(np.float32) / 255.0
+    # Zero out fine residual under the tiny 12x12 corner barcode so corner depth stays exact
+    f_luma[dh - st : dh, dw - 2 * half_st : dw] = 0.5
+    disp_l1 = np.clip(c_luma + (f_luma - 0.5) / 255.0, 0.0, 1.0)
+    disp_l2 = atlas[0:dh, dw:aw, 1].astype(np.float32) / 255.0
+    rgb_l2 = atlas[dh:ah, 0:dw].copy()
+    return disp_l1, disp_l2, rgb_l2, is_ldv
+
+
+def _numpy_synthesize_temporal_background_subvideo(
+    rgb_seq: list[np.ndarray],
+    disp_seq: list[np.ndarray],
+    cut_flags: list[bool],
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Pure-NumPy temporal background harvesting for CPU-only / PyTorch-free test environments."""
+    t_len = len(rgb_seq)
+    if t_len == 0:
+        return [], []
+    shot_id = [0] * t_len
+    cur_s = 0
+    for i in range(1, t_len):
+        if cut_flags[i]:
+            cur_s += 1
+        shot_id[i] = cur_s
+
+    fg_masks: list[np.ndarray] = []
+    bg_disps: list[np.ndarray] = []
+    seed_rgbs: list[np.ndarray] = []
+    for rgb, d in zip(rgb_seq, disp_seq):
+        _, bg_d, seeded_r, l2_m, _, _, _, _ = _numpy_depth_smooth_and_occlusion_pull(rgb, d, radius_px=36)
+        fg_m = (d - bg_d) > 0.030
+        fg_masks.append(fg_m | l2_m)
+        bg_disps.append(bg_d)
+        seed_rgbs.append(seeded_r)
+
+    out_rgbs: list[np.ndarray] = []
+    deltas = (-16, -10, -5, 5, 10, 16)
+    for ti in range(t_len):
+        occ = fg_masks[ti]
+        if not np.any(occ):
+            out_rgbs.append(rgb_seq[ti].copy())
+            continue
+        acc = np.zeros_like(rgb_seq[ti], dtype=np.float32)
+        wsum = np.zeros(occ.shape, dtype=np.float32)
+        for dt_s in deltas:
+            tj = ti + dt_s
+            if tj < 0 or tj >= t_len or shot_id[tj] != shot_id[ti]:
+                continue
+            vis_j = ~fg_masks[tj] & (disp_seq[tj] <= bg_disps[ti] + 0.14)
+            if not np.any(vis_j):
+                continue
+            wt = 1.0 / (1.0 + abs(dt_s) * 0.12)
+            wf = vis_j.astype(np.float32) * wt
+            acc += rgb_seq[tj].astype(np.float32) * wf[:, :, None]
+            wsum += wf
+        hit = wsum > 1e-3
+        harv = np.where(hit[:, :, None], np.clip(np.rint(acc / np.maximum(wsum[:, :, None], 1e-4)), 0, 255).astype(np.uint8), seed_rgbs[ti])
+        out_rgbs.append(np.where(occ[:, :, None], harv, rgb_seq[ti]))
+    return bg_disps, out_rgbs
+
+
+def _synthesize_temporal_background_subvideo(
+    rgb_seq: list[np.ndarray],
+    disp_seq: list[np.ndarray],
+    cut_flags: list[bool],
+    device: Any,
+    lama: Any | None,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """
+    Recover temporally flicker-free `(l2_disp_seq, l2_rgb_seq)` for a sub-video window:
+      1. Extracts foreground silhouettes & globally propagates background depth `l2_disp` on GPU.
+      2. Bidirectional Real-Pixel Temporal Background Harvesting: estimates global background translation
+         `(dx, dy)` across past & future frames within the same shot and warps genuinely visible background
+         pixels into areas currently occluded by moving actors/limbs!
+      3. Keyframe LaMa HD Inpainting + temporal propagation fills any static unrevealed occlusion zones.
+    """
+    if importlib.util.find_spec("torch") is None:
+        return _numpy_synthesize_temporal_background_subvideo(rgb_seq, disp_seq, cut_flags)
 
     import torch
     import torch.nn.functional as F
 
-    target_fps = round(min(src_fps, max_fps if device.type == "cuda" else 10.0), 3)
-    scale = min(1.0, float(max_long_edge) / float(max(orig_w, orig_h)))
-    dw = max(64, int(round(orig_w * scale / 2.0) * 2))
-    dh = max(64, int(round(orig_h * scale / 2.0) * 2))
-    batch_size = 8 if device.type == "cuda" else 2
+    t_len = len(rgb_seq)
+    if t_len == 0:
+        return [], []
+    dh, dw = disp_seq[0].shape[:2]
+
+    # Segment indices into shot-consistent ranges (never harvest pixels across a scene cut!)
+    shot_id = [0] * t_len
+    cur_shot = 0
+    for idx in range(1, t_len):
+        if cut_flags[idx]:
+            cur_shot += 1
+        shot_id[idx] = cur_shot
+
+    with torch.inference_mode():
+        d_t = torch.from_numpy(np.stack(disp_seq, axis=0)).to(device=device, dtype=torch.float32).unsqueeze(1)  # (T,1,H,W)
+        rgb_t = torch.from_numpy(np.stack(rgb_seq, axis=0)).to(device=device, dtype=torch.float32).permute(0, 3, 1, 2)  # (T,3,H,W)
+
+        d_min_5 = -F.max_pool2d(-F.pad(d_t, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+        fg_cliff = (d_t - d_min_5) > 0.038
+
+        # Expand foreground mask inward to cover full moving subject body
+        rad = max(24, min(72, int(round(max(dh, dw) * 0.085))))
+        fg_mask = fg_cliff.clone()
+        ref_bg = torch.where(fg_cliff, d_min_5, torch.full_like(d_t, 99.0))
+        for _ in range(rad):
+            nb_bg = -F.max_pool2d(-F.pad(ref_bg, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+            exp_m = F.max_pool2d(fg_mask.float(), kernel_size=3, stride=1, padding=1) > 0.5
+            fg_mask = exp_m & (d_t > nb_bg + 0.022)
+            ref_bg = torch.where(fg_mask, nb_bg, torch.full_like(d_t, 99.0))
+
+        # Dilate foreground mask 4px outward so silhouette motion blur never contaminates harvested background!
+        fg_dilated = F.max_pool2d(fg_mask.float(), kernel_size=9, stride=1, padding=4) > 0.5
+        for ti in range(t_len):
+            if float(fg_dilated[ti].float().mean().item()) > 0.90:
+                fg_dilated[ti] = F.max_pool2d(fg_cliff[ti : ti + 1].float(), kernel_size=7, stride=1, padding=3)[0] > 0.5
+
+        # Coarse-to-fine global background disparity & spatial seed color propagation across all T frames in parallel!
+        bg_d = torch.where(fg_dilated, torch.full_like(d_t, 99.0), d_t)
+        bg_seed_r = rgb_t.clone()
+        ch_s, cw_s = max(12, dh // 4), max(12, dw // 4)
+        c_d = F.interpolate(bg_d, size=(ch_s, cw_s), mode="nearest")
+        c_r = F.interpolate(bg_seed_r, size=(ch_s, cw_s), mode="nearest")
+        offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        for step_c in range(max(ch_s, cw_s) + 2):
+            pd = F.pad(c_d, (1, 1, 1, 1), mode="replicate")
+            pr = F.pad(c_r, (1, 1, 1, 1), mode="replicate")
+            bd, br = c_d, c_r
+            for dy, dx in offsets:
+                nd = pd[:, :, 1 + dy : 1 + dy + ch_s, 1 + dx : 1 + dx + cw_s]
+                nr = pr[:, :, 1 + dy : 1 + dy + ch_s, 1 + dx : 1 + dx + cw_s]
+                tk = (nd < 90.0) & (nd < bd - 1e-4)
+                bd = torch.where(tk, nd, bd)
+                br = torch.where(tk.expand_as(br), nr, br)
+            c_d, c_r = bd, br
+            if (step_c & 15) == 15 and not bool((c_d >= 90.0).any().item()):
+                break
+
+        up_d = F.interpolate(c_d, size=(dh, dw), mode="bilinear", align_corners=False)
+        up_r = F.interpolate(c_r, size=(dh, dw), mode="bilinear", align_corners=False)
+
+        for _ in range(18):
+            pd = F.pad(bg_d, (1, 1, 1, 1), mode="replicate")
+            pr = F.pad(bg_seed_r, (1, 1, 1, 1), mode="replicate")
+            bd, br = bg_d, bg_seed_r
+            for dy, dx in offsets:
+                nd = pd[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
+                nr = pr[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
+                tk = (nd < 90.0) & (nd < bd - 1e-4)
+                bd = torch.where(tk, nd, bd)
+                br = torch.where(tk.expand_as(br), nr, br)
+            bg_d, bg_seed_r = bd, br
+
+        unres = bg_d >= 90.0
+        bg_d = torch.where(unres, up_d, bg_d)
+        bg_seed_r = torch.where(unres.expand_as(bg_seed_r), up_r, bg_seed_r)
+        still_unres = bg_d >= 90.0
+        if bool(still_unres.any().item()):
+            bg_d = torch.where(still_unres, torch.clamp(d_t - 0.20, min=0.0, max=1.0), bg_d)
+        bg_d = torch.where(fg_dilated, torch.minimum(bg_d, torch.clamp(d_t - 0.020, min=0.0)), bg_d)
+
+        # Temporal smoothing on `bg_d` within each shot so Layer-2 background mesh never breathes
+        for ti in range(1, t_len):
+            if shot_id[ti] == shot_id[ti - 1]:
+                bg_d[ti] = 0.65 * bg_d[ti] + 0.35 * bg_d[ti - 1]
+
+        # Downsampled luma for ultra-fast integer translation camera-motion alignment between frames
+        luma_low = F.interpolate(
+            rgb_t[:, 0:1] * 0.299 + rgb_t[:, 1:2] * 0.587 + rgb_t[:, 2:3] * 0.114,
+            size=(max(24, dh // 4), max(24, dw // 4)),
+            mode="area",
+        )
+        bg_valid_low = F.interpolate((~fg_dilated).float(), size=luma_low.shape[2:], mode="nearest") > 0.5
+
+        def _estimate_bg_shift_px(t_src: int, t_ref: int) -> tuple[int, int]:
+            # Coarse 4x search in [-6..+6] (~[-24..+24] full-res pixels) on unoccluded background
+            la = luma_low[t_ref, 0]
+            lb = luma_low[t_src, 0]
+            ma = bg_valid_low[t_ref, 0]
+            mb = bg_valid_low[t_src, 0]
+            lh, lw = la.shape
+            best_err = 1e9
+            best_dx, best_dy = 0, 0
+            for cy in range(-5, 6, 2):
+                y1a, y2a = max(0, cy), min(lh, lh + cy)
+                y1b, y2b = max(0, -cy), min(lh, lh - cy)
+                if y2a - y1a < 8:
+                    continue
+                for cx in range(-5, 6, 2):
+                    x1a, x2a = max(0, cx), min(lw, lw + cx)
+                    x1b, x2b = max(0, -cx), min(lw, lw - cx)
+                    if x2a - x1a < 8:
+                        continue
+                    m_ov = ma[y1a:y2a, x1a:x2a] & mb[y1b:y2b, x1b:x2b]
+                    cnt = int(m_ov.sum().item())
+                    if cnt < 32:
+                        continue
+                    err = float(torch.abs(la[y1a:y2a, x1a:x2a][m_ov] - lb[y1b:y2b, x1b:x2b][m_ov]).mean().item())
+                    if err < best_err:
+                        best_err = err
+                        best_dx, best_dy = cx * 4, cy * 4
+            return best_dx, best_dy
+
+        # Bidirectional Real-Pixel Temporal Background Harvesting across past & future frames!
+        harvest_acc = torch.zeros_like(rgb_t)
+        harvest_w = torch.zeros_like(d_t)
+        temporal_deltas = (-24, -16, -10, -5, 5, 10, 16, 24)
+
+        for ti in range(t_len):
+            occ_i = fg_dilated[ti, 0]
+            if not bool(occ_i.any().item()):
+                continue
+            for dt_step in temporal_deltas:
+                tj = ti + dt_step
+                if tj < 0 or tj >= t_len or shot_id[tj] != shot_id[ti]:
+                    continue
+                dx, dy = _estimate_bg_shift_px(tj, ti)
+                # Shift donor frame `tj` by `(dx, dy)` onto `ti`
+                y1_dst, y2_dst = max(0, dy), min(dh, dh + dy)
+                y1_src, y2_src = max(0, -dy), min(dh, dh - dy)
+                x1_dst, x2_dst = max(0, dx), min(dw, dw + dx)
+                x1_src, x2_src = max(0, -dx), min(dw, dw - dx)
+                if (y2_dst - y1_dst) < 8 or (x2_dst - x1_dst) < 8:
+                    continue
+
+                donor_vis = ~fg_dilated[tj, 0, y1_src:y2_src, x1_src:x2_src]
+                donor_d = d_t[tj, 0, y1_src:y2_src, x1_src:x2_src]
+                target_bg_d = bg_d[ti, 0, y1_dst:y2_dst, x1_dst:x2_dst]
+                # Accept donor pixel only if it wasn't occluded in `tj` AND sits near background depth!
+                valid_hit = donor_vis & (donor_d <= target_bg_d + 0.14)
+                if not bool(valid_hit.any().item()):
+                    continue
+
+                w_time = 1.0 / (1.0 + abs(dt_step) * 0.12)
+                hit_f = valid_hit.float() * w_time
+                harvest_acc[ti, :, y1_dst:y2_dst, x1_dst:x2_dst] += rgb_t[tj, :, y1_src:y2_src, x1_src:x2_src] * hit_f.unsqueeze(0)
+                harvest_w[ti, 0, y1_dst:y2_dst, x1_dst:x2_dst] += hit_f
+
+        has_harvest = harvest_w > 1e-3
+        harvested_rgb = torch.where(
+            has_harvest.expand_as(rgb_t),
+            harvest_acc / torch.clamp(harvest_w, min=1e-4),
+            bg_seed_r,
+        )
+        # Outside `fg_dilated`, Layer-2 uses exact real background pixels from frame `ti`!
+        l2_rgb_t = torch.where(fg_dilated.expand_as(rgb_t), harvested_rgb, rgb_t)
+        still_static_hole = fg_dilated & (~has_harvest)
+
+        l2_disp_np = [bg_d[i, 0].detach().cpu().numpy() for i in range(t_len)]
+        l2_rgb_np = [
+            l2_rgb_t[i].permute(1, 2, 0).clamp(0, 255).round().to(torch.uint8).cpu().numpy()
+            for i in range(t_len)
+        ]
+        static_holes_np = [still_static_hole[i, 0].detach().cpu().numpy() for i in range(t_len)]
+        del d_t, rgb_t, bg_d, bg_seed_r, harvest_acc, harvest_w, l2_rgb_t
+
+    # 3. Keyframe LaMa HD Inpainting for static unrevealed holes (every 12th frame + temporal EMA lock)
+    if lama is not None:
+        last_inpainted_patch: np.ndarray | None = None
+        last_shot = -1
+        for ti in range(t_len):
+            hole_m = static_holes_np[ti]
+            hole_cnt = int(np.sum(hole_m))
+            if hole_cnt < 48:
+                continue
+            if shot_id[ti] != last_shot or last_inpainted_patch is None or (ti % 12) == 0:
+                try:
+                    last_inpainted_patch = _run_lama_hd_inpaint(l2_rgb_np[ti], hole_m, lama, max_inpaint_edge=960)
+                    last_shot = shot_id[ti]
+                except Exception:
+                    last_inpainted_patch = None
+            if last_inpainted_patch is not None:
+                cur_frame = l2_rgb_np[ti].copy()
+                cur_frame[hole_m] = np.clip(
+                    np.rint(0.78 * last_inpainted_patch[hole_m].astype(np.float32) + 0.22 * cur_frame[hole_m].astype(np.float32)),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                l2_rgb_np[ti] = cur_frame
+
+    # Gentle temporal stabilization on `l2_rgb_np` inside occluded regions for zero flicker
+    for ti in range(1, t_len):
+        if shot_id[ti] == shot_id[ti - 1]:
+            m_occ = static_holes_np[ti]
+            if np.any(m_occ):
+                blended = np.clip(
+                    np.rint(0.62 * l2_rgb_np[ti].astype(np.float32) + 0.38 * l2_rgb_np[ti - 1].astype(np.float32)),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                l2_rgb_np[ti][m_occ] = blended[m_occ]
+
+    return l2_disp_np, l2_rgb_np
+
+
+def generate_video_depth_mp4_from_path(
+    video_path: Path,
+    out_mp4_path: Path,
+    *,
+    max_fps: float = 24.0,
+    max_long_edge: int = 768,
+) -> dict[str, Any]:
+    """
+    Generate a 2-Layer 16-bit Layered Depth Video (`LDV 2x2`, H.264 `-crf 12`) companion stream on Colab T4:
+      - Stage 1: Sliding-Window `DA3-Large` (with affine overlap alignment & OOM auto-backoff) or
+        `Depth-Anything-V2-Large` + GPU 3x3 RGB-guided Joint Bilateral silhouette sharpening.
+      - Stage 2: Sub-video (`40` frames) Bidirectional Optical-Flow Real-Background Harvesting + Keyframe LaMa.
+      - Stage 3: Encodes `(2*dw) x (2*dh)` Luma-Linear 16-bit 2x2 Atlas (`spatial3d.depth.mp4`).
+    """
+    global _DEPTH_VIDEO_LAST_USED
+    t0 = time.perf_counter()
+    offload_sharp_from_vram()
+    offload_world_diffusion_from_vram()
+    offload_image_depth_from_vram()
+
+    orig_w, orig_h, src_fps, dur_sec = _probe_video_info(video_path)
+    import torch
+    import torch.nn.functional as F
+
+    da3_bundle = _try_get_or_load_da3_video_model()
+    v2_proc: Any = None
+    v2_model: Any = None
+    if da3_bundle is not None:
+        da3_model, device, depth_model_id = da3_bundle
+        use_da3 = True
+    else:
+        da3_model = None
+        v2_proc, v2_model, device, depth_model_id = _get_or_load_video_depth_model()
+        use_da3 = False
+
+    lama = _get_or_load_lama_inpainter() if device.type == "cuda" else None
+
+    eff_max_edge = max(256, int(max_long_edge or 768))
+    if device.type != "cuda":
+        eff_max_edge = min(eff_max_edge, 512)
+    target_fps = round(min(src_fps, max_fps if device.type == "cuda" else 12.0), 3)
+    scale = min(1.0, float(eff_max_edge) / float(max(orig_w, orig_h)))
+    dw = max(64, int(round(orig_w * scale / 4.0) * 4))
+    dh = max(64, int(round(orig_h * scale / 4.0) * 4))
+    atlas_w, atlas_h = dw * 2, dh * 2
 
     dec_cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -1384,14 +2865,14 @@ def generate_video_depth_mp4_from_path(
     enc_cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo",
-        "-pix_fmt", "gray",
-        "-s", f"{dw}x{dh}",
+        "-pix_fmt", "rgb24",
+        "-s", f"{atlas_w}x{atlas_h}",
         "-r", str(target_fps),
         "-i", "pipe:0",
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",
-        "-preset", "veryfast",
-        "-crf", "22",
+        "-preset", "fast" if device.type == "cuda" else "veryfast",
+        "-crf", "12" if device.type == "cuda" else "15",
         "-g", "15",
         "-bf", "0",
         "-movflags", "+faststart",
@@ -1403,42 +2884,32 @@ def generate_video_depth_mp4_from_path(
     dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE)
     enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
 
+    da3_chunk_size = 14
+    da3_overlap = 4
+    subvideo_len = 36 if device.type == "cuda" else 16
+
+    prev_da3_tail: np.ndarray | None = None
+    prev_da3_tail_pil: list[Image.Image] = []
     ema_depth: np.ndarray | None = None
     prev_luma: np.ndarray | None = None
     smooth_lo: float | None = None
     smooth_hi: float | None = None
     total_frames = 0
 
-    def _flush_batch(rgb_frames: list[np.ndarray]) -> None:
-        nonlocal ema_depth, prev_luma, smooth_lo, smooth_hi, total_frames
-        if not rgb_frames:
-            return
-        inputs = proc(images=rgb_frames, return_tensors="pt")
-        pixel_values = inputs["pixel_values"].to(device)
+    def _refine_joint_bilateral_gpu(rgb_list: list[np.ndarray], raw_disp_np: np.ndarray) -> np.ndarray:
         with torch.inference_mode():
-            if device.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.float16):
-                    outputs = model(pixel_values=pixel_values)
-            else:
-                outputs = model(pixel_values=pixel_values)
-            pred = F.interpolate(
-                outputs.predicted_depth.unsqueeze(1).float(),
-                size=(dh, dw),
-                mode="bicubic",
-                align_corners=False,
-            )
-            # Fast GPU 3x3 RGB-guided Joint Bilateral refinement so video depth edges snap cleanly onto silhouettes
-            rgb_batch_t = (
-                torch.from_numpy(np.stack(rgb_frames, axis=0))
+            pred = torch.from_numpy(raw_disp_np).to(device=device, dtype=torch.float32).unsqueeze(1)
+            rgb_bt = (
+                torch.from_numpy(np.stack(rgb_list, axis=0))
                 .to(device=device, dtype=torch.float32)
                 .permute(0, 3, 1, 2)
                 / 255.0
             )
-            p_lo = torch.quantile(pred.flatten(1), 0.02, dim=1).view(-1, 1, 1, 1)
-            p_hi = torch.quantile(pred.flatten(1), 0.98, dim=1).view(-1, 1, 1, 1)
+            p_lo = torch.quantile(pred.flatten(1), 0.015, dim=1).view(-1, 1, 1, 1)
+            p_hi = torch.quantile(pred.flatten(1), 0.985, dim=1).view(-1, 1, 1, 1)
             pred_n = torch.clamp((pred - p_lo) / torch.clamp(p_hi - p_lo, min=1e-5), 0.0, 1.0)
             pad_d = F.pad(pred_n, (1, 1, 1, 1), mode="replicate")
-            pad_c = F.pad(rgb_batch_t, (1, 1, 1, 1), mode="replicate")
+            pad_c = F.pad(rgb_bt, (1, 1, 1, 1), mode="replicate")
             acc_d = pred_n.clone()
             wsum_d = torch.ones_like(pred_n)
             for dy in (-1, 0, 1):
@@ -1448,60 +2919,185 @@ def generate_video_depth_mp4_from_path(
                     nb_d = pad_d[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
                     nb_c = pad_c[:, :, 1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw]
                     dd = nb_d - pred_n
-                    dc2 = ((nb_c - rgb_batch_t) ** 2).mean(dim=1, keepdim=True)
-                    wt = torch.exp(dd * dd * (-0.5 / (0.05 * 0.05)) + dc2 * (-0.5 / (0.06 * 0.06)))
+                    dc2 = ((nb_c - rgb_bt) ** 2).mean(dim=1, keepdim=True)
+                    wt = torch.exp(dd * dd * (-0.5 / (0.045 * 0.045)) + dc2 * (-0.5 / (0.055 * 0.055)))
                     acc_d = acc_d + nb_d * wt
                     wsum_d = wsum_d + wt
-            pred_refined = (acc_d / wsum_d) * torch.clamp(p_hi - p_lo, min=1e-5) + p_lo
-            depth_batch = pred_refined.squeeze(1).detach().cpu().numpy()
-            del rgb_batch_t, p_lo, p_hi, pred_n, pad_d, pad_c, acc_d, wsum_d, pred_refined
-        del pixel_values, outputs, pred
+            out_n = (acc_d / wsum_d) * torch.clamp(p_hi - p_lo, min=1e-5) + p_lo
+            res = out_n.squeeze(1).detach().cpu().numpy()
+            del pred, rgb_bt, p_lo, p_hi, pred_n, pad_d, pad_c, acc_d, wsum_d, out_n
+            return res
 
-        for rgb, d_raw in zip(rgb_frames, depth_batch):
+    def _predict_disparity_for_subvideo(rgb_frames: list[np.ndarray], cuts: list[bool]) -> list[np.ndarray]:
+        nonlocal use_da3, da3_chunk_size, prev_da3_tail, prev_da3_tail_pil, v2_proc, v2_model, depth_model_id
+        n_f = len(rgb_frames)
+        raw_disps: list[np.ndarray] = []
+
+        if use_da3 and da3_model is not None:
+            try:
+                pil_frames = [Image.fromarray(f, mode="RGB") for f in rgb_frames]
+                pos = 0
+                local_chunks: list[np.ndarray] = []
+                while pos < n_f:
+                    cross_subvideo_bridge = (pos == 0 and prev_da3_tail is not None and len(prev_da3_tail_pil) > 0)
+                    if cross_subvideo_bridge:
+                        ov_used = len(prev_da3_tail_pil)
+                        take_new = min(n_f, max(2, da3_chunk_size - ov_used))
+                        win_pil = prev_da3_tail_pil + pil_frames[0:take_new]
+                        win_start = 0
+                    else:
+                        win_start = max(0, pos - da3_overlap) if pos > 0 else 0
+                        ov_used = pos - win_start
+                        take_new = min(n_f, pos + da3_chunk_size) - pos
+                        win_pil = pil_frames[win_start : pos + take_new]
+
+                    while True:
+                        try:
+                            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+                                pred_obj = da3_model.inference(win_pil)
+                            d_arr = np.asarray(
+                                pred_obj.depth.detach().cpu().numpy() if hasattr(pred_obj.depth, "detach") else pred_obj.depth,
+                                dtype=np.float32,
+                            )
+                            break
+                        except RuntimeError as oom_exc:
+                            if "out of memory" in str(oom_exc).lower() and da3_chunk_size > 6:
+                                import gc
+                                gc.collect()
+                                torch.cuda.empty_cache()
+                                da3_chunk_size = max(6, da3_chunk_size // 2)
+                                if cross_subvideo_bridge:
+                                    take_new = min(n_f, max(2, da3_chunk_size - ov_used))
+                                    win_pil = prev_da3_tail_pil + pil_frames[0:take_new]
+                                else:
+                                    take_new = min(n_f, pos + da3_chunk_size) - pos
+                                    win_pil = pil_frames[win_start : pos + take_new]
+                                continue
+                            raise
+
+                    # Resize to `(dh, dw)` and invert metric/ray depth -> linear `1/Z` disparity (`near = large`)!
+                    d_t = torch.from_numpy(d_arr).unsqueeze(1).float()
+                    if d_t.shape[2:] != (dh, dw):
+                        d_t = F.interpolate(d_t, size=(dh, dw), mode="bicubic", align_corners=False)
+                    disp_chunk = (1.0 / np.maximum(d_t.squeeze(1).numpy(), 1e-4)).astype(np.float32)
+
+                    if cross_subvideo_bridge and prev_da3_tail is not None:
+                        aligned = _align_overlap_disparity(prev_da3_tail, disp_chunk, ov_used, has_cut_in_overlap=bool(cuts[0]))
+                        local_chunks.append(aligned[ov_used:])
+                    elif ov_used > 0 and len(local_chunks) > 0:
+                        has_cut = any(cuts[win_start : pos + 1])
+                        aligned = _align_overlap_disparity(local_chunks[-1], disp_chunk, ov_used, has_cut_in_overlap=has_cut)
+                        local_chunks[-1][-ov_used:] = aligned[:ov_used]
+                        local_chunks.append(aligned[ov_used:])
+                    else:
+                        local_chunks.append(disp_chunk)
+
+                    pos += max(1, take_new)
+
+                merged_disp = np.concatenate(local_chunks, axis=0)[:n_f]
+                tail_n = min(da3_overlap, len(merged_disp))
+                prev_da3_tail = merged_disp[-tail_n:].copy()
+                prev_da3_tail_pil = pil_frames[-tail_n:]
+                refined = _refine_joint_bilateral_gpu(rgb_frames, merged_disp)
+                return [refined[i] for i in range(n_f)]
+            except Exception as da3_exc:
+                logger.warning("[Spatial-3D] DA3 video inference fallback to V2-Large: %s", da3_exc)
+                use_da3 = False
+                if v2_model is None:
+                    v2_proc, v2_model, _, depth_model_id = _get_or_load_video_depth_model()
+
+        assert v2_proc is not None and v2_model is not None
+        bsz = 8 if device.type == "cuda" else 2
+        for b0 in range(0, n_f, bsz):
+            sub_rgb = rgb_frames[b0 : b0 + bsz]
+            inputs = v2_proc(images=sub_rgb, return_tensors="pt")
+            pv = inputs["pixel_values"].to(device)
+            with torch.inference_mode():
+                if device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        outputs = v2_model(pixel_values=pv)
+                else:
+                    outputs = v2_model(pixel_values=pv)
+                pred = F.interpolate(
+                    outputs.predicted_depth.unsqueeze(1).float(),
+                    size=(dh, dw),
+                    mode="bicubic",
+                    align_corners=False,
+                ).squeeze(1).detach().cpu().numpy()
+            del pv, outputs
+            refined_b = _refine_joint_bilateral_gpu(sub_rgb, pred)
+            for i in range(len(sub_rgb)):
+                raw_disps.append(refined_b[i])
+        return raw_disps
+
+    def _process_subvideo_window(rgb_window: list[np.ndarray]) -> None:
+        nonlocal ema_depth, prev_luma, smooth_lo, smooth_hi, total_frames
+        if not rgb_window:
+            return
+
+        cuts: list[bool] = []
+        lumas: list[np.ndarray] = []
+        luma_diffs: list[np.ndarray] = []
+        for rgb in rgb_window:
             luma = rgb[:, :, 0].astype(np.float32) * 0.299 + rgb[:, :, 1].astype(np.float32) * 0.587 + rgb[:, :, 2].astype(np.float32) * 0.114
-            luma_diff = np.abs(luma - prev_luma) if prev_luma is not None else np.zeros_like(luma)
-            is_cut = prev_luma is not None and float(np.mean(luma_diff)) > 34.0
+            ldiff = np.abs(luma - prev_luma) if prev_luma is not None else np.zeros_like(luma)
+            is_cut = prev_luma is not None and float(np.mean(ldiff)) > 34.0
             prev_luma = luma
+            cuts.append(is_cut)
+            lumas.append(luma)
+            luma_diffs.append(ldiff)
 
-            q_lo, q_hi = [float(v) for v in np.quantile(d_raw, [0.02, 0.98])]
+        raw_disps = _predict_disparity_for_subvideo(rgb_window, cuts)
+        norm_disps: list[np.ndarray] = []
+
+        for d_raw, ldiff, is_cut in zip(raw_disps, luma_diffs, cuts):
+            q_lo, q_hi = [float(v) for v in np.quantile(d_raw[::2, ::2], [0.015, 0.985])]
             if smooth_lo is None or is_cut:
                 smooth_lo, smooth_hi = q_lo, q_hi
             else:
-                smooth_lo = smooth_lo * 0.80 + q_lo * 0.20
-                smooth_hi = smooth_hi * 0.80 + q_hi * 0.20
+                smooth_lo = smooth_lo * 0.86 + q_lo * 0.14
+                smooth_hi = smooth_hi * 0.86 + q_hi * 0.14
 
             span = max((smooth_hi or 1.0) - (smooth_lo or 0.0), 1e-5)
-            d_norm = np.clip((d_raw - (smooth_lo or 0.0)) / span, 0.0, 1.0)
+            d_norm = np.clip((d_raw - (smooth_lo or 0.0)) / span, 0.0, 1.0).astype(np.float32)
 
-            # Motion-adaptive per-pixel temporal EMA: static areas stay flicker-free, fast-moving limbs have 0 ghosting!
             if ema_depth is None or is_cut:
                 ema_depth = d_norm
             else:
                 depth_diff = np.abs(d_norm - ema_depth)
-                motion_w = np.clip(np.maximum((luma_diff - 5.0) / 14.0, (depth_diff - 0.04) / 0.10), 0.0, 1.0)
-                alpha_cur = 0.68 + 0.32 * motion_w
-                ema_depth = alpha_cur * d_norm + (1.0 - alpha_cur) * ema_depth
+                # Gentler EMA when DA3 cross-view attention is active so fast motion stays razor-crisp
+                base_alpha = 0.80 if use_da3 else 0.66
+                motion_w = np.clip(np.maximum((ldiff - 4.5) / 13.0, (depth_diff - 0.035) / 0.095), 0.0, 1.0)
+                alpha_cur = base_alpha + (1.0 - base_alpha) * motion_w
+                ema_depth = (alpha_cur * d_norm + (1.0 - alpha_cur) * ema_depth).astype(np.float32)
 
-            gray_u8 = np.clip(np.rint(ema_depth * 255.0), 0, 255).astype(np.uint8)
-            assert enc_proc.stdin is not None
-            enc_proc.stdin.write(gray_u8.tobytes())
+            norm_disps.append(ema_depth)
+
+        l2_disps, l2_rgbs = _synthesize_temporal_background_subvideo(
+            rgb_window, norm_disps, cuts, device=device, lama=lama
+        )
+
+        assert enc_proc.stdin is not None
+        for d1, d2, r2 in zip(norm_disps, l2_disps, l2_rgbs):
+            atlas_frame = pack_ldv_2x2_atlas_frame(d1, d2, r2)
+            enc_proc.stdin.write(atlas_frame.tobytes())
             total_frames += 1
 
     try:
-        batch_buf: list[np.ndarray] = []
+        win_buf: list[np.ndarray] = []
         assert dec_proc.stdout is not None
         while True:
             raw = dec_proc.stdout.read(frame_bytes)
             if not raw or len(raw) < frame_bytes:
                 break
             frame_np = np.frombuffer(raw, dtype=np.uint8).reshape((dh, dw, 3)).copy()
-            batch_buf.append(frame_np)
-            if len(batch_buf) >= batch_size:
-                _flush_batch(batch_buf)
-                batch_buf.clear()
-        if batch_buf:
-            _flush_batch(batch_buf)
-            batch_buf.clear()
+            win_buf.append(frame_np)
+            if len(win_buf) >= subvideo_len:
+                _process_subvideo_window(win_buf)
+                win_buf.clear()
+        if win_buf:
+            _process_subvideo_window(win_buf)
+            win_buf.clear()
     finally:
         try:
             if dec_proc.stdout:
@@ -1512,7 +3108,7 @@ def generate_video_depth_mp4_from_path(
         try:
             if enc_proc.stdin:
                 enc_proc.stdin.close()
-            enc_proc.wait(timeout=30)
+            enc_proc.wait(timeout=45)
         except Exception:
             enc_proc.kill()
         if device.type == "cuda":
@@ -1528,11 +3124,16 @@ def generate_video_depth_mp4_from_path(
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return {
-        "format": "vbdepth-h264",
+        "format": "vbldv-2x2",
+        "layeredVideo": True,
+        "bitDepth": 16,
+        "depthModel": depth_model_id,
         "width": orig_w,
         "height": orig_h,
         "depthWidth": dw,
         "depthHeight": dh,
+        "atlasWidth": atlas_w,
+        "atlasHeight": atlas_h,
         "fps": target_fps,
         "frames": total_frames,
         "durationSec": round(dur_sec, 2),
@@ -1562,8 +3163,8 @@ class SpatialVideoDepthRequest(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     video_b64: str = ""
     filename: str = "video.mp4"
-    max_fps: float = 20.0
-    max_long_edge: int = 512
+    max_fps: float = 24.0
+    max_long_edge: int = 768
 
 
 async def _download_temp_image(req: SpatialGenerateRequest, dest_dir: Path) -> Path:
@@ -1592,11 +3193,20 @@ async def run_spatial_generate_bytes(req: SpatialGenerateRequest) -> tuple[bytes
         with tempfile.TemporaryDirectory(prefix="vb_sharp_") as tmp_str:
             tmp_dir = Path(tmp_str)
             img_path = await _download_temp_image(req, tmp_dir)
-            if str(req.engine or "sharp").strip().lower() == "depth_lama":
+            eng = str(req.engine or "sharp").strip().lower()
+            eff_q = "hd_boost" if req.hd_boost else req.quality
+            if eng in {"depth_lama", "depth_pro"}:
                 blob, meta = await asyncio.to_thread(
                     generate_depth_lama_vbsplat_from_image_path,
                     img_path,
-                    quality=req.quality,
+                    quality=eff_q,
+                    focal_mode=req.focal_mode,
+                )
+            elif eng in {"world_3d", "generative_world"}:
+                blob, meta = await asyncio.to_thread(
+                    generate_generative_world_vbsplat_from_image_path,
+                    img_path,
+                    quality=eff_q,
                     focal_mode=req.focal_mode,
                 )
             else:
@@ -1678,6 +3288,7 @@ async def spatial_generate_upload_endpoint(
     quality: str = Form("balanced"),
     focal_mode: str = Form("auto"),
     hd_boost: bool = Form(False),
+    engine: str = Form("sharp"),
 ) -> Response:
     raw = await file.read()
     if not raw:
@@ -1688,6 +3299,7 @@ async def spatial_generate_upload_endpoint(
         quality=quality,
         focal_mode=focal_mode,
         hd_boost=hd_boost,
+        engine=engine,
     )
     blob, meta = await run_spatial_generate_bytes(req)
     return Response(

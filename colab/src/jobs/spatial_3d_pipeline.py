@@ -16,12 +16,14 @@ from ..ai_spatial_sharp import (
     decode_image_for_sharp,
     ensure_sharp_installed,
     generate_depth_lama_vbsplat_from_rgb,
+    generate_generative_world_vbsplat_from_rgb,
     generate_vbsplat_from_image_path,
     generate_video_depth_mp4_from_path,
     get_spatial_3d_status,
     is_sharp_installed,
     offload_sharp_from_vram,
     offload_video_depth_from_vram,
+    offload_world_diffusion_from_vram,
     pack_raw_splats_result,
     predict_raw_splats_from_rgb,
 )
@@ -207,9 +209,15 @@ async def run_spatial_3d_batch_job(
 
         # Warm up ML-SHARP (or LaMa AI inpainter) in parallel with folder scanning!
         sharp_warmup_task: asyncio.Task[Any] | None = None
-        if engine == "depth_lama":
-            job.log("[Spatial-3D] Đang khởi tạo Depth-Anything-V2 + LaMa AI Inpainting...")
+        if engine in {"depth_lama", "depth_pro"}:
+            job.log("[Spatial-3D] Đang khởi tạo Apple Depth Pro + Multi-Layer HD Inpainting...")
             sharp_warmup_task = asyncio.create_task(asyncio.to_thread(_get_or_load_lama_inpainter))
+        elif engine in {"world_3d", "generative_world"}:
+            job.log("[Spatial-3D] Đang khởi tạo Generative 3D World (Diffusion Outpaint + Depth Pro + 3DGS)...")
+            if not is_sharp_installed():
+                sharp_warmup_task = asyncio.create_task(asyncio.to_thread(ensure_sharp_installed, False))
+            else:
+                sharp_warmup_task = asyncio.create_task(asyncio.to_thread(_get_or_load_lama_inpainter))
         elif not is_sharp_installed():
             job.set(status="running", step="optimizing")
             _emit_spatial_telemetry("installing_sharp", active=True, overall_pct=4.0)
@@ -592,9 +600,22 @@ async def run_spatial_3d_batch_job(
                 latest_active_name = pkt["img_name"]
                 is_vid_pkt = pkt.get("media_kind") == "video"
                 if pkt["bf_entry"] is not None:
+                    stage_lbl = (
+                        "Đang dựng Video 3D (LDV 2-Lớp)"
+                        if is_vid_pkt
+                        else (
+                            "Đang xử lý Apple Depth Pro HD"
+                            if cur_engine in {"depth_lama", "depth_pro"}
+                            else (
+                                "Đang dựng Generative 3D World"
+                                if cur_engine in {"world_3d", "generative_world"}
+                                else "Đang xử lý Spatial 3D"
+                            )
+                        )
+                    )
                     pkt["bf_entry"].update({
                         "status": "active",
-                        "stage": "Đang dựng Video 3D" if is_vid_pkt else ("Đang xử lý Depth + LaMa AI" if cur_engine == "depth_lama" else "Đang xử lý Spatial 3D"),
+                        "stage": stage_lbl,
                         "percent": 62,
                     })
                 job.set(status="running", step="optimizing", current_file=pkt["img_name"])
@@ -620,9 +641,22 @@ async def run_spatial_3d_batch_job(
                         await upload_queue.put({**pkt, "blob": blob, "meta": meta, "quality": "video_depth"})
                     else:
                         img_rgb = pkt.pop("img_rgb")
-                        if cur_engine == "depth_lama":
+                        if cur_engine in {"depth_lama", "depth_pro"}:
                             blob, meta = await asyncio.to_thread(
                                 generate_depth_lama_vbsplat_from_rgb,
+                                img_rgb,
+                                pkt["f_px"],
+                                pkt["f_35mm"],
+                                quality=cur_q,
+                            )
+                            del img_rgb
+                            latest_infer_ms = float(meta.get("inferMs") or 0.0)
+                            if latest_infer_ms > 0:
+                                infer_times_ms.append(latest_infer_ms)
+                            await upload_queue.put({**pkt, "blob": blob, "meta": meta, "quality": cur_q})
+                        elif cur_engine in {"world_3d", "generative_world"}:
+                            blob, meta = await asyncio.to_thread(
+                                generate_generative_world_vbsplat_from_rgb,
                                 img_rgb,
                                 pkt["f_px"],
                                 pkt["f_35mm"],
@@ -844,4 +878,5 @@ async def run_spatial_3d_batch_job(
                 shutil.rmtree(d_path, ignore_errors=True)
                 d_path.mkdir(parents=True, exist_ok=True)
         offload_sharp_from_vram()
+        offload_world_diffusion_from_vram()
         offload_video_depth_from_vram()

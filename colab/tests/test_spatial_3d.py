@@ -437,3 +437,190 @@ def test_spatial_3d_formats_seconds_and_retries_transient_upload_error(tmp_path:
     assert "ms" not in done_lines[0]
     assert "-> VAULTDATA/" not in done_lines[0]
 
+
+def test_depth_pro_hd_preserves_sloped_surfaces_and_fills_border_touching_subjects() -> None:
+    from types import SimpleNamespace
+    from colab.src.ai_spatial_sharp import (
+        _numpy_depth_smooth_and_occlusion_pull,
+        generate_depth_lama_vbsplat_from_rgb,
+    )
+
+    w, h = 160, 120
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[:, :] = (40, 120, 210)  # Blue background visible only on right strip
+    # Wide foreground subject touching TOP, BOTTOM, and LEFT borders (0:120, 0:115)
+    rgb[:, :115] = (220, 95, 70)
+
+    # Steep continuous sloped disparity on right half + foreground plateau touching 3 borders on left
+    xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    sloped_bg = np.broadcast_to(0.10 + 0.35 * (1.0 - xx), (h, w)).copy()
+    disp = sloped_bg.copy()
+    disp[:, :115] = 0.88  # Sharp foreground plateau touching 3 borders
+
+    d_smooth, bg_d, seeded_rgb, l2_mask, mid_air_bridge, _, _, _ = _numpy_depth_smooth_and_occlusion_pull(
+        rgb, disp, radius_px=48
+    )
+    # 1. Global 4x pyramid pull MUST resolve 100% of pixels (`bg_d < 1.01` everywhere, zero `99.0` voids!)
+    assert float(np.max(bg_d)) <= 1.0
+    assert int(np.sum(l2_mask)) > 500
+    # Seeded background inside foreground zone must pull blue background color (B > R), not foreground red!
+    assert float(seeded_rgb[60, 90, 2]) > float(seeded_rgb[60, 90, 0])
+    # Continuous sloped background region (x: 125..155) must have ZERO mid-air bridge deletions!
+    assert int(np.sum(mid_air_bridge[:, 125:155])) == 0
+
+    def _fake_metric_predict(pil_im: Image.Image, **kwargs: Any):
+        pw, ph = pil_im.size
+        d_resized = np.asarray(
+            Image.fromarray((disp * 255.0).astype(np.uint8), mode="L").resize((pw, ph), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        ) / 255.0
+        return d_resized[None, None, :, :], 0.92, 9.40, float(pw) * 1.15, "apple/DepthPro-hf", SimpleNamespace(type="cuda")
+
+    with (
+        patch("colab.src.ai_spatial_sharp._predict_metric_depth_and_disparity", side_effect=_fake_metric_predict),
+        patch("colab.src.ai_spatial_sharp._get_or_load_lama_inpainter", return_value=None),
+    ):
+        blob, meta = generate_depth_lama_vbsplat_from_rgb(rgb, f_px=140.0, f_35mm=30.0, quality="compact")
+
+    assert blob[:4] == VBSPLAT_MAGIC
+    assert meta["engine"] == "depth_lama"
+    assert meta["depthModel"] == "apple/DepthPro-hf"
+    assert meta["layered"] == "v6_depthpro"
+    assert abs(meta["depthRange"]["min"] - 0.92) < 1e-3
+    assert abs(meta["depthRange"]["max"] - 9.40) < 1e-3
+    # Auto-focal calibrated from DepthPro `pred_focal_px` (differs from default 30.0mm)
+    assert meta["f35mm"] > 35.0
+
+    hdr_len = struct.unpack("<I", blob[4:8])[0]
+    raw_soa = gzip.decompress(blob[8 + hdr_len :])
+    n = meta["numSplats"]
+    # Verify surface-tangent anisotropic quaternions are non-trivial (tilted onto slopes)
+    qx = np.frombuffer(raw_soa, dtype=np.uint8, offset=n * 10, count=n)
+    qy = np.frombuffer(raw_soa, dtype=np.uint8, offset=n * 11, count=n)
+    assert np.any(qx != 128) or np.any(qy != 128)
+    # Verify Layer-2 splats (`alpha == 246`) exist and almost zero splats are deleted (`alpha == 0` < 1%)!
+    alphas = np.frombuffer(raw_soa, dtype=np.uint8, offset=n * 16, count=n)
+    assert np.any(alphas == 246)
+    assert float(np.mean(alphas == 0)) < 0.01
+    assert float(np.mean(alphas >= 165)) > 0.99
+
+
+def test_generative_world_3d_outpainting_and_sharp_core_fusion() -> None:
+    from types import SimpleNamespace
+    from colab.src.ai_spatial_sharp import generate_generative_world_vbsplat_from_rgb
+
+    w, h = 128, 96
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[:, :] = (65, 130, 195)
+    rgb[20:76, 40:88] = (235, 180, 120)
+
+    def _fake_world_metric_predict(pil_im: Image.Image, **kwargs: Any):
+        pw, ph = pil_im.size
+        yy, xx = np.mgrid[0:ph, 0:pw]
+        cx, cy = pw // 2, ph // 2
+        fg = (np.abs(xx - cx) < pw * 0.16) & (np.abs(yy - cy) < ph * 0.22)
+        d = np.where(fg, 0.85, 0.20).astype(np.float32)
+        return d[None, None, :, :], 1.10, 11.50, float(pw) * 0.85, "apple/DepthPro-hf", SimpleNamespace(type="cuda")
+
+    g = _make_synthetic_gaussians(12_000)
+    fake_sharp_core = {
+        "xyz": g["xyz"],
+        "scales": g["scales"],
+        "quats": g["quats"],
+        "colors": g["colors_linear"],
+        "opacities": np.full(12_000, 0.95, dtype=np.float32),
+        "width": w,
+        "height": h,
+        "f_px": 110.0,
+        "f_35mm": 30.0,
+        "device": "cuda",
+        "infer_ms": 15.0,
+    }
+
+    with (
+        patch("colab.src.ai_spatial_sharp._predict_metric_depth_and_disparity", side_effect=_fake_world_metric_predict),
+        patch("colab.src.ai_spatial_sharp._get_or_load_world_diffusion_inpainter", return_value=None),
+        patch("colab.src.ai_spatial_sharp._get_or_load_lama_inpainter", return_value=None),
+        patch("colab.src.ai_spatial_sharp.is_sharp_installed", return_value=True),
+        patch("colab.src.ai_spatial_sharp.predict_raw_splats_from_rgb", return_value=dict(fake_sharp_core)),
+        patch("colab.src.ai_spatial_sharp.offload_sharp_from_vram"),
+    ):
+        blob, meta = generate_generative_world_vbsplat_from_rgb(rgb, f_px=110.0, f_35mm=30.0, quality="compact")
+
+    assert blob[:4] == VBSPLAT_MAGIC
+    assert meta["engine"] == "world_3d"
+    assert meta["layered"] == "world_v1"
+    assert meta["sharpCoreFused"] is True
+    assert meta["outpaintFovScale"] > 1.35
+    assert meta["width"] == w and meta["height"] == h
+    # Wide fly-through camera bounds must exceed standard single-view limits
+    assert meta["maxOffset"][0] >= 0.36
+    assert meta["maxOffset"][2] >= 0.55
+    assert meta["numSplats"] > (w * h) + 12_000
+
+
+def test_ldv_2x2_16bit_atlas_roundtrip_and_temporal_background_harvesting() -> None:
+    from colab.src.ai_spatial_sharp import (
+        _align_overlap_disparity,
+        _numpy_synthesize_temporal_background_subvideo,
+        pack_ldv_2x2_atlas_frame,
+        unpack_ldv_2x2_atlas_frame,
+    )
+
+    # 1. Verify 16-bit Luma-Linear 2x2 Atlas sub-step precision & self-identifying corner stamp
+    dh, dw = 96, 128
+    yy, xx = np.mgrid[0:dh, 0:dw]
+    # Smooth fractional gradient with fine steps much smaller than 1/255 (~0.00392)
+    disp_l1_true = ((xx / float(dw - 1)) * 0.75 + (yy / float(dh - 1)) * 0.22).astype(np.float32)
+    disp_l2_true = np.full((dh, dw), 0.15, dtype=np.float32)
+    rgb_l2_true = np.full((dh, dw, 3), (48, 172, 96), dtype=np.uint8)
+
+    atlas = pack_ldv_2x2_atlas_frame(disp_l1_true, disp_l2_true, rgb_l2_true)
+    assert atlas.shape == (dh * 2, dw * 2, 3)
+
+    d1_dec, d2_dec, r2_dec, is_ldv = unpack_ldv_2x2_atlas_frame(atlas)
+    assert is_ldv is True
+    # Outside the tiny 12x12 bottom-right barcode, 16-bit precision error is < 2e-4 (~20x finer than 8-bit!)
+    interior_err = np.max(np.abs(d1_dec[: dh - 14, : dw - 14] - disp_l1_true[: dh - 14, : dw - 14]))
+    assert float(interior_err) < 2.0e-4
+    assert np.allclose(d2_dec, disp_l2_true, atol=1.0 / 255.0)
+    assert np.array_equal(r2_dec, rgb_l2_true)
+
+    # Legacy uniform gray frame must NOT false-trigger `is_ldv`
+    legacy_gray = np.full((dh * 2, dw * 2, 3), 120, dtype=np.uint8)
+    _, _, _, is_legacy_ldv = unpack_ldv_2x2_atlas_frame(legacy_gray)
+    assert is_legacy_ldv is False
+
+    # 2. Verify Bidirectional Real-Pixel Temporal Background Harvesting across moving actor frames
+    th, tw = 64, 96
+    bg_pattern = np.zeros((th, tw, 3), dtype=np.uint8)
+    bg_pattern[:, :] = (30, 210, 90)  # Distinct bright emerald background
+
+    rgb_seq: list[np.ndarray] = []
+    disp_seq: list[np.ndarray] = []
+    for t in range(12):
+        fr = bg_pattern.copy()
+        dp = np.full((th, tw), 0.12, dtype=np.float32)
+        # Actor walks rightward from x=10..34 (t=0) to x=60..84 (t=10), revealing x=10..34!
+        x0 = 10 + t * 5
+        x1 = min(tw, x0 + 24)
+        fr[14:52, x0:x1] = (230, 40, 40)  # Red actor occluding emerald wall
+        dp[14:52, x0:x1] = 0.88
+        rgb_seq.append(fr)
+        disp_seq.append(dp)
+
+    _, l2_rgbs = _numpy_synthesize_temporal_background_subvideo(rgb_seq, disp_seq, [False] * 12)
+    # At t=0, pixel (32, 20) was occluded by red actor (230, 40, 40), but harvested from t=5,10 -> emerald green!
+    recovered_px = l2_rgbs[0][32, 20]
+    assert int(recovered_px[1]) > 180 and int(recovered_px[0]) < 70, f"Expected emerald bg, got {recovered_px}"
+
+    # 3. Verify Sliding-Window Overlap Alignment & Scene-Cut Reset
+    prev_tail = np.linspace(0.2, 0.8, 4 * 16 * 16, dtype=np.float32).reshape(4, 16, 16)
+    cur_shifted = prev_tail * 0.5 + 1.2  # Simulated unaligned chunk scale/offset
+    cur_full = np.concatenate([cur_shifted, cur_shifted], axis=0)
+    aligned = _align_overlap_disparity(prev_tail, cur_full, overlap=4, has_cut_in_overlap=False)
+    assert float(np.max(np.abs(aligned[4:] - prev_tail))) < 1e-3
+    unaligned_on_cut = _align_overlap_disparity(prev_tail, cur_full, overlap=4, has_cut_in_overlap=True)
+    assert np.allclose(unaligned_on_cut, cur_full)
+
+
