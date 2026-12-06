@@ -804,8 +804,11 @@ DEPTH_IMAGE_FALLBACK_CANDIDATES = (
 
 _WORLD_DIFF_LOCK = threading.Lock()
 _WORLD_DIFF_PIPE: Any = None
+_WORLD_DIFF_MODEL_ID: str = ""
 _WORLD_DIFF_UNAVAILABLE = False
+SDXL_FP16_VAE_ID = "madebyollin/sdxl-vae-fp16-fix"
 WORLD_DIFFUSION_CANDIDATES = (
+    "diffusers/stable-diffusion-xl-1.0-inpainting-0.1",
     "sd2-community/stable-diffusion-2-inpainting",
     "stable-diffusion-v1-5/stable-diffusion-inpainting",
 )
@@ -813,10 +816,11 @@ WORLD_DIFFUSION_CANDIDATES = (
 
 def offload_world_diffusion_from_vram() -> None:
     """Release Generative World Diffusion pipeline from GPU VRAM & host RAM so Phase 2 has full memory."""
-    global _WORLD_DIFF_PIPE
+    global _WORLD_DIFF_PIPE, _WORLD_DIFF_MODEL_ID
     with _WORLD_DIFF_LOCK:
         if _WORLD_DIFF_PIPE is not None:
             _WORLD_DIFF_PIPE = None
+            _WORLD_DIFF_MODEL_ID = ""
             _trim_host_and_cuda_memory()
 
 
@@ -1914,8 +1918,12 @@ def generate_depth_lama_vbsplat_from_image_path(
 #            Fusion -> 2.5M - 4.2M Gaussians with Deep Fly-Through Camera Bounds
 # ============================================================================
 def _get_or_load_world_diffusion_inpainter() -> Any | None:
-    """Load lightweight FP16 Stable Diffusion 2 Inpainting pipeline (~3.4 GB VRAM on T4)."""
-    global _WORLD_DIFF_PIPE, _WORLD_DIFF_UNAVAILABLE
+    """
+    Load native 1024px FP16 SDXL 1.0 Inpainting pipeline (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`)
+    paired with `madebyollin/sdxl-vae-fp16-fix` (zero NaN/black pixels on Tesla T4 FP16, ~6.8 GB VRAM),
+    with automatic fallback to SD2/SD1.5 Inpainting if SDXL cannot be fetched.
+    """
+    global _WORLD_DIFF_PIPE, _WORLD_DIFF_MODEL_ID, _WORLD_DIFF_UNAVAILABLE
     if _WORLD_DIFF_UNAVAILABLE:
         return None
     with _WORLD_DIFF_LOCK:
@@ -1925,13 +1933,13 @@ def _get_or_load_world_diffusion_inpainter() -> Any | None:
             import torch
             if not torch.cuda.is_available():
                 return None
-            for pkg in ("diffusers", "accelerate"):
+            for pkg in ("diffusers", "accelerate", "safetensors"):
                 if importlib.util.find_spec(pkg) is None:
                     subprocess.check_call(
                         [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", pkg],
                     )
             importlib.invalidate_caches()
-            from diffusers import AutoPipelineForInpainting
+            from diffusers import AutoPipelineForInpainting, AutoencoderKL
 
             cache_dir = Path(tempfile.gettempdir()) / "vaultbox_models" / "world_diffusion"
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1939,28 +1947,59 @@ def _get_or_load_world_diffusion_inpainter() -> Any | None:
             loaded_mid = ""
             last_diff_exc: Exception | None = None
             for cand_id in WORLD_DIFFUSION_CANDIDATES:
+                is_cand_xl = "xl" in cand_id.lower()
                 try:
-                    pipe = AutoPipelineForInpainting.from_pretrained(
-                        cand_id,
-                        torch_dtype=torch.float16,
-                        low_cpu_mem_usage=True,
-                        cache_dir=str(cache_dir),
-                    )
+                    fp16_vae = None
+                    if is_cand_xl:
+                        try:
+                            fp16_vae = AutoencoderKL.from_pretrained(
+                                SDXL_FP16_VAE_ID,
+                                torch_dtype=torch.float16,
+                                low_cpu_mem_usage=True,
+                                cache_dir=str(cache_dir),
+                            )
+                        except Exception as vae_exc:
+                            logger.warning("[Spatial-3D] SDXL FP16-fix VAE unavailable (%s); will upcast stock VAE", vae_exc)
+
+                    load_kw: dict[str, Any] = {
+                        "torch_dtype": torch.float16,
+                        "low_cpu_mem_usage": True,
+                        "cache_dir": str(cache_dir),
+                    }
+                    if fp16_vae is not None:
+                        load_kw["vae"] = fp16_vae
+                    if is_cand_xl:
+                        load_kw["variant"] = "fp16"
+                        load_kw["use_safetensors"] = True
+                    try:
+                        pipe = AutoPipelineForInpainting.from_pretrained(cand_id, **load_kw)
+                    except Exception:
+                        load_kw.pop("variant", None)
+                        load_kw.pop("use_safetensors", None)
+                        pipe = AutoPipelineForInpainting.from_pretrained(cand_id, **load_kw)
+
+                    if is_cand_xl and fp16_vae is None and hasattr(pipe, "upcast_vae"):
+                        pipe.upcast_vae()
                     loaded_mid = cand_id
                     break
                 except Exception as c_exc:
                     last_diff_exc = c_exc
                     logger.warning("[Spatial-3D] World Diffusion candidate %s unavailable: %s", cand_id, c_exc)
+                    _trim_host_and_cuda_memory()
             if pipe is None:
                 assert last_diff_exc is not None
                 raise last_diff_exc
             pipe.set_progress_bar_config(disable=True)
-            if hasattr(pipe, "enable_attention_slicing"):
-                pipe.enable_attention_slicing()
             if hasattr(pipe, "enable_vae_slicing"):
                 pipe.enable_vae_slicing()
+            if hasattr(pipe, "enable_vae_tiling"):
+                pipe.enable_vae_tiling()
+            if not ("xl" in loaded_mid.lower()) and hasattr(pipe, "enable_attention_slicing"):
+                pipe.enable_attention_slicing()
             pipe.to("cuda")
+            _trim_host_and_cuda_memory()
             _WORLD_DIFF_PIPE = pipe
+            _WORLD_DIFF_MODEL_ID = loaded_mid
             logger.info("[Spatial-3D] Generative World Diffusion Inpainter ready on CUDA (%s)", loaded_mid)
             return _WORLD_DIFF_PIPE
         except Exception as exc:
@@ -1986,14 +2025,14 @@ def _run_generative_world_inpaint_pass(
     step_cb: Callable[[int, int], None] | None = None,
 ) -> tuple[np.ndarray, str]:
     """
-    First pre-harmonizes masked zones via LaMa structural prior, then synthesizes crisp photorealistic
-    architectural/environmental detail via FP16 Diffusion Inpainting on GPU.
+    First pre-harmonizes masked zones via LaMa structural prior, then synthesizes crisp 1024px+
+    architectural/environmental detail via FP16 SDXL Inpainting (or SD2 fallback) on GPU.
     """
     base_filled = seed_rgb
     backend_tag = "seed_pull"
     if lama is not None:
         try:
-            base_filled = _run_lama_hd_inpaint(seed_rgb, mask_bool, lama, max_inpaint_edge=1280)
+            base_filled = _run_lama_hd_inpaint(seed_rgb, mask_bool, lama, max_inpaint_edge=1344)
             backend_tag = "lama_hd"
         except Exception:
             pass
@@ -2001,36 +2040,48 @@ def _run_generative_world_inpaint_pass(
     if diff_pipe is not None:
         try:
             import torch
+            is_sdxl = ("xl" in str(_WORLD_DIFF_MODEL_ID or "").lower()) or ("xl" in type(diff_pipe).__name__.lower())
             h, w = base_filled.shape[:2]
-            scale = min(1.0, 960.0 / float(max(1, w, h)))
-            dw = max(64, int(round(w * scale / 8.0) * 8))
-            dh = max(64, int(round(h * scale / 8.0) * 8))
+            max_diff_edge = 1088.0 if is_sdxl else 960.0
+            grid_align = 16.0 if is_sdxl else 8.0
+            scale = min(1.0, max_diff_edge / float(max(1, w, h)))
+            dw = max(int(grid_align * 4), int(round(w * scale / grid_align) * grid_align))
+            dh = max(int(grid_align * 4), int(round(h * scale / grid_align) * grid_align))
 
             img_in = Image.fromarray(base_filled, mode="RGB").resize((dw, dh), Image.Resampling.LANCZOS)
             msk_in = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L").resize((dw, dh), Image.Resampling.NEAREST)
             total_steps = max(1, int(round(steps * strength)))
             pipe_kwargs: dict[str, Any] = {
                 "prompt": prompt,
-                "negative_prompt": "person, human, face, body, hands, text, watermark, frame, border, black bars, blurry, deformed",
+                "negative_prompt": (
+                    "person, human, face, body, hands, text, watermark, logo, picture frame, border, "
+                    "black bars, vignette, seam, split screen, blurry, lowres, deformed, artifacts"
+                ),
                 "image": img_in,
                 "mask_image": msk_in,
+                "width": dw,
+                "height": dh,
                 "num_inference_steps": steps,
                 "strength": strength,
-                "guidance_scale": 6.5,
+                "guidance_scale": 7.0 if is_sdxl else 6.5,
             }
-            if step_cb is not None:
-                try:
-                    sig = inspect.signature(diff_pipe.__call__ if callable(diff_pipe) else diff_pipe)
-                    if "callback_on_step_end" in sig.parameters:
-                        def _on_step_end(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
-                            try:
-                                step_cb(min(total_steps, int(step_idx) + 1), total_steps)
-                            except Exception:
-                                pass
-                            return cb_kwargs
-                        pipe_kwargs["callback_on_step_end"] = _on_step_end
-                except Exception:
-                    pass
+            try:
+                sig = inspect.signature(diff_pipe.__call__ if callable(diff_pipe) else diff_pipe)
+                if "width" not in sig.parameters:
+                    pipe_kwargs.pop("width", None)
+                    pipe_kwargs.pop("height", None)
+                if step_cb is not None and "callback_on_step_end" in sig.parameters:
+                    def _on_step_end(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
+                        try:
+                            step_cb(min(total_steps, int(step_idx) + 1), total_steps)
+                        except Exception:
+                            pass
+                        return cb_kwargs
+                    pipe_kwargs["callback_on_step_end"] = _on_step_end
+            except Exception:
+                pipe_kwargs.pop("width", None)
+                pipe_kwargs.pop("height", None)
+
             with torch.inference_mode():
                 gen = torch.Generator(device="cuda").manual_seed(2026)
                 pipe_kwargs["generator"] = gen
@@ -2038,6 +2089,8 @@ def _run_generative_world_inpaint_pass(
             if out_pil.size != (w, h):
                 out_pil = out_pil.resize((w, h), Image.Resampling.LANCZOS)
             diff_arr = np.asarray(out_pil.convert("RGB"), dtype=np.uint8)
+            if int(diff_arr.max()) < 3 and int(base_filled.max()) > 16:
+                raise RuntimeError("Diffusion output degenerated to black frame (VAE overflow)")
 
             # Soft 5px feather blend along mask boundary for zero seam
             soft_m = np.asarray(
@@ -2045,7 +2098,7 @@ def _run_generative_world_inpaint_pass(
                 dtype=np.float32,
             )[:, :, None] / 255.0
             blended = np.clip(np.rint(base_filled.astype(np.float32) * (1.0 - soft_m) + diff_arr.astype(np.float32) * soft_m), 0, 255).astype(np.uint8)
-            return blended, "diffusion_sd2_fp16"
+            return blended, ("diffusion_sdxl_fp16" if is_sdxl else "diffusion_sd2_fp16")
         except Exception as exc:
             logger.warning("[Spatial-3D] Diffusion pass fallback to LaMa HD: %s", exc)
 
@@ -2079,14 +2132,15 @@ def generate_generative_world_vbsplat_from_rgb(
     center_pil = Image.fromarray(img_rgb).resize((cw, ch), Image.Resampling.LANCZOS)
     center_arr = np.asarray(center_pil, dtype=np.uint8)
 
-    # Free SHARP & video models so Phase 1 has maximum clean T4 VRAM
+    # Free SHARP, DepthPro & video models so Phase 1 SDXL FP16 has maximum clean T4 VRAM
     offload_sharp_from_vram()
+    offload_image_depth_from_vram()
     offload_video_depth_from_vram()
 
     _emit_spatial_cb(
         progress_cb,
         subStage="loading_diffusion",
-        stage="Đang nạp mô hình Generative World Diffusion & LaMa...",
+        stage="Đang nạp mô hình Generative World SDXL FP16 & LaMa...",
         inferRatio=0.04,
         stepIndex=1,
         stepTotal=6,
@@ -2155,16 +2209,33 @@ def generate_generative_world_vbsplat_from_rgb(
         stepIndex=3,
         stepTotal=6,
     )
+    # Flush SDXL activation cache before running Apple Depth Pro, then immediately offload Depth Pro
+    # after occlusion-pull so SDXL background/midground passes have maximum clean T4 VRAM!
+    _trim_host_and_cuda_memory()
     world_pil = Image.fromarray(world_rgb, mode="RGB")
-    d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
-        world_pil,
-        allow_auto_focal=(abs(float(f_35mm or 30.0) - 30.0) < 0.05),
-    )
+    try:
+        d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
+            world_pil,
+            allow_auto_focal=(abs(float(f_35mm or 30.0) - 30.0) < 0.05),
+        )
+    except RuntimeError as oom_exc:
+        if "out of memory" not in str(oom_exc).lower():
+            raise
+        logger.warning("[Spatial-3D] Tight VRAM with resident SDXL; cycling SDXL for Depth Pro pass...")
+        diff_pipe = None
+        offload_world_diffusion_from_vram()
+        d_norm_t, z_near, z_far, pred_focal_px, depth_model_id, device = _predict_metric_depth_and_disparity(
+            world_pil,
+            allow_auto_focal=(abs(float(f_35mm or 30.0) - 30.0) < 0.05),
+        )
     radius_px = max(80, min(192, int(round(max(wh, ww) * 0.135))))
     d_norm, bg_d, bg_seed_rgb, layer2_mask, mid_air_bridge, lama_mask, mid_occ_mask, near_lama_mask = _gpu_depth_smooth_and_occlusion_pull(
         world_rgb, d_norm_t, radius_px=radius_px
     )
     del d_norm_t
+    offload_image_depth_from_vram()
+    if diff_pipe is None and not _WORLD_DIFF_UNAVAILABLE:
+        diff_pipe = _get_or_load_world_diffusion_inpainter()
 
     # Synthesize deep hidden background textures via Diffusion + LaMa before unloading Diffusion VRAM
     if np.any(layer2_mask):

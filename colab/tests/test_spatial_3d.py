@@ -507,7 +507,14 @@ def test_depth_pro_hd_preserves_sloped_surfaces_and_fills_border_touching_subjec
 
 def test_generative_world_3d_outpainting_and_sharp_core_fusion() -> None:
     from types import SimpleNamespace
-    from colab.src.ai_spatial_sharp import generate_generative_world_vbsplat_from_rgb
+    from colab.src.ai_spatial_sharp import (
+        SDXL_FP16_VAE_ID,
+        WORLD_DIFFUSION_CANDIDATES,
+        generate_generative_world_vbsplat_from_rgb,
+    )
+
+    assert WORLD_DIFFUSION_CANDIDATES[0] == "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+    assert SDXL_FP16_VAE_ID == "madebyollin/sdxl-vae-fp16-fix"
 
     w, h = 128, 96
     rgb = np.zeros((h, w, 3), dtype=np.uint8)
