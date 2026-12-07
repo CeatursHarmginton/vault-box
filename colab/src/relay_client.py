@@ -133,7 +133,6 @@ async def _relay_loop(manager: JobManager) -> None:
                 close_timeout=5,
                 max_size=4 * 1024 * 1024,
                 open_timeout=10,
-                happy_eyeballs_delay=0.25,
             ) as ws:
                 connected_at = time.monotonic()
                 from .server import get_server_features
