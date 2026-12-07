@@ -925,8 +925,10 @@ class PikPakProvider(BaseProvider):
         except Exception as exc:
             if exc.__class__.__name__ == "JobCancelled":
                 raise
-            if is_relay and isinstance(exc, ProviderFailure) and (exc.details or {}).get("pikpak_throttled"):
-                raise
+            if is_relay:
+                has_aria2_ckpt = dest.is_file() and dest.stat().st_size > 0 and Path(f"{dest}.aria2").is_file()
+                if has_aria2_ckpt or (isinstance(exc, ProviderFailure) and (exc.details or {}).get("pikpak_throttled")):
+                    raise
         return await stream_download(str(urls[0]), dest, progress)
 
     async def _share_req(self, s: PikPakSession, method: str, path: str, **kw: Any) -> dict[str, Any]:
@@ -1467,12 +1469,15 @@ class PikPakProvider(BaseProvider):
             sem_map[key] = sem
         return sem
     @staticmethod
-    def _clean_partial_dest(dest: Path) -> None:
+    def _clean_partial_dest(dest: Path, *, preserve_aria2_checkpoint: bool = False) -> None:
         try:
-            dest.unlink(missing_ok=True)
-            Path(f"{dest}.aria2").unlink(missing_ok=True)
             Path(f"{dest}.part").unlink(missing_ok=True)
             dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
+            aria2_ctrl = Path(f"{dest}.aria2")
+            if preserve_aria2_checkpoint and dest.is_file() and dest.stat().st_size > 0 and aria2_ctrl.is_file():
+                return
+            dest.unlink(missing_ok=True)
+            aria2_ctrl.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -1555,7 +1560,7 @@ class PikPakProvider(BaseProvider):
                                     self._record_excluded_relay(progress, entry.relay_account_id)
                                 progress.log(f"[PikPak-Relay] Kết nối tải qua {entry.relay_label} bị ngắt ({_fmt_exc(dl_exc)}), đổi sang Relay khác cho {dest.name if dest else file_name}...")
                             if dest is not None:
-                                self._clean_partial_dest(dest)
+                                self._clean_partial_dest(dest, preserve_aria2_checkpoint=True)
                             rotated_to_single = True
                     finally:
                         await coordinator.release_entry(self, fid, relay_cfg)
@@ -1620,7 +1625,7 @@ class PikPakProvider(BaseProvider):
                         if report:
                             await self._sync_server_quota(relay_cfg, account_reports=[report])
                 if dest is not None:
-                    self._clean_partial_dest(dest)
+                    self._clean_partial_dest(dest, preserve_aria2_checkpoint=True)
                 if rot_idx < max_rotations - 1:
                     is_throttle = isinstance(exc, ProviderFailure) and bool((exc.details or {}).get("pikpak_throttled"))
                     reason_lbl = "tốc độ dưới 128 KB/s" if is_throttle else _fmt_exc(exc)
@@ -1674,9 +1679,9 @@ class PikPakProvider(BaseProvider):
                     if isinstance(src_creds, dict) and src_creds and (source_fid != fid or src_creds != credentials):
                         self._record_excluded_relay(progress, failed_relay_acc)
                         if local_path.suffix:
-                            self._clean_partial_dest(local_path)
+                            self._clean_partial_dest(local_path, preserve_aria2_checkpoint=True)
                         elif file_ref.get("name"):
-                            self._clean_partial_dest(local_path / safe_name(file_ref["name"]))
+                            self._clean_partial_dest(local_path / safe_name(file_ref["name"]), preserve_aria2_checkpoint=True)
                         progress.log(
                             f"[PikPak-Relay] Pre-relayed item failed ({_fmt_exc(rel_exc)}), "
                             f"rotating relay / falling back to direct source for {file_ref.get('name') or source_fid}..."
@@ -1699,9 +1704,9 @@ class PikPakProvider(BaseProvider):
                     raise
                 self._mark_relay_bypassed(progress, fid)
                 if local_path.suffix:
-                    self._clean_partial_dest(local_path)
+                    self._clean_partial_dest(local_path, preserve_aria2_checkpoint=True)
                 elif file_ref.get("name"):
-                    self._clean_partial_dest(local_path / safe_name(file_ref["name"]))
+                    self._clean_partial_dest(local_path / safe_name(file_ref["name"]), preserve_aria2_checkpoint=True)
                 progress.log(f"[PikPak-Relay] Fallback to direct source for {file_ref.get('name') or fid}: {_fmt_exc(exc)}")
 
         return await self._download_direct(credentials, fid, file_ref, local_path, progress)

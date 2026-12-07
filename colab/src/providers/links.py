@@ -31,6 +31,7 @@ import httpx
 from ..providers.base import BaseProvider, ProviderFailure, _download_error_payload, safe_name, stream_download
 _default_stream_download = stream_download
 _PIKPAK_DIRECT_SOURCE_CTX = contextvars.ContextVar("_pikpak_direct_source_ctx", default=False)
+_ARIA2_DEST_HINT_CTX: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_aria2_dest_hint_ctx", default=None)
 from ..jobs.progress import JobState
 from ..config import DOWNLOAD_THREADS
 
@@ -1302,6 +1303,7 @@ class LinksProvider(BaseProvider):
         if is_pikpak_dl:
             cmd.extend([
                 "--continue=true",
+                "--file-allocation=none",
                 "--connect-timeout=10",
                 "--timeout=25",
                 "--max-file-not-found=3",
@@ -1330,17 +1332,29 @@ class LinksProvider(BaseProvider):
             cmd.extend(urls)
         
         min_total_bps = (128 * 1024) if (is_pikpak_dl and not is_pikpak_limited and not _PIKPAK_DIRECT_SOURCE_CTX.get()) else 0
+        expected_dest = (dest_dir / name) if name else None
+        hint_tok = _ARIA2_DEST_HINT_CTX.set(expected_dest)
         try:
             try:
                 downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress, min_total_bps=min_total_bps)
             except ProviderFailure as aria_exc:
-                # If PikPak CDN reset a socket mid-file (not throttled), resume once from .aria2 checkpoint before rotating
-                if (
+                err_low = str(aria_exc.message or "").lower()
+                is_ctrl_corrupt = bool(
+                    expected_dest
+                    and Path(f"{expected_dest}.aria2").is_file()
+                    and any(k in err_low for k in ("control file", "length mismatch", "file size mismatch", "is not valid"))
+                )
+                if is_ctrl_corrupt and expected_dest is not None:
+                    expected_dest.unlink(missing_ok=True)
+                    Path(f"{expected_dest}.aria2").unlink(missing_ok=True)
+                    downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress, min_total_bps=min_total_bps)
+                elif (
                     is_pikpak_dl
                     and not (aria_exc.details or {}).get("pikpak_throttled")
                     and name
                     and (dest_dir / name).exists()
                     and (dest_dir / name).stat().st_size > 0
+                    and (aria_exc.details or {}).get("aria2_made_progress", True)
                 ):
                     downloaded = await self._run_aria2_cmd(cmd, dest_dir, progress, min_total_bps=min_total_bps)
                 else:
@@ -1350,6 +1364,7 @@ class LinksProvider(BaseProvider):
             self._validate_downloaded_files(res)
             return res
         finally:
+            _ARIA2_DEST_HINT_CTX.reset(hint_tok)
             if uri_file:
                 uri_file.unlink(missing_ok=True)
 
@@ -1378,20 +1393,53 @@ class LinksProvider(BaseProvider):
         
     async def _run_aria2_cmd(self, cmd: list[str], dest_dir: Path, progress: JobState, *, min_total_bps: int = 0) -> list[Path]:
         before = set(dest_dir.iterdir()) if dest_dir.exists() else set()
+        expected_dest = _ARIA2_DEST_HINT_CTX.get()
+        had_existing_ckpt = bool(expected_dest and expected_dest.is_file() and Path(f"{expected_dest}.aria2").is_file())
+
+        def _disk_allocated_bytes() -> int:
+            if expected_dest is None or os.name != "posix":
+                return 0
+            try:
+                st = expected_dest.stat()
+                blocks = getattr(st, "st_blocks", 0)
+                if blocks > 0:
+                    return int(blocks) * 512
+            except OSError:
+                pass
+            return 0
+
+        initial_disk_bytes = _disk_allocated_bytes() if had_existing_ckpt else 0
+
+        exec_cmd = list(cmd)
+        if os.name == "posix" and exec_cmd and Path(str(exec_cmd[0])).name == "aria2c" and shutil.which("stdbuf"):
+            exec_cmd = ["stdbuf", "-o0", "-e0", *exec_cmd]
         process = await asyncio.create_subprocess_exec(
-            *cmd,
+            *exec_cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
 
+        reported_map = getattr(progress, "_aria2_reported_bytes", None)
+        if not isinstance(reported_map, dict):
+            reported_map = {}
+            setattr(progress, "_aria2_reported_bytes", reported_map)
+        dest_key = str(expected_dest) if expected_dest is not None else ""
+        prev_reported = int(reported_map.get(dest_key, 0)) if dest_key else 0
+
         last_done = 0
+        baseline_done = 0
+        baseline_set = not had_existing_ckpt
         output_tail: list[str] = []
         started_t = time.monotonic()
         speed_samples: list[tuple[float, int]] = [(started_t, 0)]
         throttled_bps: int | None = None
 
         def _check_total_speed(now_t: float) -> None:
-            nonlocal throttled_bps
+            nonlocal throttled_bps, last_done
+            if last_done == 0 and min_total_bps > 0:
+                disk_now = _disk_allocated_bytes()
+                if disk_now > initial_disk_bytes:
+                    last_done = disk_now - initial_disk_bytes
             if min_total_bps <= 0 or (now_t - started_t) < 18.0:
                 return
             cutoff_t = now_t - 22.0
@@ -1412,6 +1460,10 @@ class LinksProvider(BaseProvider):
                     except asyncio.TimeoutError:
                         progress.check_cancelled()
                         now_t = time.monotonic()
+                        if last_done == 0 and min_total_bps > 0:
+                            disk_now = _disk_allocated_bytes()
+                            if disk_now > initial_disk_bytes:
+                                last_done = disk_now - initial_disk_bytes
                         speed_samples.append((now_t, last_done))
                         _check_total_speed(now_t)
                         if throttled_bps is not None:
@@ -1428,9 +1480,27 @@ class LinksProvider(BaseProvider):
                         parsed = self._parse_aria2_progress(line)
                         if parsed:
                             done, total = parsed
-                            diff = done - last_done
-                            if diff > 0 and not (total > 0 and total <= 4096):
-                                progress.add_bytes(diff, total)
+                            now_line_t = time.monotonic()
+                            if not baseline_set and done > 0 and (now_line_t - started_t) < 6.0:
+                                baseline_set = True
+                                baseline_done = done
+                                speed_samples = [(now_line_t, done)]
+                                if dest_key:
+                                    prev_reported = max(prev_reported, done)
+                                    reported_map[dest_key] = prev_reported
+                                last_done = done
+                                continue
+                            if dest_key:
+                                if done > prev_reported:
+                                    rep_diff = done - prev_reported
+                                    if not (total > 0 and total <= 4096):
+                                        progress.add_bytes(rep_diff, total)
+                                    prev_reported = done
+                                    reported_map[dest_key] = prev_reported
+                            else:
+                                diff = done - last_done
+                                if diff > 0 and not (total > 0 and total <= 4096):
+                                    progress.add_bytes(diff, total)
                             if done > last_done:
                                 last_done = done
                     now_t = time.monotonic()
@@ -1448,15 +1518,21 @@ class LinksProvider(BaseProvider):
             raise
 
         await process.wait()
+        made_progress = last_done > baseline_done
         if throttled_bps is not None:
+            tail_hint = f" ({' | '.join(output_tail)})" if (throttled_bps == 0 and output_tail) else ""
             raise ProviderFailure(
                 "DOWNLOAD_FAILED",
-                f"PikPak total speed {throttled_bps // 1024} KB/s (< {min_total_bps // 1024} KB/s for 22s)",
-                {"pikpak_throttled": True, "measured_bps": throttled_bps},
+                f"PikPak total speed {throttled_bps // 1024} KB/s (< {min_total_bps // 1024} KB/s for 22s){tail_hint}",
+                {"pikpak_throttled": True, "measured_bps": throttled_bps, "aria2_made_progress": made_progress},
             )
         if process.returncode != 0:
             detail = f": {' | '.join(output_tail)}" if output_tail else ""
-            raise ProviderFailure("DOWNLOAD_FAILED", f"aria2c exited with code {process.returncode}{detail}")
+            raise ProviderFailure(
+                "DOWNLOAD_FAILED",
+                f"aria2c exited with code {process.returncode}{detail}",
+                {"aria2_made_progress": made_progress},
+            )
 
         after = set(dest_dir.iterdir()) if dest_dir.exists() else set()
         new_files = [p for p in (after - before) if p.is_file() and not p.name.endswith(".aria2") and not p.name.startswith(".vaultbox-aria2-")]
@@ -7329,9 +7405,9 @@ class LinksProvider(BaseProvider):
         if stalled_acc:
             pp_prov._record_excluded_relay(progress, stalled_acc)
         if name:
-            pp_prov._clean_partial_dest(dest_dir / name)
+            pp_prov._clean_partial_dest(dest_dir / name, preserve_aria2_checkpoint=True)
         if local_path.suffix:
-            pp_prov._clean_partial_dest(local_path)
+            pp_prov._clean_partial_dest(local_path, preserve_aria2_checkpoint=True)
         relay_enabled = isinstance(relay_cfg, dict) and bool(relay_cfg.get("enabled"))
         if exc is not None:
             if relay_enabled:

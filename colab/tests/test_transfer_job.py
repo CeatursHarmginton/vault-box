@@ -9063,6 +9063,142 @@ def test_pikpak_direct_source_download_does_not_trigger_relay_128kbps_throttle_k
     assert seen_min_bps == [0]
 
 
+def test_pikpak_relay_rotation_preserves_aria2_checkpoint_and_resumes_without_double_counting(tmp_path, monkeypatch):
+    """When Relay 1 stalls after partial progress, Relay 2 resumes from the .aria2 checkpoint without restarting from 0 or double-counting bytes."""
+    from src.providers.links import LinksProvider
+    from src.providers.pikpak import PikPakProvider, PikPakSession
+
+    prov = PikPakProvider()
+    dest_file = tmp_path / "resume_movie.mp4"
+    ctrl_file = Path(f"{dest_file}.aria2")
+    attempt_urls = []
+    cmds_seen = []
+
+    async def fake_share(self, s, fid):
+        return "sh_res", ""
+
+    async def fake_acquire(self, relay_cfg, file_id, file_size, share_id, pass_code, attempt_idx=0):
+        acc = f"acc_{attempt_idx}"
+        sess = PikPakSession({"access_token": f"AT_{attempt_idx}", "refresh_token": "RT"})
+        sess.relay_account_id = acc
+        return sess, f"Storage {attempt_idx}"
+
+    async def fake_restore(self, relay_s, share_id, pass_code, fid, progress, *, timeout=90.0):
+        return f"rf_{getattr(relay_s, 'relay_account_id', '0')}"
+
+    async def fake_file_info(self, s, file_id):
+        return {
+            "id": file_id,
+            "name": "resume_movie.mp4",
+            "size": 20 * 1024 * 1024,
+            "links": {"application/octet-stream": {"url": f"https://dl-z01a-0050.mypikpak.com/download/?fid={file_id}"}},
+        }
+
+    async def fake_cleanup(self, relay_s, ids):
+        return True
+
+    class Stdout:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+
+        async def read(self, _n):
+            return self.chunks.pop(0) if self.chunks else b""
+
+    call_no = 0
+
+    async def fake_exec(*cmd, stdout=None, stderr=None):
+        nonlocal call_no
+        call_no += 1
+        cmds_seen.append(list(cmd))
+        url_arg = cmd[-1]
+        attempt_urls.append(url_arg)
+
+        class Proc:
+            pass
+
+        p = Proc()
+        if call_no == 1:
+            # Relay 1 downloads 10 MiB, creates .aria2 checkpoint, then fails
+            class Relay1Stdout(Stdout):
+                async def read(self, _n):
+                    dest_file.write_bytes(b"A" * 1024)
+                    ctrl_file.write_bytes(b"ARIA2_CKPT")
+                    return await super().read(_n)
+
+            p.stdout = Relay1Stdout([b"[#1 10MiB/20MiB(50%) CN:4 DL:5MiB]\r", b""])
+            p.returncode = 23
+
+            async def wait():
+                return 23
+
+            p.wait = wait
+            return p
+
+        # Relay 2 (after same-URL resume attempt also fails on call_no==2) must see both dest_file and ctrl_file still intact!
+        assert dest_file.is_file()
+        assert ctrl_file.is_file()
+        if call_no == 2:
+            # Same-URL resume on rf_acc_0 also fails with 0 new bytes -> rotates to rf_acc_1
+            p.stdout = Stdout([b"[#1b 10MiB/20MiB(50%) CN:4 DL:0B]\r", b""])
+            p.returncode = 23
+
+            async def wait2():
+                return 23
+
+            p.wait = wait2
+            return p
+
+        ctrl_file.unlink(missing_ok=True)
+        dest_file.write_bytes(b"FULL_20MB_CONTENT")
+        p.stdout = Stdout([
+            b"[#2 10MiB/20MiB(50%) CN:4 DL:0B]\r",
+            b"[#2 20MiB/20MiB(100%) CN:4 DL:8MiB]\r",
+            b"",
+        ])
+        p.returncode = 0
+
+        async def wait():
+            return 0
+
+        p.wait = wait
+        return p
+
+    monkeypatch.setattr(PikPakProvider, "_create_share", fake_share)
+    monkeypatch.setattr(PikPakProvider, "_acquire_relay_session", fake_acquire)
+    monkeypatch.setattr(PikPakProvider, "_restore_to_relay", fake_restore)
+    monkeypatch.setattr(PikPakProvider, "_file_info", fake_file_info)
+    monkeypatch.setattr(PikPakProvider, "_cleanup_relay_files", fake_cleanup)
+    monkeypatch.setattr(PikPakProvider, "_has_custom_single_relay_hooks", lambda self: False)
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr("src.providers.links.asyncio.create_subprocess_exec", fake_exec)
+
+    job = JobState("pp-ckpt-resume", {
+        "source": {
+            "provider": "pikpak",
+            "credentials": {"access_token": "SRC_AT"},
+            "relayConfig": {"enabled": True, "mode": "vaultbox_server", "api_base_url": "https://relay.example", "credentials": {"access_token": "LIC", "device_id": "d1"}},
+        }
+    })
+
+    # Pre-seed an unrelated .part file to confirm _clean_partial_dest(preserve_aria2_checkpoint=True) removes .part while keeping .aria2
+    part_file = Path(f"{dest_file}.part")
+    part_file.write_bytes(b"OLD_PART")
+
+    out = asyncio.run(prov._download_via_relay({"access_token": "SRC_AT"}, {"id": "src_f", "name": "resume_movie.mp4", "size": 20 * 1024 * 1024}, tmp_path, job, job.payload["source"]["relayConfig"]))
+    assert out == dest_file
+    assert out.read_bytes() == b"FULL_20MB_CONTENT"
+    assert not part_file.exists()
+    assert "--file-allocation=none" in cmds_seen[0]
+    assert "--continue=true" in cmds_seen[-1]
+    assert len(attempt_urls) == 3
+    assert "rf_acc_0" in attempt_urls[0]
+    assert "rf_acc_0" in attempt_urls[1]
+    assert "rf_acc_1" in attempt_urls[2]
+    # Bytes reported: 10 MiB from attempt 1 + 10 MiB new from attempt 2 = 20 MiB (never 30 MiB!)
+    assert job.bytes_done == 20 * 1024 * 1024
+
+
+
 
 
 
