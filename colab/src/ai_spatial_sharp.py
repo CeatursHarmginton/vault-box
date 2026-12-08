@@ -43,7 +43,8 @@ def _emit_spatial_cb(progress_cb: Callable[[dict[str, Any]], None] | None, **fie
 router = APIRouter(prefix="/ai/spatial", tags=["colab-spatial-3d"], dependencies=[Depends(require_token)])
 
 SHARP_REPO_GIT = "git+https://github.com/apple/ml-sharp.git"
-SHARP_GDRIVE_MODEL_URL = "https://drive.google.com/drive/folders/1lBZxriJ8-cQX2AdGwL1VzCYkWFTsymLN?usp=sharing"
+SHARP_GDRIVE_FILE_ID = "1T-lHeetfneAfdK9dBRnOFJjQ6h5_5aR9"
+SHARP_GDRIVE_MODEL_URL = "https://drive.google.com/file/d/1T-lHeetfneAfdK9dBRnOFJjQ6h5_5aR9/view?usp=drive_link"
 SHARP_DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt"
 VBSPLAT_MAGIC = b"VBS1"
 VBSPLAT_COMPANION_SLOT = "spatial3d.vbsplat"
@@ -235,8 +236,8 @@ def unload_sharp_predictor(remove_disk_checkpoint: bool = False) -> None:
                 shutil.rmtree(root_cand / "sharp", ignore_errors=True)
 
 
-def _download_sharp_from_gdrive_folder(ckpt_dir: Path, ckpt_file: Path) -> bool:
-    """Download Apple ML-SHARP checkpoint from Google Drive folder first, falling back to Apple CDN on error."""
+def _download_sharp_from_gdrive(ckpt_file: Path) -> bool:
+    """Download Apple ML-SHARP checkpoint from Google Drive file first, falling back to Apple CDN on error."""
     if ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000:
         return True
     try:
@@ -246,19 +247,12 @@ def _download_sharp_from_gdrive_folder(ckpt_dir: Path, ckpt_file: Path) -> bool:
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "gdown"])
             import gdown  # type: ignore
 
-        logger.info("[Spatial-3D] Downloading Apple ML-SHARP checkpoint from Google Drive folder...")
-        gdown.download_folder(
-            url=SHARP_GDRIVE_MODEL_URL,
-            output=str(ckpt_dir),
+        logger.info("[Spatial-3D] Downloading Apple ML-SHARP checkpoint from Google Drive (%s)...", SHARP_GDRIVE_FILE_ID)
+        gdown.download(
+            id=SHARP_GDRIVE_FILE_ID,
+            output=str(ckpt_file),
             quiet=False,
-            remaining_ok=True,
         )
-        if not ckpt_file.is_file():
-            for cand in sorted(ckpt_dir.rglob("*.pt"), key=lambda p: p.stat().st_size, reverse=True):
-                if cand.stat().st_size > 100_000_000:
-                    if cand != ckpt_file:
-                        shutil.move(str(cand), str(ckpt_file))
-                    break
         return ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000
     except Exception as exc:
         logger.warning("[Spatial-3D] Google Drive SHARP download failed (%s), falling back to Apple CDN.", exc)
@@ -310,7 +304,7 @@ def _get_or_load_predictor() -> tuple[Any, Any]:
                 ckpt_file = legacy_ckpt
 
         if not (ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000):
-            _download_sharp_from_gdrive_folder(ckpt_dir, ckpt_file)
+            _download_sharp_from_gdrive(ckpt_file)
 
         if ckpt_file.is_file() and ckpt_file.stat().st_size > 100_000_000:
             try:
