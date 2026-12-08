@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import posixpath
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,6 +72,99 @@ def _is_retryable_upload_exc(exc: BaseException) -> bool:
     if isinstance(exc, ProviderFailure):
         return exc.code in {"UPLOAD_FAILED", "PROVIDER_NEEDS_VERIFY", "PROVIDER_RATE_LIMITED"}
     return isinstance(exc, (httpx.HTTPError, TimeoutError, OSError))
+
+
+def _vd_pool_norm_parent(prov: str, parent_id: Any) -> str:
+    raw = str(parent_id or "").strip()
+    if prov == "terabox":
+        if not raw or raw == "/":
+            return "/"
+        return posixpath.normpath("/" + raw.replace("\\", "/").lstrip("/"))
+    if prov == "drive":
+        clean = raw[3:] if raw.startswith("id:") else raw
+        return clean or "root"
+    return raw
+
+
+def _vd_pool_item_identity(
+    item: dict[str, Any],
+    source: dict[str, Any],
+    eff_target: dict[str, Any],
+    target_folder_obj: dict[str, Any],
+    item_name: str,
+) -> dict[str, str]:
+    prov = str(item.get("_source_provider") or eff_target.get("provider") or source.get("provider") or "").strip().lower()
+    acct = str(item.get("_source_account_id") or eff_target.get("accountId") or eff_target.get("account_id") or source.get("accountId") or source.get("account_id") or "").strip()
+    raw_parent = item.get("real_parent_id") or item.get("parent_id") or target_folder_obj.get("path") or target_folder_obj.get("id") or ""
+    norm_parent = _vd_pool_norm_parent(prov, raw_parent)
+    clean_name = PurePosixPath(str(item_name or "").replace("\\", "/")).name.strip()
+    raw_fid = str(item.get("real_file_id") or item.get("path") or item.get("id") or "").strip()
+    raw_fs = str(item.get("fs_id") or "").strip()
+    if raw_fs in {"0", "None", "null", "undefined"}:
+        raw_fs = ""
+
+    fallback_path = ""
+    if prov == "terabox":
+        if raw_fid.startswith("fs:") and len(raw_fid) > 3:
+            raw_fs = raw_fs or raw_fid[3:]
+        if raw_fid.startswith("/"):
+            fallback_path = posixpath.normpath("/" + raw_fid.lstrip("/"))
+        elif clean_name:
+            base_dir = "/" if norm_parent in {"", "/"} else norm_parent.rstrip("/")
+            fallback_path = f"{base_dir}/{clean_name}" if base_dir != "/" else f"/{clean_name}"
+        if raw_fs:
+            stable_id = f"fs:{raw_fs}"
+        elif fallback_path:
+            stable_id = f"path:{fallback_path}"
+        else:
+            stable_id = f"name:{norm_parent}|{clean_name}"
+    else:
+        clean_id = raw_fid[3:] if raw_fid.startswith("id:") else raw_fid
+        if clean_id and not clean_id.startswith("vault:"):
+            stable_id = clean_id
+        else:
+            stable_id = f"name:{norm_parent}|{clean_name}"
+
+    slot = VIDEO_DEPTH_COMPANION_SLOT if _is_supported_spatial_video(clean_name) else VBSPLAT_COMPANION_SLOT
+    raw_key = f"{prov}:{acct}:{stable_id}"
+    key_hash = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:24]
+    shard = key_hash[:2]
+    return {
+        "prov": prov,
+        "acct": acct,
+        "parent_id": norm_parent,
+        "filename": clean_name,
+        "stable_id": stable_id,
+        "fallback_path": fallback_path,
+        "slot": slot,
+        "key_hash": key_hash,
+        "shard": shard,
+        "pool_filename": f"{key_hash}__{slot}",
+    }
+
+
+def _should_route_item_to_pool(vd_pool_cfg: dict[str, Any], prov: str, acct: str) -> bool:
+    if not isinstance(vd_pool_cfg, dict) or not vd_pool_cfg.get("enabled"):
+        return False
+    pool_acct = str(vd_pool_cfg.get("pool_account_id") or "").strip()
+    if not (pool_acct and vd_pool_cfg.get("shards_folder_id") and vd_pool_cfg.get("credentials")):
+        return False
+    if prov in {"", "local"} or (prov == "drive" and acct == pool_acct):
+        return False
+    ro_set = {str(x).strip() for x in (vd_pool_cfg.get("readonly_accounts") or []) if str(x or "").strip()}
+    if acct and acct in ro_set:
+        return True
+    mode = str(vd_pool_cfg.get("mode") or "offload_heavy").strip().lower()
+    if mode == "always":
+        return True
+    if mode == "offload_heavy" and prov == "terabox":
+        return True
+    return bool(vd_pool_cfg.get("use_pool"))
+
+
+def _is_pool_quota_exc(exc: BaseException) -> bool:
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in ("quota", "insufficient", "storage", "full", "507", "space", "exceeded", "readonly", "read-only"))
 
 
 def make_spatial_companion_name(source_filename: str) -> str:
@@ -490,11 +585,27 @@ async def run_spatial_3d_batch_job(
                     companion_name = make_spatial_companion_name(item_name_str)
                     vaultdata_rel = f"{rel_sub_dir}/VAULTDATA/{companion_name}".lstrip("/")
 
+                    vd_pool_cfg = cur_opts.get("_vd_pool") or {}
+                    pool_ident = _vd_pool_item_identity(item, source, eff_target, target_folder_obj, item_name_str)
+                    existing_pool_keys = set(vd_pool_cfg.get("existing_keys") or [])
+                    pool_hit = (
+                        bool(vd_pool_cfg.get("enabled"))
+                        and (
+                            f"{pool_ident['acct']}|{pool_ident['stable_id']}|{pool_ident['slot']}" in existing_pool_keys
+                            or (
+                                bool(pool_ident["fallback_path"])
+                                and f"{pool_ident['acct']}|path:{pool_ident['fallback_path']}|{pool_ident['slot']}" in existing_pool_keys
+                            )
+                        )
+                    )
+
                     if skip_existing and not _is_archive_item(item):
-                        try:
-                            already_there = await checker.relative_path_exists(vaultdata_rel, cur_opts, already_prefixed=True)
-                        except Exception:
-                            already_there = False
+                        already_there = pool_hit
+                        if not already_there:
+                            try:
+                                already_there = await checker.relative_path_exists(vaultdata_rel, cur_opts, already_prefixed=True)
+                            except Exception:
+                                already_there = False
                         if already_there:
                             job.files_skipped += 1
                             done_items_count += 1
@@ -979,21 +1090,61 @@ async def run_spatial_3d_batch_job(
 
                 try:
                     out_file.write_bytes(blob)
+                    cur_opts = _live_options(job, options)
+                    vd_pool_cfg = cur_opts.get("_vd_pool") or {}
+                    pool_ident = _vd_pool_item_identity(up_pkt["item"], source, eff_target, target_folder_obj, img_name)
+                    use_drive_pool = _should_route_item_to_pool(vd_pool_cfg, pool_ident["prov"], pool_ident["acct"])
+
                     active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
                     vd_dir_key = f"{scope_key}:{img_sub_dir}/VAULTDATA"
                     creds = eff_target.get("credentials") or {}
+                    uploaded_to_pool = False
+                    pool_up_res: dict[str, Any] = {}
+
+                    async def _do_upload_to_pool() -> dict[str, Any]:
+                        drive_prov = PROVIDERS.get("drive")
+                        if not drive_prov:
+                            raise ProviderFailure("UPLOAD_FAILED", "Drive provider unavailable for VAULTDATA Pool")
+                        p_acct = str(vd_pool_cfg.get("pool_account_id") or "")
+                        p_creds = vd_pool_cfg.get("credentials") or {}
+                        p_shards = str(vd_pool_cfg.get("shards_folder_id") or "")
+                        p_rel = f"{pool_ident['shard']}/{pool_ident['pool_filename']}"
+                        p_ref = {"id": p_shards, "relative_path": p_rel}
+                        p_dir_key = f"pool:{p_acct}:{pool_ident['shard']}"
+                        if p_dir_key not in vd_dir_ready:
+                            p_lock = vd_dir_locks.setdefault(p_dir_key, asyncio.Lock())
+                            async with p_lock:
+                                if p_dir_key not in vd_dir_ready:
+                                    res = await drive_prov.upload_file(p_creds, out_file, p_ref, job)
+                                    vd_dir_ready.add(p_dir_key)
+                                    return res if isinstance(res, dict) else {}
+                        res = await drive_prov.upload_file(p_creds, out_file, p_ref, job)
+                        return res if isinstance(res, dict) else {}
 
                     async def _do_upload_once() -> None:
+                        nonlocal uploaded_to_pool, pool_up_res
+                        if use_drive_pool:
+                            pool_up_res = await _do_upload_to_pool()
+                            uploaded_to_pool = True
+                            return
                         # Serialize ONLY the first upload into a new VAULTDATA folder so parallel workers
                         # never create duplicate `VAULTDATA` directories on Drive/PikPak/TeraBox.
-                        if vd_dir_key not in vd_dir_ready:
-                            dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
-                            async with dir_lock:
-                                if vd_dir_key not in vd_dir_ready:
-                                    await active_dst.upload_file(creds, out_file, upload_ref, job)
-                                    vd_dir_ready.add(vd_dir_key)
-                                    return
-                        await active_dst.upload_file(creds, out_file, upload_ref, job)
+                        try:
+                            if vd_dir_key not in vd_dir_ready:
+                                dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
+                                async with dir_lock:
+                                    if vd_dir_key not in vd_dir_ready:
+                                        await active_dst.upload_file(creds, out_file, upload_ref, job)
+                                        vd_dir_ready.add(vd_dir_key)
+                                        return
+                            await active_dst.upload_file(creds, out_file, upload_ref, job)
+                        except Exception as origin_exc:
+                            if vd_pool_cfg.get("enabled") and vd_pool_cfg.get("credentials") and _is_pool_quota_exc(origin_exc):
+                                job.log(f"[{idx}/{total_candidates}] [POOL-FALLBACK] {img_name} | Tài khoản gốc đầy/chỉ đọc, chuyển sang Drive Pool")
+                                pool_up_res = await _do_upload_to_pool()
+                                uploaded_to_pool = True
+                                return
+                            raise
 
                     max_upload_retries = 2
                     for ul_attempt in range(max_upload_retries + 1):
@@ -1010,8 +1161,8 @@ async def run_spatial_3d_batch_job(
                             job.log(f"[{idx}/{total_candidates}] [RETRY {ul_attempt + 1}/{max_upload_retries}] {img_name} | Thử lại upload sau {wait_s:.0f}s")
                             await sleep_cancellable(wait_s, job)
 
-                    cur_opts = _live_options(job, options)
-                    checker.record_uploaded(vd_rel_path, cur_opts, size=len(blob), already_prefixed=True)
+                    if not uploaded_to_pool:
+                        checker.record_uploaded(vd_rel_path, cur_opts, size=len(blob), already_prefixed=True)
                     job.files_uploaded += 1
                     created_3d_count += 1
                     total_splats_sum += num_splats
@@ -1022,18 +1173,43 @@ async def run_spatial_3d_batch_job(
                     if exp_folder_name:
                         rel_display = f"{exp_folder_name}/{rel_display}".lstrip("/")
 
-                    job.optimized_files.append({
+                    opt_entry: dict[str, Any] = {
                         "name": rel_display,
                         "source_name": rel_display,
-                        "output_name": f"VAULTDATA/{comp_name}",
+                        "output_name": f"DrivePool/{pool_ident['shard']}/{pool_ident['pool_filename']}" if uploaded_to_pool else f"VAULTDATA/{comp_name}",
                         "original_size": up_pkt["orig_sz"],
                         "optimized_size": len(blob),
                         "mode": "spatial3d",
                         "splats": num_splats,
                         "infer_ms": infer_ms,
                         "quality": up_pkt["quality"],
-                        "status": "VAULTDATA",
-                    })
+                        "status": "DrivePool" if uploaded_to_pool else "VAULTDATA",
+                    }
+                    if uploaded_to_pool:
+                        raw_pfid = str(pool_up_res.get("id") or "")
+                        clean_pfid = raw_pfid[3:] if raw_pfid.startswith("id:") else raw_pfid
+                        p_parents = pool_up_res.get("parents") or []
+                        p_folder = str(p_parents[0]) if isinstance(p_parents, list) and p_parents else str(vd_pool_cfg.get("shards_folder_id") or "")
+                        opt_entry["storage_location"] = "pool"
+                        opt_entry["pool_record"] = {
+                            "src_provider": pool_ident["prov"],
+                            "src_account_id": pool_ident["acct"],
+                            "src_stable_id": pool_ident["stable_id"],
+                            "src_fallback_path": pool_ident["fallback_path"],
+                            "src_parent_id": pool_ident["parent_id"],
+                            "src_filename": pool_ident["filename"],
+                            "slot": pool_ident["slot"],
+                            "category": "spatial3d",
+                            "mime_type": "video/mp4" if pool_ident["slot"] == VIDEO_DEPTH_COMPANION_SLOT else "application/octet-stream",
+                            "sha1": hashlib.sha1(blob).hexdigest(),
+                            "key_hash": pool_ident["key_hash"],
+                            "pool_account_id": str(vd_pool_cfg.get("pool_account_id") or ""),
+                            "pool_folder_id": p_folder,
+                            "pool_file_id": clean_pfid,
+                            "pool_filename": pool_ident["pool_filename"],
+                            "size_bytes": len(blob),
+                        }
+                    job.optimized_files.append(opt_entry)
 
                     up_pkt["item_tracker"]["remaining"] -= 1
                     if up_pkt["item_tracker"]["remaining"] <= 0:
@@ -1044,8 +1220,8 @@ async def run_spatial_3d_batch_job(
                                 "status": "done",
                                 "activePhase": "done",
                                 "subStage": "completed",
-                                "stage": "Đã lưu vào VAULTDATA",
-                                "outputName": f"VAULTDATA/{comp_name}",
+                                "stage": "Đã lưu vào Drive Pool" if uploaded_to_pool else "Đã lưu vào VAULTDATA",
+                                "outputName": opt_entry["output_name"],
                                 "outputSizeBytes": len(blob),
                                 "splats": num_splats,
                                 "frames": num_frames,
