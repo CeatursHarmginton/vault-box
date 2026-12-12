@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,12 +31,12 @@ logger = logging.getLogger("vaultbox.colab.ai_autotag")
 router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[Depends(require_token)])
 
 AUTOTAG_COMPANION_SLOT = "autotag.json"
-AUTOTAG_PIPELINE_VERSION = "cpu_real_v1"
+AUTOTAG_PIPELINE_VERSION = "cpu_fast_v2"
 
 AUTOTAG_PRESETS: dict[str, dict[str, Any]] = {
-    "fast": {"sample_fps": 0.5, "nudenet_model": "320n", "use_clip": False, "max_edge": 320},
-    "balanced": {"sample_fps": 1.0, "nudenet_model": "320n", "use_clip": True, "max_edge": 320},
-    "detail": {"sample_fps": 2.0, "nudenet_model": "640m", "use_clip": True, "max_edge": 448},
+    "fast": {"sample_fps": 0.5, "nudenet_model": "320n", "use_clip": False, "max_edge": 320, "delta_thresh": 1.6, "max_reuse_ms": 4000},
+    "balanced": {"sample_fps": 1.0, "nudenet_model": "320n", "use_clip": True, "max_edge": 320, "delta_thresh": 1.35, "max_reuse_ms": 3500},
+    "detail": {"sample_fps": 2.0, "nudenet_model": "640m", "use_clip": True, "max_edge": 448, "delta_thresh": 0.85, "max_reuse_ms": 2000},
 }
 
 _NUDENET_640M_URL = "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx"
@@ -81,14 +83,35 @@ def is_autotag_installed() -> bool:
     )
 
 
+def _resolve_ort_runtime_info() -> tuple[list[str], int]:
+    cores = int(os.cpu_count() or 2)
+    env_threads = str(os.environ.get("AUTOTAG_ORT_THREADS") or "").strip()
+    if env_threads.isdigit() and int(env_threads) >= 1:
+        intra_threads = max(1, min(16, int(env_threads)))
+    else:
+        intra_threads = max(1, min(8, cores))
+    providers = ["CPUExecutionProvider"]
+    try:
+        import onnxruntime as ort
+        avail = list(ort.get_available_providers() or [])
+        if "CUDAExecutionProvider" in avail:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    except Exception:
+        pass
+    return providers, intra_threads
+
+
 def get_autotag_status() -> dict[str, Any]:
     installed = is_autotag_installed()
     cpu_cores = int(os.cpu_count() or 2)
+    providers, intra_threads = _resolve_ort_runtime_info() if installed else (["CPUExecutionProvider"], max(1, min(8, cpu_cores)))
+    has_cuda = "CUDAExecutionProvider" in providers
     return {
         "installed": installed,
-        "device": "cpu",
-        "accelerator": "cpu",
+        "device": "cuda" if has_cuda else "cpu",
+        "accelerator": "gpu" if has_cuda else "cpu",
         "cpuCores": cpu_cores,
+        "intraOpThreads": intra_threads,
         "modelsLoaded": {
             "nudenet": list(_NUDENET_CACHE.keys()),
             "mobileclip": bool(_CLIP_CACHE.get("ready")),
@@ -121,14 +144,33 @@ def ensure_autotag_installed(preload_weights: bool = True, use_clip: bool = True
     return get_autotag_status()
 
 
-def _create_cpu_onnx_session(model_path: str) -> Any:
+def _create_onnx_session(model_path: str) -> Any:
     import onnxruntime as ort
+    providers, intra_threads = _resolve_ort_runtime_info()
     opts = ort.SessionOptions()
-    cores = int(os.cpu_count() or 2)
-    opts.intra_op_num_threads = max(1, min(2, cores))
+    opts.intra_op_num_threads = intra_threads
     opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    opts.enable_mem_pattern = True
+    opts.enable_cpu_mem_arena = True
+    return ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+
+
+_create_cpu_onnx_session = _create_onnx_session
+
+
+def _find_bundled_nudenet_onnx() -> Path | None:
+    try:
+        import nudenet
+        pkg_dir = Path(nudenet.__file__).resolve().parent
+        for cand in ("320n.onnx", "best.onnx"):
+            p = pkg_dir / cand
+            if p.is_file():
+                return p
+    except Exception:
+        pass
+    return None
 
 
 def _get_nudenet_detector(variant: str = "320n") -> Any:
@@ -137,8 +179,9 @@ def _get_nudenet_detector(variant: str = "320n") -> Any:
         if key in _NUDENET_CACHE:
             return _NUDENET_CACHE[key]
         from nudenet import NudeDetector
-        import onnxruntime as ort
 
+        providers, _ = _resolve_ort_runtime_info()
+        explicit_model: Path | None = None
         if key == "640m":
             model_file = _cache_dir() / "nudenet_640m.onnx"
             if not model_file.is_file():
@@ -150,21 +193,23 @@ def _get_nudenet_detector(variant: str = "320n") -> Any:
                     key = "320n"
                     if "320n" in _NUDENET_CACHE:
                         return _NUDENET_CACHE["320n"]
-        if key == "640m" and model_file.is_file():
-            det = NudeDetector(model_path=str(model_file), inference_resolution=640, providers=["CPUExecutionProvider"])
-        else:
-            det = NudeDetector(providers=["CPUExecutionProvider"])
+            if key == "640m" and model_file.is_file():
+                explicit_model = model_file
 
-        # Clamp internal ONNX session threads if accessible to prevent multi-worker contention
-        try:
-            sess = getattr(det, "onnx_session", None)
-            if sess is not None and hasattr(sess, "_model_path"):
-                pass
-            # Re-bind with explicit CPU thread caps when NudeDetector exposes model path or session
-            if hasattr(det, "onnx_session") and isinstance(det.onnx_session, ort.InferenceSession):
-                pass
-        except Exception:
-            pass
+        if explicit_model is not None:
+            det = NudeDetector(model_path=str(explicit_model), inference_resolution=640, providers=providers)
+            onnx_path = explicit_model
+        else:
+            det = NudeDetector(providers=providers)
+            onnx_path = _find_bundled_nudenet_onnx()
+
+        # Re-bind onnx_session with tuned thread count & graph optimization enabled
+        if onnx_path is not None and onnx_path.is_file() and hasattr(det, "onnx_session"):
+            try:
+                det.onnx_session = _create_onnx_session(str(onnx_path))
+            except Exception as exc:
+                logger.debug("[Auto-Tag] Could not tune NudeNet SessionOptions (%s)", exc)
+
         _NUDENET_CACHE[key] = det
         return det
 
@@ -338,39 +383,97 @@ def _extract_audio_rms_curve(video_path: str, bucket_sec: float = 1.0) -> list[f
         return []
 
 
+def _iter_ffmpeg_frames(
+    video_path: str,
+    width: int,
+    height: int,
+    sample_fps: float,
+    *,
+    pix_fmt: str = "bgr24",
+):
+    ffmpeg = _find_ffmpeg_bin("ffmpeg")
+    frame_bytes = width * height * 3
+
+    def _run_pipe(skip_noref: bool):
+        cmd = [ffmpeg, "-v", "error", "-nostdin", "-threads", "0"]
+        if skip_noref:
+            cmd.extend(["-skip_frame", "noref"])
+        cmd.extend([
+            "-i", video_path,
+            "-vf", f"fps={sample_fps:.4f},scale={width}:{height}:flags=fast_bilinear",
+            "-pix_fmt", pix_fmt,
+            "-f", "rawvideo",
+            "pipe:1",
+        ])
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=max(frame_bytes * 4, 65536),
+        )
+        frame_q: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+        stop_ev = threading.Event()
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                while not stop_ev.is_set():
+                    buf = proc.stdout.read(frame_bytes)
+                    if not buf or len(buf) < frame_bytes:
+                        break
+                    while not stop_ev.is_set():
+                        try:
+                            frame_q.put(buf, timeout=0.25)
+                            break
+                        except queue.Full:
+                            continue
+            finally:
+                try:
+                    frame_q.put(None, timeout=0.25)
+                except queue.Full:
+                    pass
+
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
+        idx = 0
+        try:
+            while True:
+                buf = frame_q.get()
+                if buf is None:
+                    break
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3))
+                t_ms = int(round((idx / sample_fps) * 1000.0))
+                yield idx, t_ms, arr
+                idx += 1
+        finally:
+            stop_ev.set()
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                proc.kill()
+            reader_t.join(timeout=2.0)
+
+    emitted_any = False
+    for item in _run_pipe(skip_noref=True):
+        emitted_any = True
+        yield item
+    if not emitted_any:
+        for item in _run_pipe(skip_noref=False):
+            yield item
+
+
 def _iter_ffmpeg_rgb_frames(
     video_path: str,
     width: int,
     height: int,
     sample_fps: float,
 ):
-    ffmpeg = _find_ffmpeg_bin("ffmpeg")
-    cmd = [
-        ffmpeg, "-v", "error", "-nostdin",
-        "-threads", "2",
-        "-i", video_path,
-        "-vf", f"fps={sample_fps:.4f},scale={width}:{height}:flags=fast_bilinear",
-        "-pix_fmt", "rgb24",
-        "-f", "rawvideo",
-        "pipe:1",
-    ]
-    frame_bytes = width * height * 3
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    idx = 0
-    try:
-        assert proc.stdout is not None
-        while True:
-            buf = proc.stdout.read(frame_bytes)
-            if not buf or len(buf) < frame_bytes:
-                break
-            arr = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3))
-            t_ms = int(round((idx / sample_fps) * 1000.0))
-            yield idx, t_ms, arr
-            idx += 1
-    finally:
-        if proc.stdout:
-            proc.stdout.close()
-        proc.wait(timeout=15)
+    yield from _iter_ffmpeg_frames(video_path, width, height, sample_fps, pix_fmt="rgb24")
 
 
 _EXPLICIT_HIGH_LABELS = {
@@ -405,45 +508,92 @@ _TAG_FRIENDLY_MAP = {
 }
 
 
-def _compute_luma_blur_motion(rgb: np.ndarray, prev_gray_small: np.ndarray | None) -> tuple[float, float, float, np.ndarray]:
+def _compute_luma_blur_motion(
+    frame: np.ndarray,
+    prev_gray_small: np.ndarray | None,
+    *,
+    is_bgr: bool = False,
+) -> tuple[float, float, float, np.ndarray]:
     try:
         import cv2
-        small_gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+        cvt_code = cv2.COLOR_BGR2GRAY if is_bgr else cv2.COLOR_RGB2GRAY
+        small_gray = cv2.resize(cv2.cvtColor(frame, cvt_code), (160, 90), interpolation=cv2.INTER_AREA)
         lap_var = float(cv2.Laplacian(small_gray, cv2.CV_32F).var())
+        diff_u8 = cv2.absdiff(small_gray, prev_gray_small) if prev_gray_small is not None else None
     except ImportError:
-        pil_gray = Image.fromarray(rgb).convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+        rgb_src = frame[:, :, ::-1] if is_bgr else frame
+        pil_gray = Image.fromarray(rgb_src).convert("L").resize((160, 90), Image.Resampling.BILINEAR)
         small_gray = np.asarray(pil_gray, dtype=np.uint8)
         g = small_gray.astype(np.float32)
         lap = -4.0 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
         lap_var = float(np.var(lap)) if lap.size else 0.0
+        diff_u8 = np.abs(small_gray.astype(np.int16) - prev_gray_small.astype(np.int16)).astype(np.uint8) if prev_gray_small is not None else None
 
     brightness = float(np.mean(small_gray)) / 255.0
     motion_score = 0.0
-    if prev_gray_small is not None:
-        diff = np.abs(small_gray.astype(np.int16) - prev_gray_small.astype(np.int16))
-        active_ratio = float(np.mean(diff > 12))
-        mean_mag = float(np.mean(diff)) / 42.0
+    if diff_u8 is not None:
+        active_ratio = float(np.mean(diff_u8 > 12))
+        mean_mag = float(np.mean(diff_u8)) / 42.0
         motion_score = float(np.clip(0.55 * mean_mag + 0.45 * min(1.0, active_ratio * 2.4), 0.0, 1.0))
     return brightness, lap_var, motion_score, small_gray
 
 
-def _score_frame(
-    rgb: np.ndarray,
+def _apply_audio_to_record(rec: dict[str, Any], aux: dict[str, Any], audio_energy: float) -> None:
+    high_sum = float(aux["high_sum"])
+    mid_sum = float(aux["mid_sum"])
+    soft_sum = float(aux["soft_sum"])
+    motion_score = float(aux["motion"])
+    brightness = float(aux["brightness"])
+    lap_var = float(aux["lap_var"])
+    base_visual = float(aux["base_visual"])
+
+    audio_e = float(audio_energy)
+    audio_pts = audio_e * 1.45 if (high_sum > 0 or mid_sum > 0.6) else audio_e * 0.5
+    score = round(float(np.clip(base_visual + audio_pts, 0.0, 10.0)), 2)
+
+    if brightness < 0.06 or (lap_var < 16.0 and high_sum == 0 and mid_sum == 0):
+        category = "static_outro"
+    elif high_sum >= 2.2 and (motion_score >= 0.42 or audio_e >= 0.55) and score >= 7.8:
+        category = "action_climax"
+    elif high_sum >= 1.2:
+        category = "action_main"
+    elif mid_sum >= 1.1:
+        category = "foreplay"
+    elif soft_sum >= 0.6 or mid_sum > 0.3:
+        category = "tease_soft"
+    else:
+        category = "talk_intro"
+
+    rec["score"] = score
+    rec["category"] = category
+    rec["audio"] = round(audio_e, 3)
+
+
+def _compute_frame_visual_record(
+    frame: np.ndarray,
     prev_gray_small: np.ndarray | None,
     detector: Any,
-    audio_energy: float,
-) -> tuple[dict[str, Any], np.ndarray]:
-    h, w = rgb.shape[:2]
+    *,
+    is_bgr: bool = False,
+    precomputed_detections: list[dict[str, Any]] | None = None,
+    precomputed_motion: tuple[float, float, float, np.ndarray] | None = None,
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
+    h, w = frame.shape[:2]
     frame_area = float(max(1, h * w))
 
-    # 1. Motion & quality on tiny grayscale image (very fast on CPU)
-    brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(rgb, prev_gray_small)
+    if precomputed_motion is not None:
+        brightness, lap_var, motion_score, small_gray = precomputed_motion
+    else:
+        brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(frame, prev_gray_small, is_bgr=is_bgr)
+
     blur_penalty = 1.4 if lap_var < 22.0 else (0.5 if lap_var < 50.0 else 0.0)
     dark_penalty = 1.8 if brightness < 0.07 else (0.7 if brightness < 0.14 else 0.0)
 
-    # 2. NudeNet v3 ONNX detection (BGR input expected by NudeNet cv2 pipeline)
-    bgr = rgb[:, :, ::-1].copy()
-    detections = detector.detect(bgr) or []
+    if precomputed_detections is not None:
+        detections = precomputed_detections
+    else:
+        bgr = frame if is_bgr else frame[:, :, ::-1].copy()
+        detections = detector.detect(bgr) or []
 
     high_sum = 0.0
     mid_sum = 0.0
@@ -486,38 +636,52 @@ def _score_frame(
     if max_explicit_area >= 0.14:
         friendly_tags.add("Closeup")
 
-    # Combine explicit + motion + audio + face into 0..10 score
     visual_explicit = min(5.6, high_sum * 0.95 + min(2.4, mid_sum * 0.85) + min(1.0, soft_sum * 0.5))
     motion_pts = motion_score * 2.4 if (high_sum > 0 or mid_sum > 0.6) else motion_score * 0.75
-    audio_pts = audio_energy * 1.45 if (high_sum > 0 or mid_sum > 0.6) else audio_energy * 0.5
     face_pts = 0.55 if (has_face and (high_sum > 0 or mid_sum > 0.5)) else 0.0
+    base_visual = visual_explicit + motion_pts + face_pts - blur_penalty - dark_penalty
 
-    raw_score = visual_explicit + motion_pts + audio_pts + face_pts - blur_penalty - dark_penalty
-    score = round(float(np.clip(raw_score, 0.0, 10.0)), 2)
-
-    # Determine frame category
-    if brightness < 0.06 or (lap_var < 16.0 and high_sum == 0 and mid_sum == 0):
-        category = "static_outro"
-    elif high_sum >= 2.2 and (motion_score >= 0.42 or audio_energy >= 0.55) and score >= 7.8:
-        category = "action_climax"
-    elif high_sum >= 1.2:
-        category = "action_main"
-    elif mid_sum >= 1.1:
-        category = "foreplay"
-    elif soft_sum >= 0.6 or mid_sum > 0.3:
-        category = "tease_soft"
-    else:
-        category = "talk_intro"
-
-    return {
-        "score": score,
-        "category": category,
+    rec = {
+        "score": round(float(np.clip(base_visual, 0.0, 10.0)), 2),
+        "category": "talk_intro",
         "rawLabels": sorted(set(raw_labels)),
         "tags": sorted(friendly_tags),
         "motion": round(motion_score, 3),
-        "audio": round(audio_energy, 3),
+        "audio": 0.0,
         "isDarkOrBlur": bool(dark_penalty > 0.8 or blur_penalty > 0.8),
-    }, small_gray
+    }
+    aux = {
+        "high_sum": high_sum,
+        "mid_sum": mid_sum,
+        "soft_sum": soft_sum,
+        "motion": motion_score,
+        "brightness": brightness,
+        "lap_var": lap_var,
+        "base_visual": base_visual,
+    }
+    return rec, small_gray, aux
+
+
+def _score_frame(
+    rgb: np.ndarray,
+    prev_gray_small: np.ndarray | None,
+    detector: Any,
+    audio_energy: float,
+    *,
+    is_bgr: bool = False,
+    precomputed_detections: list[dict[str, Any]] | None = None,
+    precomputed_motion: tuple[float, float, float, np.ndarray] | None = None,
+) -> tuple[dict[str, Any], np.ndarray]:
+    rec, small_gray, aux = _compute_frame_visual_record(
+        rgb,
+        prev_gray_small,
+        detector,
+        is_bgr=is_bgr,
+        precomputed_detections=precomputed_detections,
+        precomputed_motion=precomputed_motion,
+    )
+    _apply_audio_to_record(rec, aux, audio_energy)
+    return rec, small_gray
 
 
 def _merge_frames_to_segments(
@@ -691,50 +855,105 @@ def analyze_video_autotag_sync(
     nudenet_model = str(p_cfg["nudenet_model"])
     use_clip = bool(p_cfg["use_clip"])
     max_edge = int(p_cfg["max_edge"])
+    delta_thresh = float(p_cfg.get("delta_thresh") or 1.35)
+    max_reuse_ms = int(p_cfg.get("max_reuse_ms") or 3500)
 
     if progress_cb:
         progress_cb({"stage": "probing", "percent": 3.0, "message": "Đang đọc thông số video & âm thanh..."})
 
-    meta = _probe_video_meta(video_path)
-    duration_sec = float(meta["durationSec"])
-    duration_ms = int(round(duration_sec * 1000.0))
-    scaled_w, scaled_h = _compute_scaled_dims(meta["width"], meta["height"], max_edge=max_edge)
-    expected_frames = max(1, int(math.ceil(duration_sec * sample_fps))) if duration_sec > 0 else 1
+    # Overlap metadata probe, audio RMS extraction, and model warm-up
+    audio_pool = ThreadPoolExecutor(max_workers=1)
+    audio_fut = audio_pool.submit(_extract_audio_rms_curve, video_path, 1.0)
+    try:
+        meta = _probe_video_meta(video_path)
+        duration_sec = float(meta["durationSec"])
+        duration_ms = int(round(duration_sec * 1000.0))
+        scaled_w, scaled_h = _compute_scaled_dims(meta["width"], meta["height"], max_edge=max_edge)
+        expected_frames = max(1, int(math.ceil(duration_sec * sample_fps))) if duration_sec > 0 else 1
 
-    audio_curve = _extract_audio_rms_curve(video_path, bucket_sec=1.0)
-    detector = _get_nudenet_detector(nudenet_model)
-    if use_clip:
-        _get_mobileclip_sessions()
+        detector = _get_nudenet_detector(nudenet_model)
+        if use_clip:
+            _get_mobileclip_sessions()
 
-    if progress_cb:
-        progress_cb({"stage": "analyzing", "percent": 8.0, "message": f"Đang phân tích trên CPU ({nudenet_model}, {sample_fps} fps)..."})
+        status_now = get_autotag_status()
+        accel_label = "GPU" if status_now.get("accelerator") == "gpu" else f"CPU {status_now.get('intraOpThreads', 2)}T"
+        if progress_cb:
+            progress_cb({"stage": "analyzing", "percent": 8.0, "message": f"Đang phân tích {accel_label} ({nudenet_model}, {sample_fps} fps)..."})
 
-    t_start = time.time()
-    prev_gray: np.ndarray | None = None
-    frame_records: list[dict[str, Any]] = []
+        t_start = time.time()
+        prev_gray: np.ndarray | None = None
+        last_infer_gray: np.ndarray | None = None
+        last_infer_time_ms = -10_000
+        last_detections: list[dict[str, Any]] | None = None
+        analyzed_frames = 0
+        reused_frames = 0
 
-    for idx, t_ms, rgb in _iter_ffmpeg_rgb_frames(video_path, scaled_w, scaled_h, sample_fps):
-        sec_idx = int(t_ms // 1000)
+        frame_records: list[dict[str, Any]] = []
+        frame_aux: list[dict[str, Any]] = []
+        clip_step = max(1, int(round(sample_fps * 2)))
+
+        for idx, t_ms, bgr in _iter_ffmpeg_frames(video_path, scaled_w, scaled_h, sample_fps, pix_fmt="bgr24"):
+            brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
+
+            can_reuse = (
+                last_infer_gray is not None
+                and last_detections is not None
+                and (t_ms - last_infer_time_ms) <= max_reuse_ms
+            )
+            use_cached_dets: list[dict[str, Any]] | None = None
+            if can_reuse:
+                delta_mean = float(np.mean(np.abs(small_gray.astype(np.int16) - last_infer_gray.astype(np.int16))))
+                if delta_mean < delta_thresh:
+                    use_cached_dets = last_detections
+
+            if use_cached_dets is not None:
+                dets = use_cached_dets
+                reused_frames += 1
+            else:
+                dets = detector.detect(bgr) or []
+                last_infer_gray = small_gray
+                last_infer_time_ms = t_ms
+                last_detections = dets
+                analyzed_frames += 1
+
+            rec, prev_gray, aux = _compute_frame_visual_record(
+                bgr,
+                prev_gray,
+                detector,
+                is_bgr=True,
+                precomputed_detections=dets,
+                precomputed_motion=(brightness, lap_var, motion_score, small_gray),
+            )
+            rec["timeMs"] = t_ms
+            if use_clip and (idx % clip_step == 0 or rec["score"] >= 5.1):
+                rec["rgbRef"] = bgr[:, :, ::-1].copy()
+            frame_records.append(rec)
+            frame_aux.append(aux)
+
+            if progress_cb and (idx % 5 == 0 or idx + 1 >= expected_frames):
+                pct = min(92.0, 8.0 + (len(frame_records) / max(1, expected_frames)) * 84.0)
+                elapsed = max(0.1, time.time() - t_start)
+                fps_proc = len(frame_records) / elapsed
+                progress_cb({
+                    "stage": "analyzing",
+                    "percent": round(pct, 1),
+                    "framesDone": len(frame_records),
+                    "expectedFrames": expected_frames,
+                    "fps": round(fps_proc, 1),
+                    "message": f"Đang quét khung hình {len(frame_records)}/{expected_frames} ({fps_proc:.1f} fps)...",
+                })
+
+        try:
+            audio_curve = audio_fut.result(timeout=90)
+        except Exception:
+            audio_curve = []
+    finally:
+        audio_pool.shutdown(wait=False)
+
+    for rec, aux in zip(frame_records, frame_aux):
+        sec_idx = int(rec["timeMs"] // 1000)
         audio_e = audio_curve[sec_idx] if 0 <= sec_idx < len(audio_curve) else 0.0
-        rec, prev_gray = _score_frame(rgb, prev_gray, detector, audio_e)
-        rec["timeMs"] = t_ms
-        # Keep tiny RGB copy only if CLIP is enabled and frame might be representative
-        if use_clip and (idx % max(1, int(round(sample_fps * 2))) == 0 or rec["score"] >= 6.5):
-            rec["rgbRef"] = rgb.copy()
-        frame_records.append(rec)
-
-        if progress_cb and (idx % 5 == 0 or idx + 1 >= expected_frames):
-            pct = min(92.0, 8.0 + (len(frame_records) / max(1, expected_frames)) * 84.0)
-            elapsed = max(0.1, time.time() - t_start)
-            fps_proc = len(frame_records) / elapsed
-            progress_cb({
-                "stage": "analyzing",
-                "percent": round(pct, 1),
-                "framesDone": len(frame_records),
-                "expectedFrames": expected_frames,
-                "fps": round(fps_proc, 1),
-                "message": f"Đang quét khung hình {len(frame_records)}/{expected_frames} ({fps_proc:.1f} fps)...",
-            })
+        _apply_audio_to_record(rec, aux, audio_e)
 
     if duration_ms <= 0 and frame_records:
         duration_ms = int(frame_records[-1]["timeMs"]) + int(round(1000.0 / sample_fps))
@@ -756,6 +975,11 @@ def analyze_video_autotag_sync(
         "durationMs": duration_ms,
         "analyzedAt": int(time.time()),
         "elapsedSec": elapsed_total,
+        "stats": {
+            "totalFrames": len(frame_records),
+            "analyzedFrames": analyzed_frames,
+            "reusedFrames": reused_frames,
+        },
         "minHighlightScore": float(min_highlight_score),
         "highlightCount": highlight_count,
         "segments": segments,

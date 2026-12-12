@@ -93,7 +93,14 @@ async def run_autotag_batch_job(
         return merged
 
     def _pick_active_entry() -> dict[str, Any] | None:
-        return next((bf for bf in batch_files_state if str(bf.get("status") or "") == "active"), None)
+        actives = [bf for bf in batch_files_state if str(bf.get("status") or "") == "active"]
+        if not actives:
+            return None
+        for wanted_phase in ("autotag", "upload", "download"):
+            hit = next((bf for bf in actives if str(bf.get("activePhase") or "") == wanted_phase), None)
+            if hit is not None:
+                return hit
+        return actives[0]
 
     def _emit_telemetry(
         phase: str,
@@ -163,7 +170,7 @@ async def run_autotag_batch_job(
                 "fileEtaSeconds": eff_file_eta,
                 "etaSeconds": eff_file_eta if eff_file_eta > 0 else batch_eta,
                 "avgInferMs": avg_ms,
-                "hasGpu": False,
+                "hasGpu": bool(st.get("accelerator") == "gpu") if "st" in locals() else False,
                 "cpuCores": hw_cores,
                 "preset": preset,
                 "minScore": min_score,
@@ -278,278 +285,375 @@ async def run_autotag_batch_job(
     vd_dir_ready: set[str] = set()
     loop = asyncio.get_running_loop()
 
-    for idx, item in enumerate(candidates, 1):
-        job.check_cancelled()
-        vid_name = safe_name(_item_name(item))
-        bf_entry = batch_files_state[idx - 1]
-        item_tmp = work_root / f"item_{idx}_{int(time.time() * 1000)}"
-        item_tmp.mkdir(parents=True, exist_ok=True)
+    ready_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=1)
 
+    async def _prefetch_downloader() -> None:
+        nonlocal done_count
         try:
-            await _ensure_item_parent_resolved(job, source, target, live_opts, src, item)
-            eff_target, eff_dst = _item_upload_target(source, target, dst, item, live_opts)
-            target_folder_obj = dict(eff_target.get("folder") or {})
-            target_root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip()
-            scope_key = f"{eff_target.get('provider')}:{eff_target.get('accountId') or eff_target.get('account_id')}:{target_root_id}"
-            checker = checkers_by_scope.get(scope_key)
-            if checker is None:
-                checker = _TargetFileChecker(eff_dst, eff_target, live_opts, job=job)
-                checkers_by_scope[scope_key] = checker
-
-            exp_folder_name = str(item.get("_upscale_expanded_folder_name") or "").strip("/")
-            raw_rel = str(item.get("_relative_path") or "").replace("\\", "/").strip("/")
-            rel_sub_dir = ""
-            if exp_folder_name and raw_rel:
-                parts = [p for p in raw_rel.split("/") if p]
-                if parts and parts[0] == exp_folder_name:
-                    parts = parts[1:]
-                if len(parts) > 1:
-                    rel_sub_dir = "/".join(parts[:-1])
-
-            comp_name = f"{vid_name}__{AUTOTAG_COMPANION_SLOT}"
-            vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
-
-            if skip_existing:
+            for idx, item in enumerate(candidates, 1):
+                job.check_cancelled()
+                vid_name = safe_name(_item_name(item))
+                bf_entry = batch_files_state[idx - 1]
+                item_tmp = work_root / f"item_{idx}_{int(time.time() * 1000)}"
+                item_tmp.mkdir(parents=True, exist_ok=True)
+                handed_off = False
                 try:
-                    exists_already = await checker.relative_path_exists(vd_rel_path, live_opts, already_prefixed=True)
-                except Exception:
-                    exists_already = False
-                if exists_already:
+                    await _ensure_item_parent_resolved(job, source, target, live_opts, src, item)
+                    eff_target, eff_dst = _item_upload_target(source, target, dst, item, live_opts)
+                    target_folder_obj = dict(eff_target.get("folder") or {})
+                    target_root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip()
+                    scope_key = f"{eff_target.get('provider')}:{eff_target.get('accountId') or eff_target.get('account_id')}:{target_root_id}"
+                    checker = checkers_by_scope.get(scope_key)
+                    if checker is None:
+                        checker = _TargetFileChecker(eff_dst, eff_target, live_opts, job=job)
+                        checkers_by_scope[scope_key] = checker
+
+                    exp_folder_name = str(item.get("_upscale_expanded_folder_name") or "").strip("/")
+                    raw_rel = str(item.get("_relative_path") or "").replace("\\", "/").strip("/")
+                    rel_sub_dir = ""
+                    if exp_folder_name and raw_rel:
+                        parts = [p for p in raw_rel.split("/") if p]
+                        if parts and parts[0] == exp_folder_name:
+                            parts = parts[1:]
+                        if len(parts) > 1:
+                            rel_sub_dir = "/".join(parts[:-1])
+
+                    comp_name = f"{vid_name}__{AUTOTAG_COMPANION_SLOT}"
+                    vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
+
+                    if skip_existing:
+                        try:
+                            exists_already = await checker.relative_path_exists(vd_rel_path, live_opts, already_prefixed=True)
+                        except Exception:
+                            exists_already = False
+                        if exists_already:
+                            job.files_skipped += 1
+                            done_count += 1
+                            bf_entry.update({"status": "skipped", "skipReason": "Đã có autotag.json trong VAULTDATA", "percent": 100.0})
+                            _record_optimized_skip(job, item, "Skipped (Already Auto-Tagged)")
+                            _finish_items(job, source, [item])
+                            job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong VAULTDATA")
+                            cur_primary = _pick_active_entry()
+                            if cur_primary is None or cur_primary.get("activePhase") == "download":
+                                _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=1)
+                            continue
+
+                    bf_entry.update({
+                        "status": "active",
+                        "activePhase": "download",
+                        "stage": "Đang tải video về Colab CPU...",
+                        "subStage": "downloading_video",
+                        "percent": 5.0,
+                    })
+                    cur_primary = _pick_active_entry()
+                    if cur_primary is None or cur_primary is bf_entry:
+                        job.set(status="running", step="optimizing", current_file=vid_name)
+                        _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=5.0, sub_step=1)
+
+                    item_prov = str(item.get("provider") or item.get("_source_provider") or source.get("provider") or "").lower()
+                    item_src = PROVIDERS.get(item_prov, src)
+                    item_creds = item.get("credentials") or source.get("credentials") or {}
+                    dl_dest = item_tmp / vid_name
+                    raw_item_name = _item_name(item)
+
+                    async def _watch_dl_bytes() -> None:
+                        last_pct_sent = -1.0
+                        while True:
+                            await asyncio.sleep(0.45)
+                            af = (
+                                job.active_files.get(raw_item_name)
+                                or job.active_files.get(vid_name)
+                                or {}
+                            )
+                            b_done = int(af.get("bytes_done") or 0)
+                            b_tot = int(af.get("size") or item.get("size") or 0)
+                            if b_tot > 0 and b_done > 0:
+                                ratio = min(1.0, b_done / float(b_tot))
+                                dl_pct = round(5.0 + ratio * 12.0, 1)
+                                if abs(dl_pct - last_pct_sent) >= 0.8:
+                                    last_pct_sent = dl_pct
+                                    mb_d = b_done / (1024.0 * 1024.0)
+                                    mb_t = b_tot / (1024.0 * 1024.0)
+                                    bf_entry.update({
+                                        "bytesDone": b_done,
+                                        "bytesTotal": b_tot,
+                                        "stage": f"Đang tải video ({mb_d:.1f}/{mb_t:.1f} MB)",
+                                        "percent": dl_pct,
+                                    })
+                                    if _pick_active_entry() is bf_entry:
+                                        _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=dl_pct, sub_step=1)
+
+                    dl_watch_task = asyncio.create_task(_watch_dl_bytes())
+                    try:
+                        await download_with_retry(
+                            lambda: item_src.download_file(item_creds, item, dl_dest, job),
+                            progress=job,
+                            label=vid_name,
+                        )
+                    finally:
+                        dl_watch_task.cancel()
+                        try:
+                            await dl_watch_task
+                        except asyncio.CancelledError:
+                            pass
+
+                    dl_path = dl_dest
+                    if not dl_path.is_file():
+                        found = [p for p in item_tmp.glob("*") if p.is_file()]
+                        if not found:
+                            raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
+                        dl_path = found[0]
+                    orig_sz = dl_path.stat().st_size
+                    job.files_downloaded += 1
+
+                    await ready_q.put({
+                        "idx": idx,
+                        "item": item,
+                        "vid_name": vid_name,
+                        "bf_entry": bf_entry,
+                        "item_tmp": item_tmp,
+                        "dl_path": dl_path,
+                        "orig_sz": orig_sz,
+                        "eff_target": eff_target,
+                        "eff_dst": eff_dst,
+                        "target_folder_obj": target_folder_obj,
+                        "scope_key": scope_key,
+                        "checker": checker,
+                        "rel_sub_dir": rel_sub_dir,
+                        "comp_name": comp_name,
+                        "vd_rel_path": vd_rel_path,
+                    })
+                    handed_off = True
+                except JobCancelled as exc:
+                    await ready_q.put({"fatal": exc})
+                    return
+                except ProviderFailure as exc:
+                    if is_skippable_download_failure(exc):
+                        job.files_failed += 1
+                        job.files_skipped += 1
+                        done_count += 1
+                        bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": f"{exc.code}: {exc.message}", "percent": 100.0})
+                        _mark_item_skipped(job, source, item, f"{exc.code}: {exc.message}")
+                    else:
+                        await ready_q.put({"fatal": exc})
+                        return
+                except Exception as exc:
+                    job.files_failed += 1
                     job.files_skipped += 1
                     done_count += 1
-                    bf_entry.update({"status": "skipped", "skipReason": "Đã có autotag.json trong VAULTDATA", "percent": 100.0})
-                    _record_optimized_skip(job, item, "Skipped (Already Auto-Tagged)")
-                    _finish_items(job, source, [item])
-                    job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong VAULTDATA")
-                    _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=1)
-                    continue
+                    bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": str(exc), "percent": 100.0})
+                    job.log(f"[{idx}/{total_candidates}] [ERROR] {vid_name} | {exc}")
+                    _mark_item_skipped(job, source, item, str(exc), log_skip=False)
+                finally:
+                    if not handed_off:
+                        shutil.rmtree(item_tmp, ignore_errors=True)
+        finally:
+            await ready_q.put(None)
 
-            bf_entry.update({
-                "status": "active",
-                "activePhase": "download",
-                "stage": "Đang tải video về Colab CPU...",
-                "subStage": "downloading_video",
-                "percent": 5.0,
-            })
-            job.set(status="running", step="optimizing", current_file=vid_name)
-            _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=5.0, sub_step=1)
+    dl_task = asyncio.create_task(_prefetch_downloader())
+    try:
+        while True:
+            pkt = await ready_q.get()
+            if pkt is None:
+                break
+            if "fatal" in pkt:
+                raise pkt["fatal"]
 
-            item_prov = str(item.get("provider") or item.get("_source_provider") or source.get("provider") or "").lower()
-            item_src = PROVIDERS.get(item_prov, src)
-            item_creds = item.get("credentials") or source.get("credentials") or {}
-            dl_dest = item_tmp / vid_name
-            raw_item_name = _item_name(item)
+            idx = pkt["idx"]
+            item = pkt["item"]
+            vid_name = pkt["vid_name"]
+            bf_entry = pkt["bf_entry"]
+            item_tmp = pkt["item_tmp"]
+            dl_path = pkt["dl_path"]
+            orig_sz = pkt["orig_sz"]
+            eff_target = pkt["eff_target"]
+            eff_dst = pkt["eff_dst"]
+            target_folder_obj = pkt["target_folder_obj"]
+            scope_key = pkt["scope_key"]
+            checker = pkt["checker"]
+            rel_sub_dir = pkt["rel_sub_dir"]
+            comp_name = pkt["comp_name"]
+            vd_rel_path = pkt["vd_rel_path"]
 
-            async def _watch_dl_bytes() -> None:
-                last_pct_sent = -1.0
-                while True:
-                    await asyncio.sleep(0.45)
-                    af = (
-                        job.active_files.get(raw_item_name)
-                        or job.active_files.get(vid_name)
-                        or {}
-                    )
-                    b_done = int(af.get("bytes_done") or 0)
-                    b_tot = int(af.get("size") or item.get("size") or 0)
-                    if b_tot > 0 and b_done > 0:
-                        ratio = min(1.0, b_done / float(b_tot))
-                        dl_pct = round(5.0 + ratio * 12.0, 1)
-                        if abs(dl_pct - last_pct_sent) >= 0.8:
-                            last_pct_sent = dl_pct
-                            mb_d = b_done / (1024.0 * 1024.0)
-                            mb_t = b_tot / (1024.0 * 1024.0)
-                            bf_entry.update({
-                                "bytesDone": b_done,
-                                "bytesTotal": b_tot,
-                                "stage": f"Đang tải video ({mb_d:.1f}/{mb_t:.1f} MB)",
-                                "percent": dl_pct,
-                            })
-                            _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=dl_pct, sub_step=1)
-
-            dl_watch_task = asyncio.create_task(_watch_dl_bytes())
             try:
-                await download_with_retry(
-                    lambda: item_src.download_file(item_creds, item, dl_dest, job),
-                    progress=job,
-                    label=vid_name,
-                )
-            finally:
-                dl_watch_task.cancel()
-                try:
-                    await dl_watch_task
-                except asyncio.CancelledError:
-                    pass
-            dl_path = dl_dest
-            if not dl_path.is_file():
-                found = [p for p in item_tmp.glob("*") if p.is_file()]
-                if not found:
-                    raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
-                dl_path = found[0]
-            orig_sz = dl_path.stat().st_size
-            job.files_downloaded += 1
-
-            bf_entry.update({
-                "activePhase": "autotag",
-                "stage": f"Đang quét AI trên CPU ({preset})...",
-                "subStage": "analyzing_cpu",
-                "percent": 18.0,
-            })
-            _emit_telemetry("analyzing_cpu", total_items=total_candidates, current_file=vid_name, file_pct=18.0, sub_step=2)
-
-            last_emit_ts = {"t": 0.0}
-
-            def _apply_progress(ev: dict[str, Any]) -> None:
-                raw_pct = float(ev.get("percent") or 10.0)
-                mapped_pct = min(88.0, max(18.0, 18.0 + (raw_pct / 100.0) * 70.0))
-                f_done = int(ev.get("framesDone") or 0)
-                f_tot = int(ev.get("expectedFrames") or 0)
-                fps_v = float(ev.get("fps") or 0.0)
-                eta_v = round((f_tot - f_done) / fps_v, 1) if (f_tot > f_done and fps_v > 0.05) else 0.0
+                job.check_cancelled()
                 bf_entry.update({
-                    "percent": round(mapped_pct, 1),
-                    "spatialPercent": round(raw_pct, 1),
-                    "stage": str(ev.get("message") or bf_entry["stage"]),
-                    "subStage": str(ev.get("stage") or "analyzing_cpu"),
-                    "framesDone": f_done,
-                    "framesTotal": f_tot,
-                    "fps": fps_v,
-                    "etaSeconds": eta_v,
+                    "activePhase": "autotag",
+                    "stage": f"Đang quét AI trên CPU ({preset})...",
+                    "subStage": "analyzing_cpu",
+                    "percent": 18.0,
                 })
-                _emit_telemetry("analyzing_cpu", total_items=total_candidates, current_file=vid_name, file_pct=mapped_pct, sub_step=2)
+                job.set(status="running", step="optimizing", current_file=vid_name)
+                _emit_telemetry("analyzing_cpu", total_items=total_candidates, current_file=vid_name, file_pct=18.0, sub_step=2)
 
-            def _progress_cb(ev: dict[str, Any]) -> None:
-                now_m = time.monotonic()
-                if (now_m - last_emit_ts["t"]) < 0.35 and float(ev.get("percent") or 0) < 94.0:
-                    return
-                last_emit_ts["t"] = now_m
-                try:
-                    loop.call_soon_threadsafe(_apply_progress, dict(ev))
-                except RuntimeError:
-                    pass
+                last_emit_ts = {"t": 0.0}
 
-            t0 = time.monotonic()
-            tag_data = await asyncio.to_thread(
-                analyze_video_autotag_sync,
-                str(dl_path),
-                preset=preset,
-                min_highlight_score=min_score,
-                progress_cb=_progress_cb,
-            )
-            infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
-            infer_times_ms.append(infer_ms)
+                def _apply_progress(ev: dict[str, Any]) -> None:
+                    raw_pct = float(ev.get("percent") or 10.0)
+                    mapped_pct = min(88.0, max(18.0, 18.0 + (raw_pct / 100.0) * 70.0))
+                    f_done = int(ev.get("framesDone") or 0)
+                    f_tot = int(ev.get("expectedFrames") or 0)
+                    fps_v = float(ev.get("fps") or 0.0)
+                    eta_v = round((f_tot - f_done) / fps_v, 1) if (f_tot > f_done and fps_v > 0.05) else 0.0
+                    bf_entry.update({
+                        "percent": round(mapped_pct, 1),
+                        "spatialPercent": round(raw_pct, 1),
+                        "stage": str(ev.get("message") or bf_entry["stage"]),
+                        "subStage": str(ev.get("stage") or "analyzing_cpu"),
+                        "framesDone": f_done,
+                        "framesTotal": f_tot,
+                        "fps": fps_v,
+                        "etaSeconds": eta_v,
+                    })
+                    _emit_telemetry("analyzing_cpu", total_items=total_candidates, current_file=vid_name, file_pct=mapped_pct, sub_step=2)
 
-            json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            out_json_path = item_tmp / comp_name
-            out_json_path.write_bytes(json_bytes)
+                def _progress_cb(ev: dict[str, Any]) -> None:
+                    now_m = time.monotonic()
+                    if (now_m - last_emit_ts["t"]) < 0.35 and float(ev.get("percent") or 0) < 94.0:
+                        return
+                    last_emit_ts["t"] = now_m
+                    try:
+                        loop.call_soon_threadsafe(_apply_progress, dict(ev))
+                    except RuntimeError:
+                        pass
 
-            bf_entry.update({
-                "activePhase": "upload",
-                "stage": "Đang lưu autotag.json vào VAULTDATA...",
-                "subStage": "uploading_vaultdata",
-                "percent": 92.0,
-                "spatialPercent": 100.0,
-            })
-            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=92.0, sub_step=3)
+                t0 = time.monotonic()
+                tag_data = await asyncio.to_thread(
+                    analyze_video_autotag_sync,
+                    str(dl_path),
+                    preset=preset,
+                    min_highlight_score=min_score,
+                    progress_cb=_progress_cb,
+                )
+                infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                infer_times_ms.append(infer_ms)
 
-            active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
-            creds = eff_target.get("credentials") or {}
-            upload_ref = {**target_folder_obj, "relative_path": vd_rel_path}
+                json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                out_json_path = item_tmp / comp_name
+                out_json_path.write_bytes(json_bytes)
 
-            vd_dir_key = f"{scope_key}:{rel_sub_dir}/VAULTDATA"
-            if vd_dir_key not in vd_dir_ready:
-                dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
-                async with dir_lock:
-                    if vd_dir_key not in vd_dir_ready:
-                        await active_dst.upload_file(creds, out_json_path, upload_ref, job)
-                        vd_dir_ready.add(vd_dir_key)
-            else:
-                await active_dst.upload_file(creds, out_json_path, upload_ref, job)
+                bf_entry.update({
+                    "activePhase": "upload",
+                    "stage": "Đang lưu autotag.json vào VAULTDATA...",
+                    "subStage": "uploading_vaultdata",
+                    "percent": 92.0,
+                    "spatialPercent": 100.0,
+                })
+                _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=92.0, sub_step=3)
 
-            checker.record_uploaded(vd_rel_path, live_opts, size=len(json_bytes), already_prefixed=True)
+                active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
+                creds = eff_target.get("credentials") or {}
+                upload_ref = {**target_folder_obj, "relative_path": vd_rel_path}
 
-            hl_uploaded_name = ""
-            if auto_cut:
-                hl_segs = [s for s in (tag_data.get("segments") or []) if float(s.get("score") or 0.0) >= min_score]
-                if hl_segs:
-                    bf_entry.update({"stage": f"Đang cắt {len(hl_segs)} đoạn highlight...", "percent": 95.0})
-                    _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=95.0, sub_step=3)
-                    hl_name = f"{Path(vid_name).stem}_highlights.mp4"
-                    hl_out = item_tmp / hl_name
-                    job.log(f"[{idx}/{total_candidates}] AUTO-CUT {vid_name} | {len(hl_segs)} đoạn hay (>= {min_score})")
-                    await asyncio.to_thread(
-                        cut_highlights_ffmpeg_sync,
-                        str(dl_path),
-                        hl_segs,
-                        str(hl_out),
-                        padding_ms=800,
-                        fast_copy=cut_fast_copy,
-                    )
-                    hl_rel = f"{rel_sub_dir}/{hl_name}".lstrip("/")
-                    await active_dst.upload_file(creds, hl_out, {**target_folder_obj, "relative_path": hl_rel}, job)
-                    hl_uploaded_name = hl_rel
+                vd_dir_key = f"{scope_key}:{rel_sub_dir}/VAULTDATA"
+                if vd_dir_key not in vd_dir_ready:
+                    dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
+                    async with dir_lock:
+                        if vd_dir_key not in vd_dir_ready:
+                            await active_dst.upload_file(creds, out_json_path, upload_ref, job)
+                            vd_dir_ready.add(vd_dir_key)
+                else:
+                    await active_dst.upload_file(creds, out_json_path, upload_ref, job)
 
-            job.files_uploaded += 1
-            tagged_count += 1
-            done_count += 1
-            seg_count = len(tag_data.get("segments") or [])
-            hl_count = int(tag_data.get("highlightCount") or 0)
-            total_segments_sum += seg_count
-            total_highlights_sum += hl_count
-            total_json_bytes += len(json_bytes)
+                checker.record_uploaded(vd_rel_path, live_opts, size=len(json_bytes), already_prefixed=True)
 
-            out_display = f"VAULTDATA/{comp_name}" + (f" + {hl_uploaded_name}" if hl_uploaded_name else "")
-            job.optimized_files.append({
-                "name": vid_name,
-                "source_name": vid_name,
-                "output_name": out_display,
-                "original_size": orig_sz,
-                "optimized_size": len(json_bytes),
-                "mode": "autotag",
-                "segments": seg_count,
-                "highlights": hl_count,
-                "infer_ms": infer_ms,
-                "status": "VAULTDATA",
-            })
-            bf_entry.update({
-                "status": "done",
-                "activePhase": "done",
-                "subStage": "completed",
-                "stage": f"{seg_count} phân đoạn ({hl_count} hay)",
-                "outputName": out_display,
-                "outputSizeBytes": len(json_bytes),
-                "segments": seg_count,
-                "highlights": hl_count,
-                "inferMs": round(infer_ms),
-                "spatialPercent": 100.0,
-                "percent": 100.0,
-            })
-            _finish_items(job, source, [item])
-            job.log(
-                f"[{done_count}/{total_candidates}] DONE  {vid_name} | {seg_count} phân đoạn ({hl_count} hay >= {min_score}) | "
-                f"{infer_ms / 1000.0:.1f}s"
-            )
-            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=3)
+                hl_uploaded_name = ""
+                if auto_cut:
+                    hl_segs = [s for s in (tag_data.get("segments") or []) if float(s.get("score") or 0.0) >= min_score]
+                    if hl_segs:
+                        bf_entry.update({"stage": f"Đang cắt {len(hl_segs)} đoạn highlight...", "percent": 95.0})
+                        _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=95.0, sub_step=3)
+                        hl_name = f"{Path(vid_name).stem}_highlights.mp4"
+                        hl_out = item_tmp / hl_name
+                        job.log(f"[{idx}/{total_candidates}] AUTO-CUT {vid_name} | {len(hl_segs)} đoạn hay (>= {min_score})")
+                        await asyncio.to_thread(
+                            cut_highlights_ffmpeg_sync,
+                            str(dl_path),
+                            hl_segs,
+                            str(hl_out),
+                            padding_ms=800,
+                            fast_copy=cut_fast_copy,
+                        )
+                        hl_rel = f"{rel_sub_dir}/{hl_name}".lstrip("/")
+                        await active_dst.upload_file(creds, hl_out, {**target_folder_obj, "relative_path": hl_rel}, job)
+                        hl_uploaded_name = hl_rel
 
-        except JobCancelled:
-            raise
-        except ProviderFailure as exc:
-            if is_skippable_download_failure(exc):
+                job.files_uploaded += 1
+                tagged_count += 1
+                done_count += 1
+                seg_count = len(tag_data.get("segments") or [])
+                hl_count = int(tag_data.get("highlightCount") or 0)
+                total_segments_sum += seg_count
+                total_highlights_sum += hl_count
+                total_json_bytes += len(json_bytes)
+
+                out_display = f"VAULTDATA/{comp_name}" + (f" + {hl_uploaded_name}" if hl_uploaded_name else "")
+                job.optimized_files.append({
+                    "name": vid_name,
+                    "source_name": vid_name,
+                    "output_name": out_display,
+                    "original_size": orig_sz,
+                    "optimized_size": len(json_bytes),
+                    "mode": "autotag",
+                    "segments": seg_count,
+                    "highlights": hl_count,
+                    "infer_ms": infer_ms,
+                    "status": "VAULTDATA",
+                })
+                bf_entry.update({
+                    "status": "done",
+                    "activePhase": "done",
+                    "subStage": "completed",
+                    "stage": f"{seg_count} phân đoạn ({hl_count} hay)",
+                    "outputName": out_display,
+                    "outputSizeBytes": len(json_bytes),
+                    "segments": seg_count,
+                    "highlights": hl_count,
+                    "inferMs": round(infer_ms),
+                    "spatialPercent": 100.0,
+                    "percent": 100.0,
+                })
+                _finish_items(job, source, [item])
+                st_info = tag_data.get("stats") or {}
+                reused_n = int(st_info.get("reusedFrames") or 0)
+                reuse_note = f" (tái sử dụng {reused_n} frame tĩnh)" if reused_n > 0 else ""
+                job.log(
+                    f"[{done_count}/{total_candidates}] DONE  {vid_name} | {seg_count} phân đoạn ({hl_count} hay >= {min_score}) | "
+                    f"{infer_ms / 1000.0:.1f}s{reuse_note}"
+                )
+                _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=3)
+
+            except JobCancelled:
+                raise
+            except ProviderFailure as exc:
+                if is_skippable_download_failure(exc):
+                    job.files_failed += 1
+                    job.files_skipped += 1
+                    done_count += 1
+                    bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": f"{exc.code}: {exc.message}", "percent": 100.0})
+                    _mark_item_skipped(job, source, item, f"{exc.code}: {exc.message}")
+                else:
+                    raise
+            except Exception as exc:
                 job.files_failed += 1
                 job.files_skipped += 1
                 done_count += 1
-                bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": f"{exc.code}: {exc.message}", "percent": 100.0})
-                _mark_item_skipped(job, source, item, f"{exc.code}: {exc.message}")
-            else:
-                raise
-        except Exception as exc:
-            job.files_failed += 1
-            job.files_skipped += 1
-            done_count += 1
-            bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": str(exc), "percent": 100.0})
-            job.log(f"[{idx}/{total_candidates}] [ERROR] {vid_name} | {exc}")
-            _mark_item_skipped(job, source, item, str(exc), log_skip=False)
-        finally:
-            shutil.rmtree(item_tmp, ignore_errors=True)
+                bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": str(exc), "percent": 100.0})
+                job.log(f"[{idx}/{total_candidates}] [ERROR] {vid_name} | {exc}")
+                _mark_item_skipped(job, source, item, str(exc), log_skip=False)
+            finally:
+                shutil.rmtree(item_tmp, ignore_errors=True)
+    finally:
+        if not dl_task.done():
+            dl_task.cancel()
+        try:
+            await dl_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        while not ready_q.empty():
+            leftover = ready_q.get_nowait()
+            if isinstance(leftover, dict) and isinstance(leftover.get("item_tmp"), Path):
+                shutil.rmtree(leftover["item_tmp"], ignore_errors=True)
 
     if expanded_folders:
         _finish_items(job, source, expanded_folders)
