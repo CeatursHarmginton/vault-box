@@ -31,7 +31,7 @@ logger = logging.getLogger("vaultbox.colab.ai_autotag")
 router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[Depends(require_token)])
 
 AUTOTAG_COMPANION_SLOT = "autotag.json"
-AUTOTAG_PIPELINE_VERSION = "cpu_fast_v2"
+AUTOTAG_PIPELINE_VERSION = "cpu_fast_v3"
 
 AUTOTAG_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {"sample_fps": 0.5, "nudenet_model": "320n", "use_clip": False, "max_edge": 320, "delta_thresh": 1.6, "max_reuse_ms": 4000},
@@ -43,14 +43,17 @@ _NUDENET_640M_URL = "https://github.com/notAI-tech/NudeNet/releases/download/v3.
 _MOBILECLIP_REPO = "felixhrdyn/mobileclip2-s0-onnx"
 
 _CONTEXT_TAG_PROMPTS: list[tuple[str, str]] = [
-    ("POV", "first person point of view intimate camera angle"),
+    ("Sex/Action", "two adults having explicit sexual intercourse close up"),
     ("Oral", "person performing oral intimacy close up"),
+    ("Solo/Toy", "naked person masturbating or using adult toy on camera"),
+    ("Striptease", "person undressing topless or posing nude teasing camera"),
+    ("POV", "first person point of view intimate camera angle"),
     ("Bedroom", "couple in a bedroom on a bed indoors"),
     ("Sofa", "couple on a living room couch or sofa indoors"),
     ("Bathroom", "person in a bathroom or shower"),
-    ("Outdoor", "people outdoors in nature, park, balcony or street"),
     ("Couple", "two adults together intimately"),
     ("Solo", "single person posing alone on camera"),
+    ("Chatting/Idle", "clothed person sitting talking to webcam or empty room"),
 ]
 
 _INSTALL_LOCK = threading.Lock()
@@ -271,12 +274,12 @@ def _get_mobileclip_sessions() -> dict[str, Any] | None:
             return None
 
 
-def _classify_context_tags_clip(rgb_frames: list[np.ndarray]) -> list[str]:
+def _analyze_clip_context_and_boost(rgb_frames: list[np.ndarray]) -> tuple[list[str], float]:
     if not rgb_frames:
-        return []
+        return [], 0.0
     clip = _get_mobileclip_sessions()
     if not clip:
-        return []
+        return [], 0.0
     img_size = int(clip["img_size"])
     vis_sess = clip["vis_sess"]
     vis_in = clip["vis_in_name"]
@@ -300,17 +303,38 @@ def _classify_context_tags_clip(rgb_frames: list[np.ndarray]) -> list[str]:
     mean_emb = np.mean(np.stack(embs, axis=0), axis=0)
     mean_emb = mean_emb / np.maximum(np.linalg.norm(mean_emb), 1e-8)
     sims = mean_emb @ txt_emb.T  # cosine similarities
-    # Softmax with temperature ~20 for clear relative separation
     logits = (sims - np.max(sims)) * 22.0
     probs = np.exp(logits)
     probs = probs / np.maximum(np.sum(probs), 1e-8)
 
+    prob_map = dict(zip(tag_names, probs.tolist()))
+    intense_prob = float(prob_map.get("Sex/Action", 0.0) + prob_map.get("Oral", 0.0) + prob_map.get("Solo/Toy", 0.0))
+    idle_prob = float(prob_map.get("Chatting/Idle", 0.0))
+    tease_prob = float(prob_map.get("Striptease", 0.0))
+
+    score_delta = 0.0
+    if intense_prob >= 0.42:
+        score_delta = 1.25
+    elif idle_prob >= 0.36 and intense_prob < 0.16:
+        score_delta = -1.35
+    elif tease_prob >= 0.32:
+        score_delta = 0.35
+
     ranked = sorted(zip(tag_names, probs.tolist(), sims.tolist()), key=lambda x: x[1], reverse=True)
     picked: list[str] = []
-    for name, prob, raw_sim in ranked[:3]:
-        if prob >= 0.22 or raw_sim >= 0.26:
+    for name, prob, raw_sim in ranked[:4]:
+        if name == "Chatting/Idle":
+            continue
+        if prob >= 0.18 or raw_sim >= 0.25:
             picked.append(name)
-    return picked
+        if len(picked) >= 3:
+            break
+    return picked, score_delta
+
+
+def _classify_context_tags_clip(rgb_frames: list[np.ndarray]) -> list[str]:
+    tags, _ = _analyze_clip_context_and_boost(rgb_frames)
+    return tags
 
 
 def _probe_video_meta(video_path: str) -> dict[str, Any]:
@@ -548,18 +572,18 @@ def _apply_audio_to_record(rec: dict[str, Any], aux: dict[str, Any], audio_energ
     base_visual = float(aux["base_visual"])
 
     audio_e = float(audio_energy)
-    audio_pts = audio_e * 1.45 if (high_sum > 0 or mid_sum > 0.6) else audio_e * 0.5
+    audio_pts = audio_e * 1.55 if (high_sum > 0 or mid_sum > 0.6) else audio_e * 0.45
     score = round(float(np.clip(base_visual + audio_pts, 0.0, 10.0)), 2)
 
     if brightness < 0.06 or (lap_var < 16.0 and high_sum == 0 and mid_sum == 0):
         category = "static_outro"
-    elif high_sum >= 2.2 and (motion_score >= 0.42 or audio_e >= 0.55) and score >= 7.8:
+    elif (high_sum >= 2.1 and (motion_score >= 0.36 or audio_e >= 0.50) and score >= 7.5) or score >= 8.2:
         category = "action_climax"
-    elif high_sum >= 1.2:
+    elif (high_sum >= 1.35 and score >= 5.6) or (mid_sum >= 1.6 and motion_score >= 0.40 and score >= 5.8):
         category = "action_main"
-    elif mid_sum >= 1.1:
+    elif (high_sum >= 0.7 or mid_sum >= 1.0) and score >= 4.0:
         category = "foreplay"
-    elif soft_sum >= 0.6 or mid_sum > 0.3:
+    elif soft_sum >= 0.55 or mid_sum >= 0.35 or high_sum > 0:
         category = "tease_soft"
     else:
         category = "talk_intro"
@@ -612,15 +636,20 @@ def _compute_frame_visual_record(
         bw = max(0.0, float(box[2])) if len(box) >= 4 else 0.0
         bh = max(0.0, float(box[3])) if len(box) >= 4 else 0.0
         area_ratio = (bw * bh) / frame_area
-        area_boost = 1.0 + min(0.65, area_ratio * 2.5)
+        area_boost = 1.0 + min(0.75, area_ratio * 2.6)
 
         if cls in ("FACE_FEMALE", "FACE_MALE"):
             has_face = True
         if cls in _EXPLICIT_HIGH_LABELS:
+            # Guard against low-confidence skin-fold false positives on real cams
+            if conf < 0.36:
+                continue
             high_sum += _EXPLICIT_HIGH_LABELS[cls] * conf * area_boost
             max_explicit_area = max(max_explicit_area, area_ratio)
             raw_labels.append(cls)
         elif cls in _EXPLICIT_MID_LABELS:
+            if conf < 0.30:
+                continue
             mid_sum += _EXPLICIT_MID_LABELS[cls] * conf * area_boost
             max_explicit_area = max(max_explicit_area, area_ratio * 0.7)
             raw_labels.append(cls)
@@ -636,8 +665,9 @@ def _compute_frame_visual_record(
     if max_explicit_area >= 0.14:
         friendly_tags.add("Closeup")
 
-    visual_explicit = min(5.6, high_sum * 0.95 + min(2.4, mid_sum * 0.85) + min(1.0, soft_sum * 0.5))
-    motion_pts = motion_score * 2.4 if (high_sum > 0 or mid_sum > 0.6) else motion_score * 0.75
+    combo_bonus = 0.65 if (high_sum > 0 and mid_sum >= 0.8) else 0.0
+    visual_explicit = min(5.9, high_sum * 0.98 + min(2.4, mid_sum * 0.85) + min(1.0, soft_sum * 0.5) + combo_bonus)
+    motion_pts = motion_score * 2.5 if (high_sum > 0 or mid_sum > 0.6) else motion_score * 0.75
     face_pts = 0.55 if (has_face and (high_sum > 0 or mid_sum > 0.5)) else 0.0
     base_visual = visual_explicit + motion_pts + face_pts - blur_penalty - dark_penalty
 
@@ -808,8 +838,9 @@ def _merge_frames_to_segments(
         peak_rel_idx = max(range(len(items)), key=lambda k: items[k]["score"])
         peak_time_ms = int(items[peak_rel_idx]["timeMs"])
 
-        # Optional 1-2 representative frame MobileCLIP contextual tagging
-        if use_clip and grp["category"] not in ("talk_intro", "static_outro"):
+        seg_cat = grp["category"]
+        # Active MobileCLIP semantic calibration + context tagging (even catches occluded action or clothed false positives)
+        if use_clip and seg_cat != "static_outro" and (avg_score >= 1.5 or peak_score >= 3.2):
             rep_rgbs = []
             mid_item = items[len(items) // 2]
             peak_item = items[peak_rel_idx]
@@ -817,16 +848,25 @@ def _merge_frames_to_segments(
                 rep_rgbs.append(mid_item["rgbRef"])
             if peak_item is not mid_item and peak_item.get("rgbRef") is not None:
                 rep_rgbs.append(peak_item["rgbRef"])
-            ctx_tags = _classify_context_tags_clip(rep_rgbs)
+            ctx_tags, score_delta = _analyze_clip_context_and_boost(rep_rgbs)
             for ct in ctx_tags:
                 if ct not in top_tags:
                     top_tags.append(ct)
+            if score_delta != 0.0:
+                avg_score = round(float(np.clip(avg_score + score_delta, 0.0, 10.0)), 1)
+                peak_score = round(float(np.clip(peak_score + score_delta, 0.0, 10.0)), 1)
+                if score_delta > 0.5 and avg_score >= 7.6:
+                    seg_cat = "action_climax"
+                elif score_delta > 0.5 and avg_score >= 5.6 and seg_cat in ("talk_intro", "tease_soft", "foreplay"):
+                    seg_cat = "action_main"
+                elif score_delta < -0.5 and avg_score < 3.6:
+                    seg_cat = "talk_intro"
 
         out_segments.append({
             "id": f"seg_{idx + 1:03d}",
             "startMs": start_ms,
             "endMs": end_ms,
-            "category": grp["category"],
+            "category": seg_cat,
             "tags": top_tags[:7],
             "rawLabels": top_raw,
             "score": avg_score,
@@ -837,6 +877,40 @@ def _merge_frames_to_segments(
         })
 
     return out_segments
+
+
+def _build_heatmap_curve(
+    frame_records: list[dict[str, Any]],
+    duration_ms: int,
+    target_points: int = 120,
+) -> list[float]:
+    if not frame_records:
+        return []
+    total_ms = max(duration_ms, int(frame_records[-1].get("timeMs") or 0) + 1000, 1)
+    n_pts = max(16, min(target_points, max(16, len(frame_records))))
+    buckets: list[list[float]] = [[] for _ in range(n_pts)]
+    for rec in frame_records:
+        t = max(0, int(rec.get("timeMs") or 0))
+        b = min(n_pts - 1, int((t / total_ms) * n_pts))
+        buckets[b].append(float(rec.get("score") or 0.0))
+
+    raw_vals: list[float] = []
+    last_val = 0.0
+    for b in buckets:
+        if b:
+            val = 0.55 * (sum(b) / len(b)) + 0.45 * max(b)
+            last_val = val
+            raw_vals.append(val)
+        else:
+            raw_vals.append(last_val)
+
+    # 3-point light smoothing for clean YouTube-like wave
+    smooth: list[float] = []
+    for i in range(len(raw_vals)):
+        lo = max(0, i - 1)
+        hi = min(len(raw_vals), i + 2)
+        smooth.append(round(sum(raw_vals[lo:hi]) / (hi - lo), 2))
+    return smooth
 
 
 def analyze_video_autotag_sync(
@@ -965,6 +1039,7 @@ def analyze_video_autotag_sync(
 
     highlight_count = sum(1 for s in segments if float(s.get("score") or 0.0) >= float(min_highlight_score))
     elapsed_total = round(time.time() - t_start, 2)
+    heatmap_curve = _build_heatmap_curve(frame_records, duration_ms, target_points=120)
     return {
         "version": 1,
         "pipeline": AUTOTAG_PIPELINE_VERSION,
@@ -979,6 +1054,7 @@ def analyze_video_autotag_sync(
         },
         "minHighlightScore": float(min_highlight_score),
         "highlightCount": highlight_count,
+        "curve": heatmap_curve,
         "segments": segments,
     }
 
