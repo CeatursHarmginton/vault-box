@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import posixpath
 import shutil
 import time
-from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any
 
 from ..ai_autotag import (
     AUTOTAG_COMPANION_SLOT,
@@ -17,7 +15,7 @@ from ..ai_autotag import (
     get_autotag_status,
 )
 from ..providers import PROVIDERS
-from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name, sleep_cancellable
+from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name
 from ..utils.media_converter import is_file_filter_enabled, should_download_file_item
 from .progress import JobCancelled, JobState
 
@@ -43,7 +41,7 @@ async def run_autotag_batch_job(
     dst: Any,
 ) -> None:
     """
-    Batch CPU Auto-Tag pipeline for Optimize Pool 'autotag':
+    Batch CPU Auto-Tag pipeline for Optimize Pool 'autotag' with full live telemetry:
       Stage 0: Expand folders & skip non-video / already-tagged items
       Stage 1: Download video -> run CPU Auto-Tag (NudeNet + Motion + Audio + optional MobileCLIP2)
       Stage 2: Upload `<name>__autotag.json` into VAULTDATA (and optional `_highlights.mp4` if auto-cut enabled)
@@ -58,7 +56,6 @@ async def run_autotag_batch_job(
         _item_upload_target,
         _live_options,
         _mark_item_skipped,
-        _queue_item_key,
         _record_optimized_skip,
     )
 
@@ -75,6 +72,29 @@ async def run_autotag_batch_job(
     work_root = dirs["work"] / "autotag"
     work_root.mkdir(parents=True, exist_ok=True)
 
+    batch_files_state: list[dict[str, Any]] = []
+    infer_times_ms: list[float] = []
+    tagged_count = 0
+    done_count = 0
+    total_segments_sum = 0
+    total_highlights_sum = 0
+    total_json_bytes = 0
+    hw_cores = 2
+
+    def _snapshot_files() -> list[dict[str, Any]]:
+        if len(batch_files_state) <= 160:
+            return [dict(bf) for bf in batch_files_state]
+        active = [dict(bf) for bf in batch_files_state if bf.get("status") == "active"]
+        pending = [dict(bf) for bf in batch_files_state if bf.get("status") == "pending"][:60]
+        finished = [dict(bf) for bf in batch_files_state if bf.get("status") in {"done", "skipped"}]
+        keep_done = max(20, 160 - len(active) - len(pending))
+        merged = finished[-keep_done:] + active + pending
+        merged.sort(key=lambda x: int(x.get("index") or 0))
+        return merged
+
+    def _pick_active_entry() -> dict[str, Any] | None:
+        return next((bf for bf in batch_files_state if str(bf.get("status") or "") == "active"), None)
+
     def _emit_telemetry(
         phase: str,
         *,
@@ -83,37 +103,88 @@ async def run_autotag_batch_job(
         current_file: str = "",
         file_pct: float = 0.0,
         overall_pct: float | None = None,
-        done_count: int = 0,
+        sub_step: int = 0,
+        stage_label: str = "",
     ) -> None:
         if not hasattr(job, "set_upscale_progress"):
             return
-        pct_val = overall_pct
-        if pct_val is None:
-            pct_val = (done_count / max(1, total_items)) * 100.0 if total_items > 0 else 0.0
+        avg_ms = round(sum(infer_times_ms) / len(infer_times_ms), 1) if infer_times_ms else 0.0
+        skipped_cnt = int(job.files_skipped)
+        finished = tagged_count + skipped_cnt
+        rem_items = max(0, total_items - finished)
+        elapsed = max(0.1, time.monotonic() - t_pipeline_start)
+        sec_per_item = (elapsed / tagged_count) if tagged_count >= 1 else (avg_ms / 1000.0 if avg_ms > 0 else 0.0)
+        batch_eta = round(rem_items * sec_per_item, 1) if (active and sec_per_item > 0 and rem_items > 0) else 0.0
+
+        primary = _pick_active_entry() if active else None
+        eff_file = current_file or (str(primary.get("name") or "") if primary else "")
+        eff_file_pct = float(primary.get("percent") or file_pct) if primary else float(file_pct)
+        eff_stage_lbl = stage_label or (str(primary.get("stage") or "") if primary else "")
+        eff_sub_stage = str(primary.get("subStage") or "") if primary else ""
+        eff_frames_done = int(primary.get("framesDone") or 0) if primary else 0
+        eff_frames_tot = int(primary.get("framesTotal") or 0) if primary else 0
+        eff_fps = float(primary.get("fps") or 0.0) if primary else 0.0
+        eff_file_eta = float(primary.get("etaSeconds") or 0.0) if primary else 0.0
+        eff_cur_idx = int(primary.get("index") or min(max(1, total_items), finished + 1)) if primary else min(max(1, total_items), finished + 1)
+
+        if overall_pct is not None:
+            eff_overall = float(overall_pct)
+        elif total_items > 0:
+            eff_overall = ((finished + (eff_file_pct / 100.0 if active else 0.0)) / total_items) * 100.0
+        else:
+            eff_overall = 0.0
+        eff_overall = round(min(100.0, max(0.0, eff_overall)), 1)
+
+        if isinstance(job.progress, dict):
+            job.progress["percent"] = eff_overall
+        else:
+            setattr(job.progress, "percent", eff_overall)
+
         job.set_upscale_progress(
             {
                 "active": active,
                 "taskMode": "autotag",
                 "phase": phase,
-                "currentFile": current_file,
-                "filePercent": round(float(file_pct), 1),
-                "overallPercent": round(min(100.0, max(0.0, float(pct_val))), 1),
+                "subStep": sub_step,
+                "subStage": eff_sub_stage,
+                "stageLabel": eff_stage_lbl,
+                "currentIndex": eff_cur_idx,
+                "currentFile": eff_file,
+                "mediaKind": "video",
+                "filePercent": round(eff_file_pct, 1),
+                "spatialPercent": round(eff_file_pct, 1),
+                "overallPercent": eff_overall,
                 "totalItems": total_items,
-                "completedItems": done_count,
+                "completedItems": tagged_count,
+                "skippedItems": skipped_cnt,
+                "framesDone": eff_frames_done,
+                "framesTotal": eff_frames_tot,
+                "fps": eff_fps,
+                "fileEtaSeconds": eff_file_eta,
+                "etaSeconds": eff_file_eta if eff_file_eta > 0 else batch_eta,
+                "avgInferMs": avg_ms,
+                "hasGpu": False,
+                "cpuCores": hw_cores,
                 "preset": preset,
                 "minScore": min_score,
+                "totalSegments": total_segments_sum,
+                "totalHighlights": total_highlights_sum,
+                "totalVbsplatBytes": total_json_bytes,
+                "files": _snapshot_files(),
             },
             merge=True,
         )
 
-    _emit_telemetry("installing_autotag", active=True, overall_pct=2.0)
+    _emit_telemetry("installing_autotag", active=True, overall_pct=2.0, sub_step=0, stage_label="Đang cài & nạp model ONNX CPU...")
     job.set(status="running", step="optimizing", current_file="")
     job.log(f"[Auto-Tag CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score})...")
     await asyncio.to_thread(ensure_autotag_installed, True, preset != "fast")
     st = get_autotag_status()
-    job.log(f"[Auto-Tag CPU] Sẵn sàng trên {st.get('cpuCores')} CPU cores.")
+    hw_cores = int(st.get("cpuCores") or 2)
+    job.log(f"[Auto-Tag CPU] Sẵn sàng trên {hw_cores} CPU cores.")
 
     # Stage 0: Expand folders and filter video candidates
+    _emit_telemetry("scanning_folders", active=True, overall_pct=3.0, sub_step=0, stage_label="Đang quét danh sách video...")
     raw_items = list(source.get("items") or [])
     candidates: list[dict[str, Any]] = []
     expanded_folders: list[dict[str, Any]] = []
@@ -179,20 +250,38 @@ async def run_autotag_batch_job(
     job.files_to_download = total_candidates
     job.files_to_upload = total_candidates
     if total_candidates == 0:
-        _emit_telemetry("completed", active=False, total_items=0, overall_pct=100.0)
+        _emit_telemetry("completed", active=False, total_items=0, overall_pct=100.0, sub_step=4)
         job.log("[Auto-Tag] Không có video hợp lệ nào để phân tích.")
         if expanded_folders:
             _finish_items(job, source, expanded_folders)
         return
 
+    for idx_pre, cand in enumerate(candidates, 1):
+        batch_files_state.append({
+            "index": idx_pre,
+            "name": _item_name(cand),
+            "mediaKind": "video",
+            "status": "pending",
+            "percent": 0.0,
+            "spatialPercent": 0.0,
+            "stage": "Đang chờ xử lý",
+            "subStage": "queued",
+            "framesDone": 0,
+            "framesTotal": 0,
+            "fps": 0.0,
+        })
+
+    _emit_telemetry("preparing", active=True, total_items=total_candidates, overall_pct=4.0, sub_step=1)
+
     checkers_by_scope: dict[str, _TargetFileChecker] = {}
     vd_dir_locks: dict[str, asyncio.Lock] = {}
     vd_dir_ready: set[str] = set()
-    done_count = 0
+    loop = asyncio.get_running_loop()
 
     for idx, item in enumerate(candidates, 1):
         job.check_cancelled()
         vid_name = safe_name(_item_name(item))
+        bf_entry = batch_files_state[idx - 1]
         item_tmp = work_root / f"item_{idx}_{int(time.time() * 1000)}"
         item_tmp.mkdir(parents=True, exist_ok=True)
 
@@ -227,14 +316,22 @@ async def run_autotag_batch_job(
                 if exists_already:
                     job.files_skipped += 1
                     done_count += 1
+                    bf_entry.update({"status": "skipped", "skipReason": "Đã có autotag.json trong VAULTDATA", "percent": 100.0})
                     _record_optimized_skip(job, item, "Skipped (Already Auto-Tagged)")
                     _finish_items(job, source, [item])
                     job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong VAULTDATA")
-                    _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, done_count=done_count)
+                    _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=1)
                     continue
 
+            bf_entry.update({
+                "status": "active",
+                "activePhase": "download",
+                "stage": "Đang tải video về Colab CPU...",
+                "subStage": "downloading_video",
+                "percent": 5.0,
+            })
             job.set(status="running", step="optimizing", current_file=vid_name)
-            _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=10.0, done_count=done_count)
+            _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=5.0, sub_step=1)
 
             item_prov = str(item.get("_source_provider") or source.get("provider") or "").lower()
             item_src = PROVIDERS.get(item_prov, src)
@@ -257,14 +354,44 @@ async def run_autotag_batch_job(
             orig_sz = dl_path.stat().st_size
             job.files_downloaded += 1
 
+            bf_entry.update({
+                "activePhase": "autotag",
+                "stage": f"Đang quét AI trên CPU ({preset})...",
+                "subStage": "analyzing_cpu",
+                "percent": 18.0,
+            })
+            _emit_telemetry("analyzing_cpu", total_items=total_candidates, current_file=vid_name, file_pct=18.0, sub_step=2)
+
+            last_emit_ts = {"t": 0.0}
+
+            def _apply_progress(ev: dict[str, Any]) -> None:
+                raw_pct = float(ev.get("percent") or 10.0)
+                mapped_pct = min(88.0, max(18.0, 18.0 + (raw_pct / 100.0) * 70.0))
+                f_done = int(ev.get("framesDone") or 0)
+                f_tot = int(ev.get("expectedFrames") or 0)
+                fps_v = float(ev.get("fps") or 0.0)
+                eta_v = round((f_tot - f_done) / fps_v, 1) if (f_tot > f_done and fps_v > 0.05) else 0.0
+                bf_entry.update({
+                    "percent": round(mapped_pct, 1),
+                    "spatialPercent": round(raw_pct, 1),
+                    "stage": str(ev.get("message") or bf_entry["stage"]),
+                    "subStage": str(ev.get("stage") or "analyzing_cpu"),
+                    "framesDone": f_done,
+                    "framesTotal": f_tot,
+                    "fps": fps_v,
+                    "etaSeconds": eta_v,
+                })
+                _emit_telemetry("analyzing_cpu", total_items=total_candidates, current_file=vid_name, file_pct=mapped_pct, sub_step=2)
+
             def _progress_cb(ev: dict[str, Any]) -> None:
-                _emit_telemetry(
-                    "analyzing_cpu",
-                    total_items=total_candidates,
-                    current_file=vid_name,
-                    file_pct=float(ev.get("percent") or 30.0),
-                    done_count=done_count,
-                )
+                now_m = time.monotonic()
+                if (now_m - last_emit_ts["t"]) < 0.35 and float(ev.get("percent") or 0) < 94.0:
+                    return
+                last_emit_ts["t"] = now_m
+                try:
+                    loop.call_soon_threadsafe(_apply_progress, dict(ev))
+                except RuntimeError:
+                    pass
 
             t0 = time.monotonic()
             tag_data = await asyncio.to_thread(
@@ -275,12 +402,21 @@ async def run_autotag_batch_job(
                 progress_cb=_progress_cb,
             )
             infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            infer_times_ms.append(infer_ms)
 
             json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             out_json_path = item_tmp / comp_name
             out_json_path.write_bytes(json_bytes)
 
-            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=92.0, done_count=done_count)
+            bf_entry.update({
+                "activePhase": "upload",
+                "stage": "Đang lưu autotag.json vào VAULTDATA...",
+                "subStage": "uploading_vaultdata",
+                "percent": 92.0,
+                "spatialPercent": 100.0,
+            })
+            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=92.0, sub_step=3)
+
             active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
             creds = eff_target.get("credentials") or {}
             upload_ref = {"id": target_root_id, "relative_path": vd_rel_path}
@@ -301,6 +437,8 @@ async def run_autotag_batch_job(
             if auto_cut:
                 hl_segs = [s for s in (tag_data.get("segments") or []) if float(s.get("score") or 0.0) >= min_score]
                 if hl_segs:
+                    bf_entry.update({"stage": f"Đang cắt {len(hl_segs)} đoạn highlight...", "percent": 95.0})
+                    _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=95.0, sub_step=3)
                     hl_name = f"{Path(vid_name).stem}_highlights.mp4"
                     hl_out = item_tmp / hl_name
                     job.log(f"[{idx}/{total_candidates}] AUTO-CUT {vid_name} | {len(hl_segs)} đoạn hay (>= {min_score})")
@@ -319,13 +457,19 @@ async def run_autotag_batch_job(
                     hl_uploaded_name = hl_rel
 
             job.files_uploaded += 1
+            tagged_count += 1
             done_count += 1
             seg_count = len(tag_data.get("segments") or [])
             hl_count = int(tag_data.get("highlightCount") or 0)
+            total_segments_sum += seg_count
+            total_highlights_sum += hl_count
+            total_json_bytes += len(json_bytes)
+
+            out_display = f"VAULTDATA/{comp_name}" + (f" + {hl_uploaded_name}" if hl_uploaded_name else "")
             job.optimized_files.append({
                 "name": vid_name,
                 "source_name": vid_name,
-                "output_name": f"VAULTDATA/{comp_name}" + (f" + {hl_uploaded_name}" if hl_uploaded_name else ""),
+                "output_name": out_display,
                 "original_size": orig_sz,
                 "optimized_size": len(json_bytes),
                 "mode": "autotag",
@@ -334,12 +478,25 @@ async def run_autotag_batch_job(
                 "infer_ms": infer_ms,
                 "status": "VAULTDATA",
             })
+            bf_entry.update({
+                "status": "done",
+                "activePhase": "done",
+                "subStage": "completed",
+                "stage": f"{seg_count} phân đoạn ({hl_count} hay)",
+                "outputName": out_display,
+                "outputSizeBytes": len(json_bytes),
+                "segments": seg_count,
+                "highlights": hl_count,
+                "inferMs": round(infer_ms),
+                "spatialPercent": 100.0,
+                "percent": 100.0,
+            })
             _finish_items(job, source, [item])
             job.log(
                 f"[{done_count}/{total_candidates}] DONE  {vid_name} | {seg_count} phân đoạn ({hl_count} hay >= {min_score}) | "
                 f"{infer_ms / 1000.0:.1f}s"
             )
-            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=100.0, done_count=done_count)
+            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=3)
 
         except JobCancelled:
             raise
@@ -348,6 +505,7 @@ async def run_autotag_batch_job(
                 job.files_failed += 1
                 job.files_skipped += 1
                 done_count += 1
+                bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": f"{exc.code}: {exc.message}", "percent": 100.0})
                 _mark_item_skipped(job, source, item, f"{exc.code}: {exc.message}")
             else:
                 raise
@@ -355,6 +513,7 @@ async def run_autotag_batch_job(
             job.files_failed += 1
             job.files_skipped += 1
             done_count += 1
+            bf_entry.update({"status": "skipped", "activePhase": "done", "skipReason": str(exc), "percent": 100.0})
             job.log(f"[{idx}/{total_candidates}] [ERROR] {vid_name} | {exc}")
             _mark_item_skipped(job, source, item, str(exc), log_skip=False)
         finally:
@@ -362,5 +521,5 @@ async def run_autotag_batch_job(
 
     if expanded_folders:
         _finish_items(job, source, expanded_folders)
-    _emit_telemetry("completed", active=False, total_items=total_candidates, overall_pct=100.0, done_count=done_count)
+    _emit_telemetry("completed", active=False, total_items=total_candidates, overall_pct=100.0, sub_step=4)
     job.log(f"[Auto-Tag CPU] Hoàn tất batch: {job.files_uploaded} video đã gắn thẻ (tổng {time.monotonic() - t_pipeline_start:.1f}s).")
