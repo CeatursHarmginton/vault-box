@@ -722,6 +722,22 @@ async def run_transfer(job: JobState) -> None:
             job.save_state()
         has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in items)
         has_mixed_source_scope = len({_item_scope(source, item) for item in items}) > 1
+        if str(options.get("optimize_mode") or "").strip().lower() == "autotag" or bool(options.get("autotag")):
+            from .autotag_pipeline import run_autotag_batch_job
+            await run_autotag_batch_job(job, dirs, source, target, options, src, dst)
+            job.log(
+                f"Done: Auto-Tag CPU completed for {job.files_uploaded}/{job.files_to_download} video(s) -> VAULTDATA "
+                f"(skipped {job.files_skipped} item(s))"
+            )
+            _log_skip_summary(job)
+            if job.failed_items and not job.completed_items and job.files_skipped == 0:
+                raise ProviderFailure(
+                    "AUTOTAG_FAILED",
+                    f"All {len(job.failed_items)} item(s) failed during Auto-Tag CPU analysis",
+                    {"failedItems": job.failed_items[:5]},
+                )
+            job.set(status="completed", step="completed")
+            return
         if str(options.get("optimize_mode") or "").strip().lower() == "spatial3d" or bool(options.get("spatial_3d")):
             from .spatial_3d_pipeline import run_spatial_3d_batch_job
             await run_spatial_3d_batch_job(job, dirs, source, target, options, src, dst)

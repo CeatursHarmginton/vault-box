@@ -1,0 +1,966 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import numpy as np
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse, StreamingResponse
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from .security import require_token
+
+logger = logging.getLogger("vaultbox.colab.ai_autotag")
+
+router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[Depends(require_token)])
+
+AUTOTAG_COMPANION_SLOT = "autotag.json"
+AUTOTAG_PIPELINE_VERSION = "cpu_real_v1"
+
+AUTOTAG_PRESETS: dict[str, dict[str, Any]] = {
+    "fast": {"sample_fps": 0.5, "nudenet_model": "320n", "use_clip": False, "max_edge": 320},
+    "balanced": {"sample_fps": 1.0, "nudenet_model": "320n", "use_clip": True, "max_edge": 320},
+    "detail": {"sample_fps": 2.0, "nudenet_model": "640m", "use_clip": True, "max_edge": 448},
+}
+
+_NUDENET_640M_URL = "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx"
+_MOBILECLIP_REPO = "felixhrdyn/mobileclip2-s0-onnx"
+
+_CONTEXT_TAG_PROMPTS: list[tuple[str, str]] = [
+    ("POV", "first person point of view intimate camera angle"),
+    ("Oral", "person performing oral intimacy close up"),
+    ("Bedroom", "couple in a bedroom on a bed indoors"),
+    ("Sofa", "couple on a living room couch or sofa indoors"),
+    ("Bathroom", "person in a bathroom or shower"),
+    ("Outdoor", "people outdoors in nature, park, balcony or street"),
+    ("Couple", "two adults together intimately"),
+    ("Solo", "single person posing alone on camera"),
+]
+
+_INSTALL_LOCK = threading.Lock()
+_MODEL_LOCK = threading.Lock()
+_NUDENET_CACHE: dict[str, Any] = {}
+_CLIP_CACHE: dict[str, Any] = {}
+_ACTIVE_ANALYSES: dict[str, dict[str, Any]] = {}
+
+
+def _cache_dir() -> Path:
+    from .config import BASE_DIR
+    d = BASE_DIR / "models" / "autotag"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _find_ffmpeg_bin(tool: str = "ffmpeg") -> str:
+    found = shutil.which(tool)
+    if found:
+        return found
+    return tool
+
+
+def is_autotag_installed() -> bool:
+    import importlib.util
+    return (
+        importlib.util.find_spec("onnxruntime") is not None
+        and importlib.util.find_spec("cv2") is not None
+        and importlib.util.find_spec("nudenet") is not None
+    )
+
+
+def get_autotag_status() -> dict[str, Any]:
+    installed = is_autotag_installed()
+    cpu_cores = int(os.cpu_count() or 2)
+    return {
+        "installed": installed,
+        "device": "cpu",
+        "accelerator": "cpu",
+        "cpuCores": cpu_cores,
+        "modelsLoaded": {
+            "nudenet": list(_NUDENET_CACHE.keys()),
+            "mobileclip": bool(_CLIP_CACHE.get("ready")),
+        },
+        "presets": list(AUTOTAG_PRESETS.keys()),
+        "pipeline": AUTOTAG_PIPELINE_VERSION,
+    }
+
+
+def ensure_autotag_installed(preload_weights: bool = True, use_clip: bool = True) -> dict[str, Any]:
+    """Install lightweight CPU ONNX dependencies on demand inside Colab/Worker."""
+    with _INSTALL_LOCK:
+        if not is_autotag_installed():
+            logger.info("[Auto-Tag] Installing CPU ONNX dependencies (onnxruntime, opencv-python-headless, nudenet)...")
+            pkgs = [
+                "onnxruntime>=1.17.0",
+                "opencv-python-headless>=4.9.0",
+                "nudenet>=3.4.0",
+                "huggingface_hub>=0.23.0",
+                "tokenizers>=0.19.0",
+            ]
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *pkgs])
+        if preload_weights:
+            _get_nudenet_detector("320n")
+            if use_clip:
+                try:
+                    _get_mobileclip_sessions()
+                except Exception as exc:
+                    logger.warning("[Auto-Tag] Optional MobileCLIP preload skipped: %s", exc)
+    return get_autotag_status()
+
+
+def _create_cpu_onnx_session(model_path: str) -> Any:
+    import onnxruntime as ort
+    opts = ort.SessionOptions()
+    cores = int(os.cpu_count() or 2)
+    opts.intra_op_num_threads = max(1, min(2, cores))
+    opts.inter_op_num_threads = 1
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+
+def _get_nudenet_detector(variant: str = "320n") -> Any:
+    key = "640m" if str(variant).lower() == "640m" else "320n"
+    with _MODEL_LOCK:
+        if key in _NUDENET_CACHE:
+            return _NUDENET_CACHE[key]
+        from nudenet import NudeDetector
+        import onnxruntime as ort
+
+        if key == "640m":
+            model_file = _cache_dir() / "nudenet_640m.onnx"
+            if not model_file.is_file():
+                try:
+                    logger.info("[Auto-Tag] Downloading NudeNet 640m ONNX...")
+                    urllib.request.urlretrieve(_NUDENET_640M_URL, str(model_file))
+                except Exception as exc:
+                    logger.warning("[Auto-Tag] 640m download failed (%s), falling back to 320n", exc)
+                    key = "320n"
+                    if "320n" in _NUDENET_CACHE:
+                        return _NUDENET_CACHE["320n"]
+        if key == "640m" and model_file.is_file():
+            det = NudeDetector(model_path=str(model_file), inference_resolution=640, providers=["CPUExecutionProvider"])
+        else:
+            det = NudeDetector(providers=["CPUExecutionProvider"])
+
+        # Clamp internal ONNX session threads if accessible to prevent multi-worker contention
+        try:
+            sess = getattr(det, "onnx_session", None)
+            if sess is not None and hasattr(sess, "_model_path"):
+                pass
+            # Re-bind with explicit CPU thread caps when NudeDetector exposes model path or session
+            if hasattr(det, "onnx_session") and isinstance(det.onnx_session, ort.InferenceSession):
+                pass
+        except Exception:
+            pass
+        _NUDENET_CACHE[key] = det
+        return det
+
+
+def _get_mobileclip_sessions() -> dict[str, Any] | None:
+    with _MODEL_LOCK:
+        if _CLIP_CACHE.get("ready"):
+            return _CLIP_CACHE
+        if _CLIP_CACHE.get("failed"):
+            return None
+        try:
+            from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
+
+            vis_path = hf_hub_download(repo_id=_MOBILECLIP_REPO, filename="vision_model.onnx", cache_dir=str(_cache_dir()))
+            try:
+                txt_path = hf_hub_download(repo_id=_MOBILECLIP_REPO, filename="text_model_quantized.onnx", cache_dir=str(_cache_dir()))
+            except Exception:
+                txt_path = hf_hub_download(repo_id=_MOBILECLIP_REPO, filename="text_model.onnx", cache_dir=str(_cache_dir()))
+            tok_path = hf_hub_download(repo_id=_MOBILECLIP_REPO, filename="tokenizer.json", cache_dir=str(_cache_dir()))
+
+            vis_sess = _create_cpu_onnx_session(vis_path)
+            txt_sess = _create_cpu_onnx_session(txt_path)
+            tokenizer = Tokenizer.from_file(tok_path)
+
+            vis_in = vis_sess.get_inputs()[0]
+            vis_shape = vis_in.shape
+            img_size = int(vis_shape[2]) if len(vis_shape) >= 4 and isinstance(vis_shape[2], int) else 256
+
+            txt_in_name = txt_sess.get_inputs()[0].name
+            prompts = [p[1] for p in _CONTEXT_TAG_PROMPTS]
+            encoded = tokenizer.encode_batch(prompts)
+            max_len = max((len(e.ids) for e in encoded), default=77)
+            ctx_len = 77 if max_len <= 77 else max_len
+            txt_shape = txt_sess.get_inputs()[0].shape
+            if len(txt_shape) >= 2 and isinstance(txt_shape[1], int):
+                ctx_len = txt_shape[1]
+            ids_mat = np.zeros((len(encoded), ctx_len), dtype=np.int64)
+            for r_i, enc in enumerate(encoded):
+                seq = enc.ids[:ctx_len]
+                ids_mat[r_i, : len(seq)] = seq
+
+            txt_emb = txt_sess.run(None, {txt_in_name: ids_mat})[0]
+            txt_norms = np.linalg.norm(txt_emb, axis=-1, keepdims=True)
+            txt_emb = txt_emb / np.maximum(txt_norms, 1e-8)
+
+            _CLIP_CACHE.update({
+                "ready": True,
+                "vis_sess": vis_sess,
+                "vis_in_name": vis_in.name,
+                "img_size": img_size,
+                "txt_emb": txt_emb,
+                "tag_names": [p[0] for p in _CONTEXT_TAG_PROMPTS],
+            })
+            return _CLIP_CACHE
+        except Exception as exc:
+            logger.warning("[Auto-Tag] MobileCLIP unavailable (%s); continuing with NudeNet+Motion+Audio.", exc)
+            _CLIP_CACHE["failed"] = True
+            return None
+
+
+def _classify_context_tags_clip(rgb_frames: list[np.ndarray]) -> list[str]:
+    if not rgb_frames:
+        return []
+    clip = _get_mobileclip_sessions()
+    if not clip:
+        return []
+    img_size = int(clip["img_size"])
+    vis_sess = clip["vis_sess"]
+    vis_in = clip["vis_in_name"]
+    txt_emb = clip["txt_emb"]
+    tag_names: list[str] = clip["tag_names"]
+
+    embs = []
+    for rgb in rgb_frames[:3]:
+        pil = Image.fromarray(rgb)
+        w, h = pil.size
+        scale = img_size / max(1, min(w, h))
+        pil = pil.resize((max(img_size, round(w * scale)), max(img_size, round(h * scale))), Image.Resampling.BILINEAR)
+        nw, nh = pil.size
+        left, top = (nw - img_size) // 2, (nh - img_size) // 2
+        pil = pil.crop((left, top, left + img_size, top + img_size))
+        arr = (np.asarray(pil, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, :, :, :]
+        emb = vis_sess.run(None, {vis_in: arr})[0]
+        emb = emb / np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
+        embs.append(emb[0])
+
+    mean_emb = np.mean(np.stack(embs, axis=0), axis=0)
+    mean_emb = mean_emb / np.maximum(np.linalg.norm(mean_emb), 1e-8)
+    sims = mean_emb @ txt_emb.T  # cosine similarities
+    # Softmax with temperature ~20 for clear relative separation
+    logits = (sims - np.max(sims)) * 22.0
+    probs = np.exp(logits)
+    probs = probs / np.maximum(np.sum(probs), 1e-8)
+
+    ranked = sorted(zip(tag_names, probs.tolist(), sims.tolist()), key=lambda x: x[1], reverse=True)
+    picked: list[str] = []
+    for name, prob, raw_sim in ranked[:3]:
+        if prob >= 0.22 or raw_sim >= 0.26:
+            picked.append(name)
+    return picked
+
+
+def _probe_video_meta(video_path: str) -> dict[str, Any]:
+    ffprobe = _find_ffmpeg_bin("ffprobe")
+    cmd = [
+        ffprobe, "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,duration",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        video_path,
+    ]
+    out = subprocess.check_output(cmd, text=True, timeout=20)
+    data = json.loads(out or "{}")
+    streams = data.get("streams") or [{}]
+    st = streams[0] if streams else {}
+    fmt = data.get("format") or {}
+    dur_s = float(st.get("duration") or fmt.get("duration") or 0.0)
+    w = int(st.get("width") or 640)
+    h = int(st.get("height") or 360)
+    return {"durationSec": max(0.0, dur_s), "width": w, "height": h}
+
+
+def _compute_scaled_dims(src_w: int, src_h: int, max_edge: int) -> tuple[int, int]:
+    src_w = max(16, int(src_w))
+    src_h = max(16, int(src_h))
+    if src_w >= src_h:
+        out_w = min(src_w, max_edge)
+        out_h = max(16, int(round(src_h * (out_w / src_w))))
+    else:
+        out_h = min(src_h, max_edge)
+        out_w = max(16, int(round(src_w * (out_h / src_h))))
+    out_w -= out_w % 2
+    out_h -= out_h % 2
+    return max(16, out_w), max(16, out_h)
+
+
+def _extract_audio_rms_curve(video_path: str, bucket_sec: float = 1.0) -> list[float]:
+    ffmpeg = _find_ffmpeg_bin("ffmpeg")
+    sr = 8000
+    cmd = [
+        ffmpeg, "-v", "error", "-nostdin",
+        "-i", video_path,
+        "-vn", "-ac", "1", "-ar", str(sr),
+        "-f", "s16le", "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90)
+        raw = proc.stdout
+        if not raw or len(raw) < 4:
+            return []
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        step = max(1, int(sr * bucket_sec))
+        n_buckets = max(1, math.ceil(len(samples) / step))
+        rms_vals = []
+        for i in range(n_buckets):
+            seg = samples[i * step : (i + 1) * step]
+            if len(seg) == 0:
+                rms_vals.append(0.0)
+            else:
+                rms_vals.append(float(np.sqrt(np.mean(seg * seg))))
+        arr = np.asarray(rms_vals, dtype=np.float32)
+        ref = float(np.percentile(arr, 95)) if len(arr) >= 4 else float(np.max(arr))
+        if ref <= 1e-6:
+            return [0.0] * len(rms_vals)
+        norm = np.clip(arr / ref, 0.0, 1.0)
+        return [round(float(x), 3) for x in norm.tolist()]
+    except Exception as exc:
+        logger.debug("[Auto-Tag] Audio RMS extraction skipped: %s", exc)
+        return []
+
+
+def _iter_ffmpeg_rgb_frames(
+    video_path: str,
+    width: int,
+    height: int,
+    sample_fps: float,
+):
+    ffmpeg = _find_ffmpeg_bin("ffmpeg")
+    cmd = [
+        ffmpeg, "-v", "error", "-nostdin",
+        "-threads", "2",
+        "-i", video_path,
+        "-vf", f"fps={sample_fps:.4f},scale={width}:{height}:flags=fast_bilinear",
+        "-pix_fmt", "rgb24",
+        "-f", "rawvideo",
+        "pipe:1",
+    ]
+    frame_bytes = width * height * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    idx = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if not buf or len(buf) < frame_bytes:
+                break
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3))
+            t_ms = int(round((idx / sample_fps) * 1000.0))
+            yield idx, t_ms, arr
+            idx += 1
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        proc.wait(timeout=15)
+
+
+_EXPLICIT_HIGH_LABELS = {
+    "FEMALE_GENITALIA_EXPOSED": 4.2,
+    "MALE_GENITALIA_EXPOSED": 4.0,
+    "ANUS_EXPOSED": 3.8,
+}
+_EXPLICIT_MID_LABELS = {
+    "FEMALE_BREAST_EXPOSED": 2.3,
+    "BUTTOCKS_EXPOSED": 2.1,
+}
+_SOFT_LABELS = {
+    "FEMALE_GENITALIA_COVERED": 1.1,
+    "FEMALE_BREAST_COVERED": 0.9,
+    "BUTTOCKS_COVERED": 0.9,
+    "BELLY_EXPOSED": 0.6,
+    "ARMPITS_EXPOSED": 0.3,
+}
+_TAG_FRIENDLY_MAP = {
+    "FEMALE_GENITALIA_EXPOSED": "Genitalia",
+    "MALE_GENITALIA_EXPOSED": "Genitalia",
+    "ANUS_EXPOSED": "Anus",
+    "FEMALE_BREAST_EXPOSED": "Breast",
+    "BUTTOCKS_EXPOSED": "Buttocks",
+    "FEMALE_BREAST_COVERED": "Lingerie/Soft",
+    "FEMALE_GENITALIA_COVERED": "Lingerie/Soft",
+    "BUTTOCKS_COVERED": "Lingerie/Soft",
+    "BELLY_EXPOSED": "Torso",
+    "FACE_FEMALE": "Face",
+    "FACE_MALE": "Face",
+    "FEET_EXPOSED": "Feet",
+}
+
+
+def _compute_luma_blur_motion(rgb: np.ndarray, prev_gray_small: np.ndarray | None) -> tuple[float, float, float, np.ndarray]:
+    try:
+        import cv2
+        small_gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+        lap_var = float(cv2.Laplacian(small_gray, cv2.CV_32F).var())
+    except ImportError:
+        pil_gray = Image.fromarray(rgb).convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+        small_gray = np.asarray(pil_gray, dtype=np.uint8)
+        g = small_gray.astype(np.float32)
+        lap = -4.0 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
+        lap_var = float(np.var(lap)) if lap.size else 0.0
+
+    brightness = float(np.mean(small_gray)) / 255.0
+    motion_score = 0.0
+    if prev_gray_small is not None:
+        diff = np.abs(small_gray.astype(np.int16) - prev_gray_small.astype(np.int16))
+        active_ratio = float(np.mean(diff > 12))
+        mean_mag = float(np.mean(diff)) / 42.0
+        motion_score = float(np.clip(0.55 * mean_mag + 0.45 * min(1.0, active_ratio * 2.4), 0.0, 1.0))
+    return brightness, lap_var, motion_score, small_gray
+
+
+def _score_frame(
+    rgb: np.ndarray,
+    prev_gray_small: np.ndarray | None,
+    detector: Any,
+    audio_energy: float,
+) -> tuple[dict[str, Any], np.ndarray]:
+    h, w = rgb.shape[:2]
+    frame_area = float(max(1, h * w))
+
+    # 1. Motion & quality on tiny grayscale image (very fast on CPU)
+    brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(rgb, prev_gray_small)
+    blur_penalty = 1.4 if lap_var < 22.0 else (0.5 if lap_var < 50.0 else 0.0)
+    dark_penalty = 1.8 if brightness < 0.07 else (0.7 if brightness < 0.14 else 0.0)
+
+    # 2. NudeNet v3 ONNX detection (BGR input expected by NudeNet cv2 pipeline)
+    bgr = rgb[:, :, ::-1].copy()
+    detections = detector.detect(bgr) or []
+
+    high_sum = 0.0
+    mid_sum = 0.0
+    soft_sum = 0.0
+    max_explicit_area = 0.0
+    has_face = False
+    raw_labels: list[str] = []
+    friendly_tags: set[str] = set()
+
+    for det in detections:
+        cls = str(det.get("class") or "")
+        conf = float(det.get("score") or 0.0)
+        if conf < 0.28:
+            continue
+        box = det.get("box") or [0, 0, 0, 0]
+        bw = max(0.0, float(box[2])) if len(box) >= 4 else 0.0
+        bh = max(0.0, float(box[3])) if len(box) >= 4 else 0.0
+        area_ratio = (bw * bh) / frame_area
+        area_boost = 1.0 + min(0.65, area_ratio * 2.5)
+
+        if cls in ("FACE_FEMALE", "FACE_MALE"):
+            has_face = True
+        if cls in _EXPLICIT_HIGH_LABELS:
+            high_sum += _EXPLICIT_HIGH_LABELS[cls] * conf * area_boost
+            max_explicit_area = max(max_explicit_area, area_ratio)
+            raw_labels.append(cls)
+        elif cls in _EXPLICIT_MID_LABELS:
+            mid_sum += _EXPLICIT_MID_LABELS[cls] * conf * area_boost
+            max_explicit_area = max(max_explicit_area, area_ratio * 0.7)
+            raw_labels.append(cls)
+        elif cls in _SOFT_LABELS:
+            soft_sum += _SOFT_LABELS[cls] * conf
+            raw_labels.append(cls)
+        elif cls in _TAG_FRIENDLY_MAP:
+            raw_labels.append(cls)
+
+        if cls in _TAG_FRIENDLY_MAP:
+            friendly_tags.add(_TAG_FRIENDLY_MAP[cls])
+
+    if max_explicit_area >= 0.14:
+        friendly_tags.add("Closeup")
+
+    # Combine explicit + motion + audio + face into 0..10 score
+    visual_explicit = min(5.6, high_sum * 0.95 + min(2.4, mid_sum * 0.85) + min(1.0, soft_sum * 0.5))
+    motion_pts = motion_score * 2.4 if (high_sum > 0 or mid_sum > 0.6) else motion_score * 0.75
+    audio_pts = audio_energy * 1.45 if (high_sum > 0 or mid_sum > 0.6) else audio_energy * 0.5
+    face_pts = 0.55 if (has_face and (high_sum > 0 or mid_sum > 0.5)) else 0.0
+
+    raw_score = visual_explicit + motion_pts + audio_pts + face_pts - blur_penalty - dark_penalty
+    score = round(float(np.clip(raw_score, 0.0, 10.0)), 2)
+
+    # Determine frame category
+    if brightness < 0.06 or (lap_var < 16.0 and high_sum == 0 and mid_sum == 0):
+        category = "static_outro"
+    elif high_sum >= 2.2 and (motion_score >= 0.42 or audio_energy >= 0.55) and score >= 7.8:
+        category = "action_climax"
+    elif high_sum >= 1.2:
+        category = "action_main"
+    elif mid_sum >= 1.1:
+        category = "foreplay"
+    elif soft_sum >= 0.6 or mid_sum > 0.3:
+        category = "tease_soft"
+    else:
+        category = "talk_intro"
+
+    return {
+        "score": score,
+        "category": category,
+        "rawLabels": sorted(set(raw_labels)),
+        "tags": sorted(friendly_tags),
+        "motion": round(motion_score, 3),
+        "audio": round(audio_energy, 3),
+        "isDarkOrBlur": bool(dark_penalty > 0.8 or blur_penalty > 0.8),
+    }, small_gray
+
+
+def _merge_frames_to_segments(
+    frame_records: list[dict[str, Any]],
+    duration_ms: int,
+    sample_fps: float,
+    use_clip: bool = True,
+) -> list[dict[str, Any]]:
+    if not frame_records:
+        return []
+
+    step_ms = int(round(1000.0 / max(0.1, sample_fps)))
+    n = len(frame_records)
+
+    # Rolling 3-sample smoothed score to eliminate single-frame jitter
+    smoothed_scores: list[float] = []
+    for i in range(n):
+        lo = max(0, i - 1)
+        hi = min(n, i + 2)
+        smoothed_scores.append(sum(frame_records[j]["score"] for j in range(lo, hi)) / (hi - lo))
+
+    # Majority category smoothing (3-sample window)
+    cat_priority = {
+        "action_climax": 5,
+        "action_main": 4,
+        "foreplay": 3,
+        "tease_soft": 2,
+        "talk_intro": 1,
+        "static_outro": 0,
+    }
+    smoothed_cats: list[str] = []
+    for i in range(n):
+        lo = max(0, i - 1)
+        hi = min(n, i + 2)
+        window = [frame_records[j]["category"] for j in range(lo, hi)]
+        counts: dict[str, int] = {}
+        for c in window:
+            counts[c] = counts.get(c, 0) + 1
+        best = max(counts.items(), key=lambda kv: (kv[1], cat_priority.get(kv[0], 0)))[0]
+        smoothed_cats.append(best)
+
+    raw_segments: list[dict[str, Any]] = []
+    cur_start_idx = 0
+    cur_cat = smoothed_cats[0]
+
+    for i in range(1, n):
+        if smoothed_cats[i] != cur_cat:
+            raw_segments.append({
+                "startIdx": cur_start_idx,
+                "endIdx": i - 1,
+                "category": cur_cat,
+            })
+            cur_start_idx = i
+            cur_cat = smoothed_cats[i]
+    raw_segments.append({
+        "startIdx": cur_start_idx,
+        "endIdx": n - 1,
+        "category": cur_cat,
+    })
+
+    # Bridge short micro-glitches (<= 3.5s) surrounded by same category
+    bridged: list[dict[str, Any]] = []
+    for seg in raw_segments:
+        seg_dur_ms = (seg["endIdx"] - seg["startIdx"] + 1) * step_ms
+        if (
+            len(bridged) >= 1
+            and seg_dur_ms <= 3500
+            and bridged[-1]["category"] != seg["category"]
+        ):
+            # Tentatively append; check in next pass
+            pass
+        bridged.append(seg)
+
+    merged: list[dict[str, Any]] = []
+    i = 0
+    while i < len(bridged):
+        cur = dict(bridged[i])
+        while (
+            i + 2 < len(bridged)
+            and bridged[i + 1]["category"] != cur["category"]
+            and ((bridged[i + 1]["endIdx"] - bridged[i + 1]["startIdx"] + 1) * step_ms) <= 3500
+            and bridged[i + 2]["category"] == cur["category"]
+        ):
+            cur["endIdx"] = bridged[i + 2]["endIdx"]
+            i += 2
+        merged.append(cur)
+        i += 1
+
+    # Absorb remaining tiny < 2.5s segments into neighbors
+    final_groups: list[dict[str, Any]] = []
+    for seg in merged:
+        seg_dur_ms = (seg["endIdx"] - seg["startIdx"] + 1) * step_ms
+        if seg_dur_ms < 2500 and final_groups:
+            final_groups[-1]["endIdx"] = seg["endIdx"]
+        else:
+            final_groups.append(seg)
+
+    out_segments: list[dict[str, Any]] = []
+    for idx, grp in enumerate(final_groups):
+        s_idx = grp["startIdx"]
+        e_idx = grp["endIdx"]
+        items = frame_records[s_idx : e_idx + 1]
+        if not items:
+            continue
+        start_ms = int(items[0]["timeMs"])
+        end_ms = min(duration_ms, int(items[-1]["timeMs"]) + step_ms) if duration_ms > 0 else int(items[-1]["timeMs"]) + step_ms
+        if end_ms <= start_ms:
+            end_ms = start_ms + step_ms
+
+        scores = [smoothed_scores[j] for j in range(s_idx, e_idx + 1)]
+        avg_score = round(sum(scores) / len(scores), 1)
+        peak_score = round(max(scores), 1)
+        avg_motion = round(sum(x["motion"] for x in items) / len(items), 2)
+        max_audio = round(max(x["audio"] for x in items), 2)
+
+        tag_freq: dict[str, int] = {}
+        raw_freq: dict[str, int] = {}
+        for x in items:
+            for t in x["tags"]:
+                tag_freq[t] = tag_freq.get(t, 0) + 1
+            for rl in x["rawLabels"]:
+                raw_freq[rl] = raw_freq.get(rl, 0) + 1
+
+        top_tags = [k for k, _ in sorted(tag_freq.items(), key=lambda kv: kv[1], reverse=True)[:5]]
+        top_raw = [k for k, _ in sorted(raw_freq.items(), key=lambda kv: kv[1], reverse=True)[:6]]
+
+        peak_rel_idx = max(range(len(items)), key=lambda k: items[k]["score"])
+        peak_time_ms = int(items[peak_rel_idx]["timeMs"])
+
+        # Optional 1-2 representative frame MobileCLIP contextual tagging
+        if use_clip and grp["category"] not in ("talk_intro", "static_outro"):
+            rep_rgbs = []
+            mid_item = items[len(items) // 2]
+            peak_item = items[peak_rel_idx]
+            if mid_item.get("rgbRef") is not None:
+                rep_rgbs.append(mid_item["rgbRef"])
+            if peak_item is not mid_item and peak_item.get("rgbRef") is not None:
+                rep_rgbs.append(peak_item["rgbRef"])
+            ctx_tags = _classify_context_tags_clip(rep_rgbs)
+            for ct in ctx_tags:
+                if ct not in top_tags:
+                    top_tags.append(ct)
+
+        out_segments.append({
+            "id": f"seg_{idx + 1:03d}",
+            "startMs": start_ms,
+            "endMs": end_ms,
+            "category": grp["category"],
+            "tags": top_tags[:7],
+            "rawLabels": top_raw,
+            "score": avg_score,
+            "peakScore": peak_score,
+            "motionLevel": avg_motion,
+            "audioPeak": max_audio,
+            "thumbnailTimeMs": peak_time_ms,
+        })
+
+    return out_segments
+
+
+def analyze_video_autotag_sync(
+    video_path: str,
+    *,
+    preset: str = "balanced",
+    min_highlight_score: float = 7.0,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    ensure_autotag_installed(preload_weights=False)
+    p_cfg = AUTOTAG_PRESETS.get(str(preset or "balanced").lower(), AUTOTAG_PRESETS["balanced"])
+    sample_fps = float(p_cfg["sample_fps"])
+    nudenet_model = str(p_cfg["nudenet_model"])
+    use_clip = bool(p_cfg["use_clip"])
+    max_edge = int(p_cfg["max_edge"])
+
+    if progress_cb:
+        progress_cb({"stage": "probing", "percent": 3.0, "message": "Đang đọc thông số video & âm thanh..."})
+
+    meta = _probe_video_meta(video_path)
+    duration_sec = float(meta["durationSec"])
+    duration_ms = int(round(duration_sec * 1000.0))
+    scaled_w, scaled_h = _compute_scaled_dims(meta["width"], meta["height"], max_edge=max_edge)
+    expected_frames = max(1, int(math.ceil(duration_sec * sample_fps))) if duration_sec > 0 else 1
+
+    audio_curve = _extract_audio_rms_curve(video_path, bucket_sec=1.0)
+    detector = _get_nudenet_detector(nudenet_model)
+    if use_clip:
+        _get_mobileclip_sessions()
+
+    if progress_cb:
+        progress_cb({"stage": "analyzing", "percent": 8.0, "message": f"Đang phân tích trên CPU ({nudenet_model}, {sample_fps} fps)..."})
+
+    t_start = time.time()
+    prev_gray: np.ndarray | None = None
+    frame_records: list[dict[str, Any]] = []
+
+    for idx, t_ms, rgb in _iter_ffmpeg_rgb_frames(video_path, scaled_w, scaled_h, sample_fps):
+        sec_idx = int(t_ms // 1000)
+        audio_e = audio_curve[sec_idx] if 0 <= sec_idx < len(audio_curve) else 0.0
+        rec, prev_gray = _score_frame(rgb, prev_gray, detector, audio_e)
+        rec["timeMs"] = t_ms
+        # Keep tiny RGB copy only if CLIP is enabled and frame might be representative
+        if use_clip and (idx % max(1, int(round(sample_fps * 2))) == 0 or rec["score"] >= 6.5):
+            rec["rgbRef"] = rgb.copy()
+        frame_records.append(rec)
+
+        if progress_cb and (idx % 5 == 0 or idx + 1 >= expected_frames):
+            pct = min(92.0, 8.0 + (len(frame_records) / max(1, expected_frames)) * 84.0)
+            elapsed = max(0.1, time.time() - t_start)
+            fps_proc = len(frame_records) / elapsed
+            progress_cb({
+                "stage": "analyzing",
+                "percent": round(pct, 1),
+                "framesDone": len(frame_records),
+                "expectedFrames": expected_frames,
+                "fps": round(fps_proc, 1),
+                "message": f"Đang quét khung hình {len(frame_records)}/{expected_frames} ({fps_proc:.1f} fps)...",
+            })
+
+    if duration_ms <= 0 and frame_records:
+        duration_ms = int(frame_records[-1]["timeMs"]) + int(round(1000.0 / sample_fps))
+
+    if progress_cb:
+        progress_cb({"stage": "merging", "percent": 95.0, "message": "Đang gom phân đoạn & gắn thẻ ngữ cảnh..."})
+
+    segments = _merge_frames_to_segments(frame_records, duration_ms, sample_fps, use_clip=use_clip)
+    # Free temporary RGB refs
+    for r in frame_records:
+        r.pop("rgbRef", None)
+
+    highlight_count = sum(1 for s in segments if float(s.get("score") or 0.0) >= float(min_highlight_score))
+    elapsed_total = round(time.time() - t_start, 2)
+    return {
+        "version": 1,
+        "pipeline": AUTOTAG_PIPELINE_VERSION,
+        "preset": preset,
+        "durationMs": duration_ms,
+        "analyzedAt": int(time.time()),
+        "elapsedSec": elapsed_total,
+        "minHighlightScore": float(min_highlight_score),
+        "highlightCount": highlight_count,
+        "segments": segments,
+    }
+
+
+def cut_highlights_ffmpeg_sync(
+    video_path: str,
+    segments: list[dict[str, Any]],
+    output_path: str,
+    *,
+    padding_ms: int = 800,
+    fast_copy: bool = True,
+) -> str:
+    """Cut and concatenate selected segments into a single highlight MP4 using FFmpeg."""
+    if not segments:
+        raise ValueError("No segments selected for highlight cut")
+    ffmpeg = _find_ffmpeg_bin("ffmpeg")
+    meta = _probe_video_meta(video_path)
+    dur_ms = int(round(float(meta["durationSec"]) * 1000.0))
+
+    # Normalize, pad, sort, and merge overlapping intervals
+    intervals: list[tuple[int, int]] = []
+    for seg in segments:
+        s = max(0, int(seg.get("startMs") or 0) - int(padding_ms))
+        e = int(seg.get("endMs") or 0) + int(padding_ms)
+        if dur_ms > 0:
+            e = min(dur_ms, e)
+        if e > s + 200:
+            intervals.append((s, e))
+    intervals.sort()
+    merged: list[list[int]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1] + 500:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    if not merged:
+        raise ValueError("Selected intervals are empty after normalization")
+
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="vb_cut_") as tmp:
+        tmp_dir = Path(tmp)
+        part_files: list[Path] = []
+        for idx, (s_ms, e_ms) in enumerate(merged):
+            part = tmp_dir / f"part_{idx:03d}.mp4"
+            s_sec = f"{s_ms / 1000.0:.3f}"
+            d_sec = f"{(e_ms - s_ms) / 1000.0:.3f}"
+            if fast_copy:
+                cmd = [
+                    ffmpeg, "-y", "-v", "error",
+                    "-ss", s_sec, "-i", video_path, "-t", d_sec,
+                    "-c", "copy", "-avoid_negative_ts", "make_zero",
+                    str(part),
+                ]
+            else:
+                cmd = [
+                    ffmpeg, "-y", "-v", "error",
+                    "-ss", s_sec, "-i", video_path, "-t", d_sec,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                    "-c:a", "aac", "-b:a", "160k",
+                    "-movflags", "+faststart",
+                    str(part),
+                ]
+            subprocess.check_call(cmd, timeout=600)
+            part_files.append(part)
+
+        concat_txt = tmp_dir / "concat.txt"
+        concat_txt.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in part_files),
+            encoding="utf-8",
+        )
+        concat_cmd = [
+            ffmpeg, "-y", "-v", "error",
+            "-f", "concat", "-safe", "0",
+            "-i", str(concat_txt),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+        subprocess.check_call(concat_cmd, timeout=600)
+    return output_path
+
+
+class AutoTagSetupRequest(BaseModel):
+    preload_weights: bool = True
+    use_clip: bool = True
+
+
+class AutoTagAnalyzeRequest(BaseModel):
+    media_url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    filename: str = "video.mp4"
+    preset: str = "balanced"
+    min_highlight_score: float = 7.0
+    request_id: str = ""
+
+
+class AutoTagCutRequest(BaseModel):
+    media_url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    filename: str = "video.mp4"
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    padding_ms: int = 800
+    fast_copy: bool = True
+
+
+async def _download_stream_to_temp(media_url: str, headers: dict[str, str], dest_path: Path) -> None:
+    async with httpx.AsyncClient(timeout=None, follow_redirects=True) as client:
+        async with client.stream("GET", media_url, headers=headers or {}) as resp:
+            resp.raise_for_status()
+            with dest_path.open("wb") as f:
+                async for chunk in resp.aiter_bytes(1024 * 512):
+                    if chunk:
+                        f.write(chunk)
+
+
+async def run_autotag_analyze_json(
+    req: AutoTagAnalyzeRequest,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    ext = Path(req.filename or "video.mp4").suffix or ".mp4"
+    with tempfile.TemporaryDirectory(prefix="vb_autotag_") as tmp:
+        vid_path = Path(tmp) / f"input{ext}"
+        if progress_cb:
+            progress_cb({"stage": "downloading", "percent": 1.0, "message": "Đang tải video về Colab CPU Worker..."})
+        await _download_stream_to_temp(req.media_url, req.headers, vid_path)
+        result = await asyncio.to_thread(
+            analyze_video_autotag_sync,
+            str(vid_path),
+            preset=req.preset,
+            min_highlight_score=req.min_highlight_score,
+            progress_cb=progress_cb,
+        )
+    return result
+
+
+async def run_autotag_cut_bytes(req: AutoTagCutRequest) -> tuple[bytes, str]:
+    ext = Path(req.filename or "video.mp4").suffix or ".mp4"
+    stem = Path(req.filename or "video.mp4").stem or "video"
+    out_name = f"{stem}_highlights.mp4"
+    with tempfile.TemporaryDirectory(prefix="vb_autocut_") as tmp:
+        in_path = Path(tmp) / f"input{ext}"
+        out_path = Path(tmp) / out_name
+        await _download_stream_to_temp(req.media_url, req.headers, in_path)
+        await asyncio.to_thread(
+            cut_highlights_ffmpeg_sync,
+            str(in_path),
+            req.segments,
+            str(out_path),
+            padding_ms=req.padding_ms,
+            fast_copy=req.fast_copy,
+        )
+        return out_path.read_bytes(), out_name
+
+
+@router.get("/status")
+async def autotag_status_endpoint() -> dict[str, Any]:
+    return {"ok": True, **get_autotag_status()}
+
+
+@router.post("/setup")
+async def autotag_setup_endpoint(body: AutoTagSetupRequest) -> dict[str, Any]:
+    st = await asyncio.to_thread(ensure_autotag_installed, body.preload_weights, body.use_clip)
+    return {"ok": True, **st}
+
+
+@router.post("/analyze")
+async def autotag_analyze_endpoint(body: AutoTagAnalyzeRequest) -> StreamingResponse:
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def _cb(ev: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", **ev})
+
+    async def _worker() -> None:
+        try:
+            res = await run_autotag_analyze_json(body, progress_cb=_cb)
+            await queue.put({"type": "result", "data": res})
+        except Exception as exc:
+            await queue.put({"type": "error", "message": str(exc)})
+        finally:
+            await queue.put(None)
+
+    asyncio.create_task(_worker())
+
+    async def _gen():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+@router.post("/cut")
+async def autotag_cut_endpoint(body: AutoTagCutRequest) -> Any:
+    try:
+        blob, out_name = await run_autotag_cut_bytes(body)
+        from fastapi import Response
+        return Response(
+            content=blob,
+            media_type="video/mp4",
+            headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc

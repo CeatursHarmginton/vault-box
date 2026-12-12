@@ -418,6 +418,11 @@ class JobState:
             ("preview_timestamps", "previewTimestamps"),
             ("preview_side_by_side", "previewSideBySide"),
             ("preview_pause_confirm", "previewPauseConfirm"),
+            ("autotag_preset", "autotagPreset"),
+            ("autotag_min_score", "autotagMinScore"),
+            ("autotag_skip_existing", "autotagSkipExisting"),
+            ("autotag_auto_cut", "autotagAutoCut"),
+            ("autotag_fast_copy", "autotagFastCopy"),
         )
         normalized = dict(new_options)
         for k1, k2 in alias_pairs:

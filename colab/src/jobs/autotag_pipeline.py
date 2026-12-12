@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import posixpath
+import shutil
+import time
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+
+from ..ai_autotag import (
+    AUTOTAG_COMPANION_SLOT,
+    analyze_video_autotag_sync,
+    cut_highlights_ffmpeg_sync,
+    ensure_autotag_installed,
+    get_autotag_status,
+)
+from ..providers import PROVIDERS
+from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name, sleep_cancellable
+from ..utils.media_converter import is_file_filter_enabled, should_download_file_item
+from .progress import JobCancelled, JobState
+
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".wmv"}
+
+
+def _is_vaultdata_rel(path_str: str) -> bool:
+    parts = [p.strip().upper() for p in str(path_str or "").replace("\\", "/").split("/") if p.strip()]
+    return "VAULTDATA" in parts
+
+
+def _is_supported_video(name: str) -> bool:
+    return Path(str(name or "")).suffix.lower() in VIDEO_EXTENSIONS
+
+
+async def run_autotag_batch_job(
+    job: JobState,
+    dirs: dict[str, Path],
+    source: dict[str, Any],
+    target: dict[str, Any],
+    options: dict[str, Any],
+    src: Any,
+    dst: Any,
+) -> None:
+    """
+    Batch CPU Auto-Tag pipeline for Optimize Pool 'autotag':
+      Stage 0: Expand folders & skip non-video / already-tagged items
+      Stage 1: Download video -> run CPU Auto-Tag (NudeNet + Motion + Audio + optional MobileCLIP2)
+      Stage 2: Upload `<name>__autotag.json` into VAULTDATA (and optional `_highlights.mp4` if auto-cut enabled)
+    """
+    from .transfer_job import (
+        _TargetFileChecker,
+        _ensure_item_parent_resolved,
+        _expand_folder_files,
+        _finish_items,
+        _is_item_already_completed,
+        _item_name,
+        _item_upload_target,
+        _live_options,
+        _mark_item_skipped,
+        _queue_item_key,
+        _record_optimized_skip,
+    )
+
+    live_opts = _live_options(job, options)
+    preset = str(live_opts.get("autotag_preset") or live_opts.get("autotagPreset") or "balanced").strip().lower()
+    if preset not in {"fast", "balanced", "detail"}:
+        preset = "balanced"
+    min_score = float(live_opts.get("autotag_min_score") or live_opts.get("autotagMinScore") or 7.0)
+    skip_existing = bool(live_opts.get("autotag_skip_existing", True)) and not bool(live_opts.get("force_reoptimize", False))
+    auto_cut = bool(live_opts.get("autotag_auto_cut") or live_opts.get("autotagAutoCut") or False)
+    cut_fast_copy = bool(live_opts.get("autotag_fast_copy", True))
+
+    t_pipeline_start = time.monotonic()
+    work_root = dirs["work"] / "autotag"
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    def _emit_telemetry(
+        phase: str,
+        *,
+        active: bool = True,
+        total_items: int = 0,
+        current_file: str = "",
+        file_pct: float = 0.0,
+        overall_pct: float | None = None,
+        done_count: int = 0,
+    ) -> None:
+        if not hasattr(job, "set_upscale_progress"):
+            return
+        pct_val = overall_pct
+        if pct_val is None:
+            pct_val = (done_count / max(1, total_items)) * 100.0 if total_items > 0 else 0.0
+        job.set_upscale_progress(
+            {
+                "active": active,
+                "taskMode": "autotag",
+                "phase": phase,
+                "currentFile": current_file,
+                "filePercent": round(float(file_pct), 1),
+                "overallPercent": round(min(100.0, max(0.0, float(pct_val))), 1),
+                "totalItems": total_items,
+                "completedItems": done_count,
+                "preset": preset,
+                "minScore": min_score,
+            },
+            merge=True,
+        )
+
+    _emit_telemetry("installing_autotag", active=True, overall_pct=2.0)
+    job.set(status="running", step="optimizing", current_file="")
+    job.log(f"[Auto-Tag CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score})...")
+    await asyncio.to_thread(ensure_autotag_installed, True, preset != "fast")
+    st = get_autotag_status()
+    job.log(f"[Auto-Tag CPU] Sẵn sàng trên {st.get('cpuCores')} CPU cores.")
+
+    # Stage 0: Expand folders and filter video candidates
+    raw_items = list(source.get("items") or [])
+    candidates: list[dict[str, Any]] = []
+    expanded_folders: list[dict[str, Any]] = []
+
+    for item in raw_items:
+        job.check_cancelled()
+        item_name_str = _item_name(item)
+        if _is_item_already_completed(job, source, item):
+            continue
+        is_dir = bool(item.get("is_folder") or item.get("type") == "folder")
+        if is_dir:
+            if _is_vaultdata_rel(item_name_str):
+                _finish_items(job, source, [item])
+                continue
+            f_prov = str(item.get("provider") or source.get("provider") or "").strip().lower()
+            f_src = PROVIDERS.get(f_prov, src)
+            f_creds = item.get("credentials") or source.get("credentials") or {}
+            children = await _expand_folder_files(f_src, f_creds, item, item_name_str, job)
+            kept = 0
+            for ch in children or []:
+                ch_rel = str(ch.get("_relative_path") or _item_name(ch))
+                ch_name = _item_name(ch)
+                if _is_vaultdata_rel(ch_rel) or ch_name.endswith(f"__{AUTOTAG_COMPANION_SLOT}"):
+                    continue
+                if is_file_filter_enabled(live_opts) and not should_download_file_item(ch, live_opts):
+                    job.files_skipped += 1
+                    continue
+                if not _is_supported_video(ch_name):
+                    job.files_skipped += 1
+                    continue
+                ch_enriched = dict(ch)
+                ch_enriched.setdefault("provider", f_prov)
+                ch_enriched.setdefault("credentials", f_creds)
+                f_acc = item.get("accountId") or item.get("account_id")
+                if f_acc:
+                    ch_enriched.setdefault("accountId", f_acc)
+                    ch_enriched.setdefault("account_id", f_acc)
+                if item.get("target_credentials"):
+                    ch_enriched.setdefault("target_credentials", item["target_credentials"])
+                if isinstance(item.get("relay"), dict) and item["relay"].get("used"):
+                    ch_enriched.setdefault("relay", dict(item["relay"]))
+                ch_enriched["_upscale_expanded_folder_name"] = item_name_str.strip("/")
+                candidates.append(ch_enriched)
+                kept += 1
+            expanded_folders.append(item)
+            if kept == 0:
+                _finish_items(job, source, [item])
+            continue
+
+        if is_file_filter_enabled(live_opts) and not should_download_file_item(item, live_opts):
+            job.files_skipped += 1
+            _record_optimized_skip(job, item, "Skipped (Excluded by filter)")
+            _finish_items(job, source, [item])
+            continue
+        if not _is_supported_video(item_name_str):
+            job.files_skipped += 1
+            _record_optimized_skip(job, item, "Skipped (Not a supported video)")
+            _finish_items(job, source, [item])
+            continue
+        candidates.append(item)
+
+    total_candidates = len(candidates)
+    job.files_to_download = total_candidates
+    job.files_to_upload = total_candidates
+    if total_candidates == 0:
+        _emit_telemetry("completed", active=False, total_items=0, overall_pct=100.0)
+        job.log("[Auto-Tag] Không có video hợp lệ nào để phân tích.")
+        if expanded_folders:
+            _finish_items(job, source, expanded_folders)
+        return
+
+    checkers_by_scope: dict[str, _TargetFileChecker] = {}
+    vd_dir_locks: dict[str, asyncio.Lock] = {}
+    vd_dir_ready: set[str] = set()
+    done_count = 0
+
+    for idx, item in enumerate(candidates, 1):
+        job.check_cancelled()
+        vid_name = safe_name(_item_name(item))
+        item_tmp = work_root / f"item_{idx}_{int(time.time() * 1000)}"
+        item_tmp.mkdir(parents=True, exist_ok=True)
+
+        try:
+            await _ensure_item_parent_resolved(job, source, target, live_opts, src, item)
+            eff_target, eff_dst = _item_upload_target(source, target, dst, item, live_opts)
+            target_folder_obj = dict(eff_target.get("folder") or {})
+            target_root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip()
+            scope_key = f"{eff_target.get('provider')}:{eff_target.get('accountId') or eff_target.get('account_id')}:{target_root_id}"
+            checker = checkers_by_scope.get(scope_key)
+            if checker is None:
+                checker = _TargetFileChecker(eff_dst, eff_target, live_opts, job=job)
+                checkers_by_scope[scope_key] = checker
+
+            exp_folder_name = str(item.get("_upscale_expanded_folder_name") or "").strip("/")
+            raw_rel = str(item.get("_relative_path") or "").replace("\\", "/").strip("/")
+            rel_sub_dir = ""
+            if exp_folder_name and raw_rel:
+                parts = [p for p in raw_rel.split("/") if p]
+                if parts and parts[0] == exp_folder_name:
+                    parts = parts[1:]
+                if len(parts) > 1:
+                    rel_sub_dir = "/".join(parts[:-1])
+
+            comp_name = f"{vid_name}__{AUTOTAG_COMPANION_SLOT}"
+            vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
+            if exp_folder_name:
+                vd_rel_path = f"{exp_folder_name}/{vd_rel_path}".lstrip("/")
+
+            if skip_existing:
+                exists_already, _ = await checker.exists(vd_rel_path, live_opts, already_prefixed=True)
+                if exists_already:
+                    job.files_skipped += 1
+                    done_count += 1
+                    _record_optimized_skip(job, item, "Skipped (Already Auto-Tagged)")
+                    _finish_items(job, source, [item])
+                    job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong VAULTDATA")
+                    _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, done_count=done_count)
+                    continue
+
+            job.set(status="running", step="optimizing", current_file=vid_name)
+            _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=10.0, done_count=done_count)
+
+            item_prov = str(item.get("_source_provider") or source.get("provider") or "").lower()
+            item_src = PROVIDERS.get(item_prov, src)
+            item_creds = item.get("credentials") or source.get("credentials") or {}
+
+            dl_res = await download_with_retry(
+                item_src,
+                item_creds,
+                item,
+                item_tmp,
+                job,
+                threads=int(live_opts.get("threads_per_item") or 4),
+            )
+            dl_path = Path(dl_res) if isinstance(dl_res, (str, Path)) else (item_tmp / vid_name)
+            if not dl_path.is_file():
+                found = list(item_tmp.glob("*"))
+                if not found:
+                    raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
+                dl_path = found[0]
+            orig_sz = dl_path.stat().st_size
+            job.files_downloaded += 1
+
+            def _progress_cb(ev: dict[str, Any]) -> None:
+                _emit_telemetry(
+                    "analyzing_cpu",
+                    total_items=total_candidates,
+                    current_file=vid_name,
+                    file_pct=float(ev.get("percent") or 30.0),
+                    done_count=done_count,
+                )
+
+            t0 = time.monotonic()
+            tag_data = await asyncio.to_thread(
+                analyze_video_autotag_sync,
+                str(dl_path),
+                preset=preset,
+                min_highlight_score=min_score,
+                progress_cb=_progress_cb,
+            )
+            infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
+
+            json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            out_json_path = item_tmp / comp_name
+            out_json_path.write_bytes(json_bytes)
+
+            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=92.0, done_count=done_count)
+            active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
+            creds = eff_target.get("credentials") or {}
+            upload_ref = {"id": target_root_id, "relative_path": vd_rel_path}
+
+            vd_dir_key = f"{scope_key}:{rel_sub_dir}/VAULTDATA"
+            if vd_dir_key not in vd_dir_ready:
+                dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
+                async with dir_lock:
+                    if vd_dir_key not in vd_dir_ready:
+                        await active_dst.upload_file(creds, out_json_path, upload_ref, job)
+                        vd_dir_ready.add(vd_dir_key)
+            else:
+                await active_dst.upload_file(creds, out_json_path, upload_ref, job)
+
+            checker.record_uploaded(vd_rel_path, live_opts, size=len(json_bytes), already_prefixed=True)
+
+            hl_uploaded_name = ""
+            if auto_cut:
+                hl_segs = [s for s in (tag_data.get("segments") or []) if float(s.get("score") or 0.0) >= min_score]
+                if hl_segs:
+                    hl_name = f"{Path(vid_name).stem}_highlights.mp4"
+                    hl_out = item_tmp / hl_name
+                    job.log(f"[{idx}/{total_candidates}] AUTO-CUT {vid_name} | {len(hl_segs)} đoạn hay (>= {min_score})")
+                    await asyncio.to_thread(
+                        cut_highlights_ffmpeg_sync,
+                        str(dl_path),
+                        hl_segs,
+                        str(hl_out),
+                        padding_ms=800,
+                        fast_copy=cut_fast_copy,
+                    )
+                    hl_rel = f"{rel_sub_dir}/{hl_name}".lstrip("/")
+                    if exp_folder_name:
+                        hl_rel = f"{exp_folder_name}/{hl_rel}".lstrip("/")
+                    await active_dst.upload_file(creds, hl_out, {"id": target_root_id, "relative_path": hl_rel}, job)
+                    hl_uploaded_name = hl_rel
+
+            job.files_uploaded += 1
+            done_count += 1
+            seg_count = len(tag_data.get("segments") or [])
+            hl_count = int(tag_data.get("highlightCount") or 0)
+            job.optimized_files.append({
+                "name": vid_name,
+                "source_name": vid_name,
+                "output_name": f"VAULTDATA/{comp_name}" + (f" + {hl_uploaded_name}" if hl_uploaded_name else ""),
+                "original_size": orig_sz,
+                "optimized_size": len(json_bytes),
+                "mode": "autotag",
+                "segments": seg_count,
+                "highlights": hl_count,
+                "infer_ms": infer_ms,
+                "status": "VAULTDATA",
+            })
+            _finish_items(job, source, [item])
+            job.log(
+                f"[{done_count}/{total_candidates}] DONE  {vid_name} | {seg_count} phân đoạn ({hl_count} hay >= {min_score}) | "
+                f"{infer_ms / 1000.0:.1f}s"
+            )
+            _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=100.0, done_count=done_count)
+
+        except JobCancelled:
+            raise
+        except ProviderFailure as exc:
+            if is_skippable_download_failure(exc):
+                job.files_failed += 1
+                job.files_skipped += 1
+                done_count += 1
+                _mark_item_skipped(job, source, item, f"{exc.code}: {exc.message}")
+            else:
+                raise
+        except Exception as exc:
+            job.files_failed += 1
+            job.files_skipped += 1
+            done_count += 1
+            job.log(f"[{idx}/{total_candidates}] [ERROR] {vid_name} | {exc}")
+            _mark_item_skipped(job, source, item, str(exc), log_skip=False)
+        finally:
+            shutil.rmtree(item_tmp, ignore_errors=True)
+
+    if expanded_folders:
+        _finish_items(job, source, expanded_folders)
+    _emit_telemetry("completed", active=False, total_items=total_candidates, overall_pct=100.0, done_count=done_count)
+    job.log(f"[Auto-Tag CPU] Hoàn tất batch: {job.files_uploaded} video đã gắn thẻ (tổng {time.monotonic() - t_pipeline_start:.1f}s).")

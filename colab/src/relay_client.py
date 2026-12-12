@@ -658,6 +658,76 @@ async def _handle_ws_ai_request(ws, msg: dict) -> None:
                 "chunks": chunk_idx,
                 "meta": meta,
             }))
+        elif action == "autotag_status":
+            from .ai_autotag import get_autotag_status
+            st = get_autotag_status()
+            features = get_server_features()
+            await ws.send(json.dumps({
+                "type": "ai_response",
+                "requestId": req_id,
+                "features": features,
+                "data": {"ok": True, "features": features, **st},
+            }))
+        elif action == "autotag_setup":
+            from .ai_autotag import ensure_autotag_installed
+            preload = bool(payload.get("preload_weights", True))
+            use_clip = bool(payload.get("use_clip", True))
+            st = await asyncio.to_thread(ensure_autotag_installed, preload, use_clip)
+            features = get_server_features()
+            await ws.send(json.dumps({
+                "type": "ai_response",
+                "requestId": req_id,
+                "features": features,
+                "data": {"ok": True, "features": features, **st},
+            }))
+        elif action == "autotag_analyze":
+            from .ai_autotag import AutoTagAnalyzeRequest, run_autotag_analyze_json
+            req = AutoTagAnalyzeRequest(**payload)
+            loop = asyncio.get_running_loop()
+
+            def _emit_prog(ev: dict[str, Any]) -> None:
+                async def _send_prog() -> None:
+                    try:
+                        await ws.send(json.dumps({
+                            "type": "ai_stream_chunk",
+                            "requestId": req_id,
+                            "progress": ev,
+                        }))
+                    except Exception:
+                        pass
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(_send_prog()))
+
+            result = await run_autotag_analyze_json(req, progress_cb=_emit_prog)
+            await ws.send(json.dumps({
+                "type": "ai_response",
+                "requestId": req_id,
+                "data": {"ok": True, "result": result},
+            }))
+        elif action == "autotag_cut":
+            import base64
+            from .ai_autotag import AutoTagCutRequest, run_autotag_cut_bytes
+            req = AutoTagCutRequest(**payload)
+            blob, out_name = await run_autotag_cut_bytes(req)
+            chunk_size = 320 * 1024
+            total_len = len(blob)
+            chunk_idx = 0
+            for off in range(0, total_len, chunk_size):
+                piece = blob[off : off + chunk_size]
+                await ws.send(json.dumps({
+                    "type": "ai_stream_chunk",
+                    "requestId": req_id,
+                    "index": chunk_idx,
+                    "b64": base64.b64encode(piece).decode("ascii"),
+                }))
+                chunk_idx += 1
+                await asyncio.sleep(0)
+            await ws.send(json.dumps({
+                "type": "ai_stream_done",
+                "requestId": req_id,
+                "size": total_len,
+                "chunks": chunk_idx,
+                "meta": {"filename": out_name},
+            }))
     except Exception as exc:
         try:
             await ws.send(json.dumps({"type": "ai_error", "requestId": req_id, "message": str(exc)}))
