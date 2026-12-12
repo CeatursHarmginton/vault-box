@@ -695,15 +695,22 @@ def _merge_frames_to_segments(
 
     step_ms = int(round(1000.0 / max(0.1, sample_fps)))
     n = len(frame_records)
+    eff_dur_ms = max(duration_ms, n * step_ms)
 
-    # Rolling 3-sample smoothed score to eliminate single-frame jitter
+    # Adaptive smoothing & minimum segment sizing so long videos stay readable instead of 200+ hairlines
+    if eff_dur_ms >= 25 * 60_000:
+        half_win, bridge_ms, min_seg_ms = 4, 16000, 15000
+    elif eff_dur_ms >= 5 * 60_000:
+        half_win, bridge_ms, min_seg_ms = 2, 8000, 7500
+    else:
+        half_win, bridge_ms, min_seg_ms = 1, 3500, 2500
+
     smoothed_scores: list[float] = []
     for i in range(n):
-        lo = max(0, i - 1)
-        hi = min(n, i + 2)
+        lo = max(0, i - half_win)
+        hi = min(n, i + half_win + 1)
         smoothed_scores.append(sum(frame_records[j]["score"] for j in range(lo, hi)) / (hi - lo))
 
-    # Majority category smoothing (3-sample window)
     cat_priority = {
         "action_climax": 5,
         "action_main": 4,
@@ -714,8 +721,8 @@ def _merge_frames_to_segments(
     }
     smoothed_cats: list[str] = []
     for i in range(n):
-        lo = max(0, i - 1)
-        hi = min(n, i + 2)
+        lo = max(0, i - half_win)
+        hi = min(n, i + half_win + 1)
         window = [frame_records[j]["category"] for j in range(lo, hi)]
         counts: dict[str, int] = {}
         for c in window:
@@ -742,42 +749,32 @@ def _merge_frames_to_segments(
         "category": cur_cat,
     })
 
-    # Bridge short micro-glitches (<= 3.5s) surrounded by same category
-    bridged: list[dict[str, Any]] = []
-    for seg in raw_segments:
-        seg_dur_ms = (seg["endIdx"] - seg["startIdx"] + 1) * step_ms
-        if (
-            len(bridged) >= 1
-            and seg_dur_ms <= 3500
-            and bridged[-1]["category"] != seg["category"]
-        ):
-            # Tentatively append; check in next pass
-            pass
-        bridged.append(seg)
-
+    # Bridge short micro-glitches surrounded by same category
     merged: list[dict[str, Any]] = []
     i = 0
-    while i < len(bridged):
-        cur = dict(bridged[i])
+    while i < len(raw_segments):
+        cur = dict(raw_segments[i])
         while (
-            i + 2 < len(bridged)
-            and bridged[i + 1]["category"] != cur["category"]
-            and ((bridged[i + 1]["endIdx"] - bridged[i + 1]["startIdx"] + 1) * step_ms) <= 3500
-            and bridged[i + 2]["category"] == cur["category"]
+            i + 2 < len(raw_segments)
+            and raw_segments[i + 1]["category"] != cur["category"]
+            and ((raw_segments[i + 1]["endIdx"] - raw_segments[i + 1]["startIdx"] + 1) * step_ms) <= bridge_ms
+            and raw_segments[i + 2]["category"] == cur["category"]
         ):
-            cur["endIdx"] = bridged[i + 2]["endIdx"]
+            cur["endIdx"] = raw_segments[i + 2]["endIdx"]
             i += 2
         merged.append(cur)
         i += 1
 
-    # Absorb remaining tiny < 2.5s segments into neighbors
+    # Absorb remaining tiny fragments and coalesce adjacent same-category blocks
     final_groups: list[dict[str, Any]] = []
     for seg in merged:
         seg_dur_ms = (seg["endIdx"] - seg["startIdx"] + 1) * step_ms
-        if seg_dur_ms < 2500 and final_groups:
+        if seg_dur_ms < min_seg_ms and final_groups:
+            final_groups[-1]["endIdx"] = seg["endIdx"]
+        elif final_groups and final_groups[-1]["category"] == seg["category"]:
             final_groups[-1]["endIdx"] = seg["endIdx"]
         else:
-            final_groups.append(seg)
+            final_groups.append(dict(seg))
 
     out_segments: list[dict[str, Any]] = []
     for idx, grp in enumerate(final_groups):
