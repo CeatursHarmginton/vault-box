@@ -308,11 +308,12 @@ async def run_autotag_batch_job(
 
             comp_name = f"{vid_name}__{AUTOTAG_COMPANION_SLOT}"
             vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
-            if exp_folder_name:
-                vd_rel_path = f"{exp_folder_name}/{vd_rel_path}".lstrip("/")
 
             if skip_existing:
-                exists_already, _ = await checker.exists(vd_rel_path, live_opts, already_prefixed=True)
+                try:
+                    exists_already = await checker.relative_path_exists(vd_rel_path, live_opts, already_prefixed=True)
+                except Exception:
+                    exists_already = False
                 if exists_already:
                     job.files_skipped += 1
                     done_count += 1
@@ -333,21 +334,54 @@ async def run_autotag_batch_job(
             job.set(status="running", step="optimizing", current_file=vid_name)
             _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=5.0, sub_step=1)
 
-            item_prov = str(item.get("_source_provider") or source.get("provider") or "").lower()
+            item_prov = str(item.get("provider") or item.get("_source_provider") or source.get("provider") or "").lower()
             item_src = PROVIDERS.get(item_prov, src)
             item_creds = item.get("credentials") or source.get("credentials") or {}
+            dl_dest = item_tmp / vid_name
+            raw_item_name = _item_name(item)
 
-            dl_res = await download_with_retry(
-                item_src,
-                item_creds,
-                item,
-                item_tmp,
-                job,
-                threads=int(live_opts.get("threads_per_item") or 4),
-            )
-            dl_path = Path(dl_res) if isinstance(dl_res, (str, Path)) else (item_tmp / vid_name)
+            async def _watch_dl_bytes() -> None:
+                last_pct_sent = -1.0
+                while True:
+                    await asyncio.sleep(0.45)
+                    af = (
+                        job.active_files.get(raw_item_name)
+                        or job.active_files.get(vid_name)
+                        or {}
+                    )
+                    b_done = int(af.get("bytes_done") or 0)
+                    b_tot = int(af.get("size") or item.get("size") or 0)
+                    if b_tot > 0 and b_done > 0:
+                        ratio = min(1.0, b_done / float(b_tot))
+                        dl_pct = round(5.0 + ratio * 12.0, 1)
+                        if abs(dl_pct - last_pct_sent) >= 0.8:
+                            last_pct_sent = dl_pct
+                            mb_d = b_done / (1024.0 * 1024.0)
+                            mb_t = b_tot / (1024.0 * 1024.0)
+                            bf_entry.update({
+                                "bytesDone": b_done,
+                                "bytesTotal": b_tot,
+                                "stage": f"Đang tải video ({mb_d:.1f}/{mb_t:.1f} MB)",
+                                "percent": dl_pct,
+                            })
+                            _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=dl_pct, sub_step=1)
+
+            dl_watch_task = asyncio.create_task(_watch_dl_bytes())
+            try:
+                await download_with_retry(
+                    lambda: item_src.download_file(item_creds, item, dl_dest, job),
+                    progress=job,
+                    label=vid_name,
+                )
+            finally:
+                dl_watch_task.cancel()
+                try:
+                    await dl_watch_task
+                except asyncio.CancelledError:
+                    pass
+            dl_path = dl_dest
             if not dl_path.is_file():
-                found = list(item_tmp.glob("*"))
+                found = [p for p in item_tmp.glob("*") if p.is_file()]
                 if not found:
                     raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
                 dl_path = found[0]
@@ -419,7 +453,7 @@ async def run_autotag_batch_job(
 
             active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
             creds = eff_target.get("credentials") or {}
-            upload_ref = {"id": target_root_id, "relative_path": vd_rel_path}
+            upload_ref = {**target_folder_obj, "relative_path": vd_rel_path}
 
             vd_dir_key = f"{scope_key}:{rel_sub_dir}/VAULTDATA"
             if vd_dir_key not in vd_dir_ready:
@@ -451,9 +485,7 @@ async def run_autotag_batch_job(
                         fast_copy=cut_fast_copy,
                     )
                     hl_rel = f"{rel_sub_dir}/{hl_name}".lstrip("/")
-                    if exp_folder_name:
-                        hl_rel = f"{exp_folder_name}/{hl_rel}".lstrip("/")
-                    await active_dst.upload_file(creds, hl_out, {"id": target_root_id, "relative_path": hl_rel}, job)
+                    await active_dst.upload_file(creds, hl_out, {**target_folder_obj, "relative_path": hl_rel}, job)
                     hl_uploaded_name = hl_rel
 
             job.files_uploaded += 1
