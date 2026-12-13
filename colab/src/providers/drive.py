@@ -373,25 +373,69 @@ class DriveProvider(BaseProvider):
             return await client.request(method, url, **kwargs)
         raise AttributeError(f"{client} has no {method.lower()} or request method")
 
+    async def _direct_google_oauth_refresh(self, credentials: dict[str, Any]) -> bool:
+        """Autonomously exchange refresh_token -> new access_token directly with Google OAuth2.
+
+        Allows multi-hour Colab transfers/renders to survive 1-hour access_token expiry even when
+        the user's PC / VaultBox Desktop app is closed or offline.
+        """
+        refresh_token = str(credentials.get("refresh_token") or "").strip()
+        client_id = str(credentials.get("client_id") or "").strip()
+        client_secret = str(credentials.get("client_secret") or "").strip()
+        if not refresh_token or not client_id:
+            return False
+        data: dict[str, str] = {
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+        if client_secret:
+            data["client_secret"] = client_secret
+        try:
+            resp = await self._send_request(
+                self._client(),
+                "POST",
+                "https://oauth2.googleapis.com/token",
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if resp.status_code >= 400:
+                return False
+            token_data = resp.json() if getattr(resp, "text", None) is not False else {}
+            new_access = str((token_data or {}).get("access_token") or "").strip()
+            if not new_access:
+                return False
+            credentials["access_token"] = new_access
+            if (token_data or {}).get("refresh_token"):
+                credentials["refresh_token"] = str(token_data["refresh_token"]).strip()
+            sync_drive_live_credentials(credentials)
+            return True
+        except Exception:
+            return False
+
     async def _refresh_oauth_token(self, credentials: dict[str, Any]) -> bool:
-        """Request a fresh OAuth access token from VaultBox backend via live auth_refresh_request."""
+        """Refresh OAuth access token directly with Google first, falling back to VaultBox backend live sync."""
         if not isinstance(credentials, dict) or self._web_session(credentials):
             return False
         acc_id = _drive_account_key(credentials)
-        if not acc_id:
-            return False
+        lock_key = acc_id or str(credentials.get("refresh_token") or "default")
         failed_tok = str(credentials.get("access_token") or credentials.get("token") or "").strip()
         locks = _loop_store(f"{self.name}:oauth_refresh_locks")
-        async with dict_lock(locks, acc_id):
-            live = _LIVE_DRIVE_TOKENS.get(acc_id)
-            if live and live.get("access_token") and live["access_token"] != failed_tok:
-                credentials["access_token"] = live["access_token"]
-                if live.get("refresh_token"):
-                    credentials["refresh_token"] = live["refresh_token"]
-                return True
+        async with dict_lock(locks, lock_key):
+            if acc_id:
+                live = _LIVE_DRIVE_TOKENS.get(acc_id)
+                if live and live.get("access_token") and live["access_token"] != failed_tok:
+                    credentials["access_token"] = live["access_token"]
+                    if live.get("refresh_token"):
+                        credentials["refresh_token"] = live["refresh_token"]
+                    return True
             cur_tok = str(credentials.get("access_token") or credentials.get("token") or "").strip()
             if cur_tok and cur_tok != failed_tok and not cur_tok.lower().startswith("sapisidhash"):
                 return True
+            if await self._direct_google_oauth_refresh(credentials):
+                return True
+            if not acc_id:
+                return False
             matching_jobs = [
                 j for j in _iter_active_drive_jobs()
                 if str(getattr(j, "status", "")).lower() not in {"completed", "failed", "cancelled"}

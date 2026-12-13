@@ -9407,6 +9407,57 @@ def test_drive_oauth_replace_strips_id_prefix_and_web_refresh_ignores_oauth(monk
     assert seen_auth == ["Bearer SYNCED_TOK", "Bearer SYNCED_TOK"]
 
 
+def test_drive_oauth_autonomous_direct_refresh_when_desktop_offline(monkeypatch):
+    from src.providers.drive import _ACTIVE_DRIVE_JOBS, _LIVE_DRIVE_TOKENS, _LIVE_DRIVE_TOKEN_SEQ
+
+    _LIVE_DRIVE_TOKENS.clear()
+    _LIVE_DRIVE_TOKEN_SEQ.clear()
+    _ACTIVE_DRIVE_JOBS.clear()
+
+    token_posts = []
+
+    class Response:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        async def post(self, url, data=None, headers=None, **kwargs):
+            assert url == "https://oauth2.googleapis.com/token"
+            token_posts.append(dict(data or {}))
+            return Response(200, {"access_token": "AUTO_COLAB_FRESH", "expires_in": 3600})
+
+        async def get(self, url, headers=None, **kwargs):
+            auth = (headers or {}).get("Authorization", "")
+            if auth == "Bearer EXPIRED_1H":
+                return Response(401, text="Token expired")
+            assert auth == "Bearer AUTO_COLAB_FRESH"
+            return Response(200, {"files": [{"id": "f1", "name": "ok.mp4", "mimeType": "video/mp4", "size": "12"}]})
+
+    monkeypatch.setattr(drive_mod.DriveProvider, "_client", lambda self: Client())
+
+    creds = {
+        "account_id": "gd_auto_1h",
+        "auth_mode": "oauth",
+        "access_token": "EXPIRED_1H",
+        "refresh_token": "1//REFRESH_LONG_LIVED",
+        "client_id": "cid.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-secret",
+    }
+    listing = asyncio.run(DriveProvider().list_files(creds, "root"))
+    assert len(listing["items"]) == 1
+    assert creds["access_token"] == "AUTO_COLAB_FRESH"
+    assert len(token_posts) == 1
+    assert token_posts[0]["grant_type"] == "refresh_token"
+    assert token_posts[0]["refresh_token"] == "1//REFRESH_LONG_LIVED"
+    assert _LIVE_DRIVE_TOKENS["gd_auto_1h"]["access_token"] == "AUTO_COLAB_FRESH"
+
+
 
 
 

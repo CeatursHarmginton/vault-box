@@ -9,7 +9,7 @@ from fastapi import Header, HTTPException
 from .config import NO_AUTH, SERVER_TOKEN
 
 SECRET_KEYS = (
-    "token", "cookie", "authorization", "access", "refresh",
+    "token", "cookie", "authorization", "access", "refresh", "secret",
     "ndus", "bdstoken", "jstoken", "auth_key", "app_hash",
     "session", "kv_file", "salt", "telegram_auth", "license_key",
 )
