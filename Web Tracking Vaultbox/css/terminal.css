@@ -262,6 +262,30 @@
   border: 1px solid rgba(52, 211, 153, 0.35);
 }
 
+.log-tag-spatial {
+  color: #38bdf8;
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+}
+
+.log-tag-metadata {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.38);
+}
+
+.log-tag-upscale {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.18);
+  border: 1px solid rgba(167, 139, 250, 0.4);
+}
+
+.log-tag-optimize {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.36);
+}
+
 .log-tag-default {
   color: #93c5fd;
   background: rgba(59, 130, 246, 0.14);
@@ -315,6 +339,22 @@
 
 .log-line-ip {
   color: #cbd5e1;
+}
+
+.log-line-spatial {
+  color: #e0f2fe;
+}
+
+.log-line-metadata {
+  color: #fef3c7;
+}
+
+.log-line-upscale {
+  color: #ede9fe;
+}
+
+.log-line-optimize {
+  color: #d1fae5;
 }
 
 .log-line.log-error {

@@ -16,9 +16,9 @@ function formatRichLogLine(line) {
     return `<div class="log-line log-line-summary">${escapeHtml(raw)}</div>`;
   }
 
-  // 3. Prefix tag match e.g. [Final-Assembly], [Done], [Cleanup], [Backup-Resume], [IP-Guard], [Download], [Trace], [Download-Retry]
-  const tagMatch = raw.match(/^\[([a-zA-Z0-9_\-.:/ ]+)\]\s*(.*)$/);
-  if (tagMatch) {
+  // 3. Prefix tag match e.g. [Spatial-3D], [AI Metadata CPU], [UPSCALE], [TỐI ƯU], [Done], [Download]
+  const tagMatch = raw.match(/^\[([^\[\]\r\n]{1,48})\]\s*(.*)$/);
+  if (tagMatch && !/^\d+\/\d+$/.test(tagMatch[1])) {
     const tagName = tagMatch[1];
     const rest = tagMatch[2];
     const tagLower = tagName.toLowerCase();
@@ -56,6 +56,21 @@ function formatRichLogLine(line) {
     } else if (tagLower.includes("trace")) {
       tagClass = "log-tag-trace";
       lineClass = "log-line-trace";
+    } else if (tagLower.includes("spatial") || tagLower.includes("vaultdata") || tagLower.includes("drivepool")) {
+      tagClass = "log-tag-spatial";
+      lineClass = "log-line-spatial";
+    } else if (tagLower.includes("metadata") || tagLower.includes("auto-tag") || tagLower.includes("autotag") || tagLower.includes("auto-cut")) {
+      tagClass = "log-tag-metadata";
+      lineClass = "log-line-metadata";
+    } else if (tagLower.includes("upscale") || tagLower === "xla" || tagLower === "setup") {
+      tagClass = "log-tag-upscale";
+      lineClass = "log-line-upscale";
+    } else if (tagLower.includes("tối ưu") || tagLower.includes("thư mục") || tagLower.includes("live-options") || tagLower.includes("optim")) {
+      tagClass = "log-tag-optimize";
+      lineClass = "log-line-optimize";
+    } else if (tagLower.includes("skip")) {
+      tagClass = "log-tag-retry";
+      lineClass = "log-line-retry";
     } else if (tagLower.includes("success") || tagLower.includes("hoàn tất") || tagLower.includes("thành công")) {
       tagClass = "log-tag-success";
       lineClass = "log-line-done";
@@ -63,9 +78,9 @@ function formatRichLogLine(line) {
 
     let formattedRest = escapeHtml(rest);
 
-    // Highlight segments & percentages e.g. "4500/5894 segments (76%) | 206 MB tích lũy"
+    // Highlight segments, percentages, sizes, fps, and splats
     formattedRest = formattedRest.replace(/(\(\d+%\)|\(\d+\.\d+%\))/g, '<span class="log-highlight-pct">$1</span>');
-    formattedRest = formattedRest.replace(/(\d+(?:\.\d+)?\s*(?:MB|GB|KB|bytes|KB\/s|MB\/s))/gi, '<span class="log-highlight-size">$1</span>');
+    formattedRest = formattedRest.replace(/(\d+(?:\.\d+)?\s*(?:MB|GB|KB|bytes|KB\/s|MB\/s|FPS|img\/s))/gi, '<span class="log-highlight-size">$1</span>');
     formattedRest = formattedRest.replace(/(https?:\/\/[^\s'"]+)/g, '<span class="log-highlight-url">$1</span>');
     formattedRest = formattedRest.replace(/('410 Gone'|'403 Forbidden'|'404 Not Found'|'500 Internal Server Error')/gi, '<span class="log-highlight-code">$1</span>');
 

@@ -71,6 +71,9 @@ class App {
     const trashWrap = document.getElementById("trashIconWrap");
     if (trashWrap) trashWrap.innerHTML = icons.trash("icon-sm");
 
+    const cleanWrap = document.getElementById("cleanIconWrap");
+    if (cleanWrap) cleanWrap.innerHTML = icons.trash("icon-sm");
+
     const settingsWrap = document.getElementById("settingsIconWrap");
     if (settingsWrap) settingsWrap.innerHTML = icons.settings("icon-sm");
 
@@ -101,6 +104,21 @@ class App {
           await this.loadSelectedServerDetail();
         }
         if (refreshIcon) refreshIcon.style.animation = "";
+      });
+    }
+
+    const clearOfflineBtn = document.getElementById("clearOfflineBtn");
+    if (clearOfflineBtn) {
+      clearOfflineBtn.addEventListener("click", async () => {
+        try {
+          const res = await api.purgeOfflineServers();
+          await this.fetchInitialData();
+          if (this.selectedRoomId) {
+            await this.loadSelectedServerDetail();
+          }
+        } catch (err) {
+          alert(`Failed to clear offline servers: ${err.message}`);
+        }
       });
     }
 
@@ -223,7 +241,7 @@ class App {
   handleServersUpdate(data) {
     if (!data) return;
     const rawList = Array.isArray(data.servers) ? data.servers : [];
-    this.servers = rawList.slice(0, 10);
+    this.servers = rawList.slice(0, 50);
 
     // Update Header Stats
     if (this.totalServersEl) this.totalServersEl.textContent = this.servers.length;
@@ -305,7 +323,11 @@ class App {
 
       const jobsList = Array.from(this.jobsMap.values());
       if (!this.selectedJobId && jobsList.length > 0) {
-        const active = jobsList.find((j) => ["running", "downloading", "uploading", "extracting", "optimizing"].includes(String(j.status || "").toLowerCase()));
+        const active = jobsList.find((j) =>
+          ["running", "downloading", "uploading", "extracting", "converting", "optimizing", "waiting_confirmation"].includes(
+            String(j.status || "").toLowerCase()
+          )
+        );
         this.selectedJobId = getJobId(active || jobsList[0]);
       }
 
@@ -343,10 +365,36 @@ class App {
     if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "ready") {
+      const ready = Boolean(msg.colabReady);
       if (this.selectedServer) {
-        this.selectedServer.online = Boolean(msg.colabReady);
+        this.selectedServer.online = ready;
+        this.selectedServer.colabReady = ready;
         this.renderServerBanner(this.selectedServer);
       }
+      if (this.jobsMap.size > 0) {
+        const activeSet = new Set(["pending", "queued", "running", "downloading", "uploading", "extracting", "converting", "optimizing", "waiting_confirmation"]);
+        let updated = false;
+        for (const [jid, j] of this.jobsMap.entries()) {
+          const st = String(j.status || "").toLowerCase();
+          const nextDisc = Boolean(!ready && activeSet.has(st));
+          if (Boolean(j.runtimeDisconnected) !== nextDisc) {
+            this.jobsMap.set(jid, { ...j, colabReady: ready, runtimeDisconnected: nextDisc });
+            updated = true;
+          }
+        }
+        if (updated) {
+          this.jobCard.setJobsData(Array.from(this.jobsMap.values()), this.selectedJobId);
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "snapshot" && msg.job === null && !msg.jobId) {
+      this.jobsMap.clear();
+      this.selectedJobId = null;
+      this.jobCard.setJobsData([]);
+      this.terminal.setLogs([]);
+      return;
     }
 
     if (msg.type === "progress" || msg.type === "snapshot" || msg.type === "done" || msg.type === "error") {
@@ -355,6 +403,9 @@ class App {
       if (jid && job) {
         const existing = this.jobsMap.get(jid) || {};
         const merged = { ...existing, ...job, jobId: jid };
+        if (msg.colabReady !== undefined) {
+          merged.colabReady = Boolean(msg.colabReady);
+        }
         this.jobsMap.set(jid, merged);
 
         const jobsList = Array.from(this.jobsMap.values());

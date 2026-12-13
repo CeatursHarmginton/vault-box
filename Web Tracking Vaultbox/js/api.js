@@ -244,6 +244,18 @@ export class RelayApiClient {
     return await res.json();
   }
 
+  async purgeOfflineServers() {
+    const url = `${this.relayUrl}/api/colab-relay/purge-offline`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Accept": "application/json" },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to purge offline servers: HTTP ${res.status}`);
+    }
+    return await res.json();
+  }
+
   async purgeAll() {
     const url = `${this.relayUrl}/api/colab-relay/purge-all`;
     const res = await fetch(url, {

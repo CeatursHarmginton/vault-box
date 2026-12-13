@@ -13,7 +13,7 @@ export class ServerListComponent {
   }
 
   setServers(servers, activeRoomId = null) {
-    this.servers = Array.isArray(servers) ? servers.slice(0, 10) : [];
+    this.servers = Array.isArray(servers) ? servers.slice(0, 50) : [];
     if (activeRoomId) this.activeRoomId = activeRoomId;
     this.render();
   }
@@ -54,10 +54,13 @@ export class ServerListComponent {
     list.sort((a, b) => {
       if (a.online && !b.online) return -1;
       if (!a.online && b.online) return 1;
-      return (a.firstSeen || 0) - (b.firstSeen || 0) || String(a.roomId).localeCompare(String(b.roomId));
+      if (a.online) {
+        return (a.firstSeen || 0) - (b.firstSeen || 0) || String(a.roomId).localeCompare(String(b.roomId));
+      }
+      return (b.lastActive || 0) - (a.lastActive || 0);
     });
 
-    return list.slice(0, 10);
+    return list.slice(0, 50);
   }
 
   render() {
@@ -73,7 +76,7 @@ export class ServerListComponent {
             ${this.servers.length === 0 ? "No Active Servers" : "No Matching Servers"}
           </div>
           <div style="font-size: 11px; color: var(--muted); line-height: 1.4;">
-            ${this.servers.length === 0 ? "Start a Colab or Kaggle server launcher to begin tracking (max 10 servers)." : "Try changing your search query or filter."}
+            ${this.servers.length === 0 ? "Start a Colab or Kaggle server launcher to begin tracking." : "Try changing your search query or filter."}
           </div>
         </div>
       `;
