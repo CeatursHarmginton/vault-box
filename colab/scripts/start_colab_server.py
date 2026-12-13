@@ -73,52 +73,12 @@ def _auto_connect_vaultbox_worker(host: str, port: int) -> None:
 
     print(f"\n[+] Local Colab Worker is READY at {colab_url}", flush=True)
 
-    # 1. Update VaultBox persistent settings.json
-    try:
-        from backend.app.core.app_settings import get_settings, update_settings
-        settings = get_settings()
-        servers = list(settings.get("colab_servers") or [])
-        local_id = "colab_local"
-        local_entry = {
-            "id": local_id,
-            "name": "Local Colab",
-            "mode": "tunnel",
-            "url": colab_url,
-            "token": "",
-            "server_url": "https://vaultbox-colab-relay.lefantasusdelimei.workers.dev",
-            "server_token": "",
-            "room_id": "",
-            "worker_url": colab_url,
-            "api_token": "",
-            "updated_at": time.time(),
-        }
-
-        found = False
-        new_servers = []
-        for s in servers:
-            if str(s.get("id") or "") == local_id or str(s.get("name") or "").strip().lower() == "local colab":
-                new_servers.append({**s, **local_entry})
-                found = True
-            else:
-                new_servers.append(s)
-        if not found:
-            local_entry["created_at"] = time.time()
-            new_servers.append(local_entry)
-
-        update_settings({
-            "colab_servers": new_servers,
-            "colab_servers_migrated": True,
-        })
-        print("[+] Registered 'Local Colab' in VaultBox settings.", flush=True)
-    except Exception as exc:
-        print(f"[*] Note: Could not write directly to settings.json ({exc})", flush=True)
-
-    # 2. Ping running VaultBox instances across dev/production ports (8765-8775)
+    # Ping running VaultBox instances across dev/production ports (8765-8775)
     connected_ports = []
     for vb_port in range(8765, 8776):
         vb_url = f"http://127.0.0.1:{vb_port}"
         try:
-            with httpx.Client(timeout=3.0) as client:
+            with httpx.Client(timeout=2.0) as client:
                 ping = client.get(f"{vb_url}/api/colab/status")
                 if ping.status_code == 200:
                     payload = {
@@ -129,8 +89,9 @@ def _auto_connect_vaultbox_worker(host: str, port: int) -> None:
                         "token": "",
                         "verify": True,
                     }
-                    client.post(f"{vb_url}/api/colab/servers", json=payload)
-                    connected_ports.append(vb_port)
+                    reg = client.post(f"{vb_url}/api/colab/servers", json=payload)
+                    if reg.status_code == 200 and reg.json().get("ok"):
+                        connected_ports.append(vb_port)
         except Exception:
             pass
 
@@ -141,6 +102,19 @@ def _auto_connect_vaultbox_worker(host: str, port: int) -> None:
     else:
         print("[i] VaultBox app is not currently open.", flush=True)
         print("    -> When you launch VaultBox, Local Colab will be automatically connected and ready!\n", flush=True)
+
+
+def _disconnect_vaultbox_worker() -> None:
+    """Notify running VaultBox instances to drop ephemeral Local Colab on exit."""
+    import httpx
+
+    for vb_port in range(8765, 8776):
+        vb_url = f"http://127.0.0.1:{vb_port}"
+        try:
+            with httpx.Client(timeout=0.8) as client:
+                client.delete(f"{vb_url}/api/colab/servers/colab_local")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
@@ -164,4 +138,8 @@ if __name__ == "__main__":
         print(f"Connection Token: {SERVER_TOKEN}", flush=True)
 
     print(f"[*] Starting server on {HOST}:{PORT}...", flush=True)
-    uvicorn.run("src.server:app", host=HOST, port=PORT, reload=False)
+    try:
+        uvicorn.run("src.server:app", host=HOST, port=PORT, reload=False)
+    finally:
+        if is_local:
+            _disconnect_vaultbox_worker()
