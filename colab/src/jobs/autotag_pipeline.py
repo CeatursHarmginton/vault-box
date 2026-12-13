@@ -12,6 +12,7 @@ from ..ai_autotag import (
     AUTOTAG_COMPANION_SLOT,
     AUTOTAG_SHEET_SLOT,
     AUTOTAG_STORYBOARD_SLOT,
+    CorruptVideoError,
     analyze_video_autotag_sync,
     cut_highlights_ffmpeg_sync,
     ensure_autotag_installed,
@@ -430,27 +431,52 @@ async def run_autotag_batch_job(
                                     if _pick_active_entry() is bf_entry:
                                         _emit_telemetry("downloading_video", total_items=total_candidates, current_file=vid_name, file_pct=dl_pct, sub_step=1)
 
-                    dl_watch_task = asyncio.create_task(_watch_dl_bytes())
-                    try:
-                        await download_with_retry(
-                            lambda: item_src.download_file(item_creds, item, dl_dest, job),
-                            progress=job,
-                            label=vid_name,
-                        )
-                    finally:
-                        dl_watch_task.cancel()
+                    async def _download_once_into(dest_file: Path) -> tuple[Path, int]:
+                        dl_watch_task = asyncio.create_task(_watch_dl_bytes())
                         try:
-                            await dl_watch_task
-                        except asyncio.CancelledError:
-                            pass
+                            await download_with_retry(
+                                lambda: item_src.download_file(item_creds, item, dest_file, job),
+                                progress=job,
+                                label=vid_name,
+                            )
+                        finally:
+                            dl_watch_task.cancel()
+                            try:
+                                await dl_watch_task
+                            except asyncio.CancelledError:
+                                pass
+                        actual = dest_file
+                        if not actual.is_file():
+                            found = [p for p in item_tmp.glob("*") if p.is_file()]
+                            if not found:
+                                raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
+                            actual = found[0]
+                        return actual, int(actual.stat().st_size)
 
-                    dl_path = dl_dest
-                    if not dl_path.is_file():
-                        found = [p for p in item_tmp.glob("*") if p.is_file()]
-                        if not found:
-                            raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
-                        dl_path = found[0]
-                    orig_sz = dl_path.stat().st_size
+                    def _download_looks_bad(path_obj: Path, actual_bytes: int) -> str:
+                        if actual_bytes <= 0:
+                            return "file rỗng (0 bytes)"
+                        try:
+                            with path_obj.open("rb") as fh:
+                                head = fh.read(512).lstrip().lower()
+                            if any(head.startswith(p) for p in (b"<!doctype", b"<html", b"<?xml", b'{"error', b'{"errno')):
+                                return "server trả trang lỗi HTML/JSON thay vì video"
+                        except Exception:
+                            pass
+                        return ""
+
+                    dl_path, orig_sz = await _download_once_into(dl_dest)
+                    bad_reason = _download_looks_bad(dl_path, orig_sz)
+                    if bad_reason:
+                        job.log(f"[{idx}/{total_candidates}] [WARN] {vid_name} | {bad_reason}, đang tải lại...")
+                        try:
+                            dl_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        dl_path, orig_sz = await _download_once_into(dl_dest)
+                        bad_reason_2 = _download_looks_bad(dl_path, orig_sz)
+                        if bad_reason_2:
+                            raise CorruptVideoError(f"Tải về lỗi sau 2 lần thử: {bad_reason_2}")
                     job.files_downloaded += 1
 
                     await ready_q.put({
@@ -461,6 +487,9 @@ async def run_autotag_batch_job(
                         "item_tmp": item_tmp,
                         "dl_path": dl_path,
                         "orig_sz": orig_sz,
+                        "item_src": item_src,
+                        "item_creds": item_creds,
+                        "dl_dest": dl_dest,
                         "eff_target": eff_target,
                         "eff_dst": eff_dst,
                         "target_folder_obj": target_folder_obj,
@@ -569,13 +598,41 @@ async def run_autotag_batch_job(
                         pass
 
                 t0 = time.monotonic()
-                tag_data = await asyncio.to_thread(
-                    analyze_video_autotag_sync,
-                    str(dl_path),
-                    preset=preset,
-                    min_highlight_score=min_score,
-                    progress_cb=_progress_cb,
-                )
+                try:
+                    tag_data = await asyncio.to_thread(
+                        analyze_video_autotag_sync,
+                        str(dl_path),
+                        preset=preset,
+                        min_highlight_score=min_score,
+                        progress_cb=_progress_cb,
+                    )
+                except CorruptVideoError as first_corrupt_exc:
+                    retry_src = pkt.get("item_src")
+                    retry_creds = pkt.get("item_creds") or {}
+                    retry_dest = pkt.get("dl_dest") or dl_path
+                    if retry_src is None:
+                        raise
+                    job.log(f"[{idx}/{total_candidates}] [WARN] {vid_name} | {first_corrupt_exc} -> Đang tải lại để kiểm tra...")
+                    try:
+                        dl_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    await download_with_retry(
+                        lambda: retry_src.download_file(retry_creds, item, retry_dest, job),
+                        progress=job,
+                        label=vid_name,
+                    )
+                    if retry_dest.is_file():
+                        dl_path = retry_dest
+                        orig_sz = int(dl_path.stat().st_size)
+                    t0 = time.monotonic()
+                    tag_data = await asyncio.to_thread(
+                        analyze_video_autotag_sync,
+                        str(dl_path),
+                        preset=preset,
+                        min_highlight_score=min_score,
+                        progress_cb=_progress_cb,
+                    )
                 infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 infer_times_ms.append(infer_ms)
 

@@ -374,19 +374,43 @@ def _classify_context_tags_clip(rgb_frames: list[np.ndarray]) -> list[str]:
     return tags
 
 
-def _probe_video_meta(video_path: str) -> dict[str, Any]:
-    ffprobe = _find_ffmpeg_bin("ffprobe")
-    cmd = [
-        ffprobe, "-v", "error",
-        "-show_entries", "stream=codec_type,codec_name,width,height,r_frame_rate,duration,bit_rate",
-        "-show_entries", "format=duration,bit_rate",
-        "-of", "json",
-        video_path,
-    ]
-    out = subprocess.check_output(cmd, text=True, timeout=20)
-    data = json.loads(out or "{}")
+class CorruptVideoError(RuntimeError):
+    """Raised when a downloaded media file is empty, non-video, or has an unreadable container."""
+
+
+def _sniff_invalid_media_head(video_path: str) -> tuple[int, str]:
+    p = Path(video_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    size = int(p.stat().st_size)
+    if size <= 0:
+        raise CorruptVideoError("File video rỗng (0 bytes)")
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(512)
+    except Exception:
+        return size, ""
+    head_l = head.lstrip().lower()
+    text_prefixes = (b"<!doctype", b"<html", b"<?xml", b'{"error', b'{"errno', b"error ", b"403 ", b"404 ")
+    if any(head_l.startswith(pfx) for pfx in text_prefixes):
+        snippet = head_l[:80].decode("utf-8", errors="replace").replace("\n", " ").strip()
+        raise CorruptVideoError(f"File tải về là trang lỗi HTML/JSON ({size} bytes): {snippet}")
+    return size, ""
+
+
+def _parse_ffprobe_json(raw_json: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(raw_json or "{}")
+    except Exception:
+        return None
     streams = data.get("streams") or []
-    v_stream = next((s for s in streams if str(s.get("codec_type") or "") == "video"), None) or (streams[0] if streams else {})
+    v_stream = next((s for s in streams if str(s.get("codec_type") or "") == "video"), None)
+    if v_stream is None and streams:
+        first = streams[0]
+        if first.get("width") and first.get("height"):
+            v_stream = first
+    if not v_stream:
+        return None
     has_audio = any(str(s.get("codec_type") or "") == "audio" for s in streams)
     fmt = data.get("format") or {}
     dur_s = float(v_stream.get("duration") or fmt.get("duration") or 0.0)
@@ -417,6 +441,88 @@ def _probe_video_meta(video_path: str) -> dict[str, Any]:
         "bitRateKbps": br_kbps,
         "hasAudio": has_audio,
     }
+
+
+def _probe_video_cv2(video_path: str) -> dict[str, Any] | None:
+    try:
+        import cv2  # type: ignore
+    except Exception:
+        return None
+    cap = cv2.VideoCapture(video_path)
+    try:
+        if not cap.isOpened():
+            return None
+        ok, frame = cap.read()
+        if not ok or frame is None or frame.size == 0:
+            return None
+        fh, fw = frame.shape[:2]
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or fw or 640)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or fh or 360)
+        fps_val = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not (0.5 <= fps_val <= 240.0):
+            fps_val = 0.0
+        n_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        dur_s = (n_frames / fps_val) if (n_frames > 0 and fps_val > 0.5) else 0.0
+        return {
+            "durationSec": max(0.0, dur_s),
+            "width": max(16, w),
+            "height": max(16, h),
+            "fps": round(fps_val, 2) if fps_val > 0 else 0.0,
+            "codec": "",
+            "bitRateKbps": 0,
+            "hasAudio": False,
+        }
+    except Exception:
+        return None
+    finally:
+        cap.release()
+
+
+def _probe_video_meta(video_path: str) -> dict[str, Any]:
+    file_size, _ = _sniff_invalid_media_head(video_path)
+    ffprobe = _find_ffmpeg_bin("ffprobe")
+    base_entries = [
+        "-show_entries", "stream=codec_type,codec_name,width,height,r_frame_rate,duration,bit_rate",
+        "-show_entries", "format=duration,bit_rate",
+        "-of", "json",
+        video_path,
+    ]
+    attempts = [
+        [ffprobe, "-v", "error", *base_entries],
+        [
+            ffprobe, "-v", "error",
+            "-err_detect", "ignore_err",
+            "-fflags", "+genpts+igndts+discardcorrupt",
+            "-analyzeduration", "15000000",
+            "-probesize", "15000000",
+            *base_entries,
+        ],
+    ]
+    last_err = ""
+    for cmd in attempts:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+        if res.returncode == 0:
+            parsed = _parse_ffprobe_json(res.stdout)
+            if parsed is not None:
+                return parsed
+            last_err = "No video stream found in container"
+        else:
+            err_line = (res.stderr or "").strip().splitlines()
+            last_err = (err_line[-1] if err_line else f"ffprobe exit code {res.returncode}")[:220]
+
+    cv2_meta = _probe_video_cv2(video_path)
+    if cv2_meta is not None:
+        logger.warning("[Auto-Tag] ffprobe failed (%s), recovered via OpenCV VideoCapture: %s", last_err, Path(video_path).name)
+        return cv2_meta
+
+    size_mb = file_size / (1024.0 * 1024.0)
+    raise CorruptVideoError(
+        f"Không đọc được video ({size_mb:.1f} MB): {last_err or 'file hỏng hoặc sai định dạng'}"
+    )
 
 
 def _compute_scaled_dims(src_w: int, src_h: int, max_edge: int) -> tuple[int, int]:
@@ -468,6 +574,44 @@ def _extract_audio_rms_curve(video_path: str, bucket_sec: float = 1.0) -> list[f
         return []
 
 
+def _iter_cv2_frames(
+    video_path: str,
+    width: int,
+    height: int,
+    sample_fps: float,
+    *,
+    pix_fmt: str = "bgr24",
+):
+    import cv2  # type: ignore
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return
+    try:
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not (1.0 <= src_fps <= 240.0):
+            src_fps = 30.0
+        step_frames = max(1.0, src_fps / max(0.1, float(sample_fps)))
+        next_target = 0.0
+        raw_idx = 0
+        out_idx = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if raw_idx + 1e-6 >= next_target:
+                resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+                if pix_fmt == "rgb24":
+                    resized = resized[:, :, ::-1]
+                t_ms = int(round((out_idx / sample_fps) * 1000.0))
+                yield out_idx, t_ms, np.ascontiguousarray(resized)
+                out_idx += 1
+                next_target += step_frames
+            raw_idx += 1
+    finally:
+        cap.release()
+
+
 def _iter_ffmpeg_frames(
     video_path: str,
     width: int,
@@ -479,8 +623,15 @@ def _iter_ffmpeg_frames(
     ffmpeg = _find_ffmpeg_bin("ffmpeg")
     frame_bytes = width * height * 3
 
-    def _run_pipe(skip_noref: bool):
+    def _run_pipe(skip_noref: bool, tolerant: bool = False):
         cmd = [ffmpeg, "-v", "error", "-nostdin", "-threads", "0"]
+        if tolerant:
+            cmd.extend([
+                "-err_detect", "ignore_err",
+                "-fflags", "+genpts+igndts+discardcorrupt",
+                "-analyzeduration", "15000000",
+                "-probesize", "15000000",
+            ])
         if skip_noref:
             cmd.extend(["-skip_frame", "noref"])
         cmd.extend([
@@ -544,12 +695,15 @@ def _iter_ffmpeg_frames(
             reader_t.join(timeout=2.0)
 
     emitted_any = False
-    for item in _run_pipe(skip_noref=True):
+    for item in _run_pipe(skip_noref=True, tolerant=False):
         emitted_any = True
         yield item
     if not emitted_any:
-        for item in _run_pipe(skip_noref=False):
+        for item in _run_pipe(skip_noref=False, tolerant=True):
+            emitted_any = True
             yield item
+    if not emitted_any:
+        yield from _iter_cv2_frames(video_path, width, height, sample_fps, pix_fmt=pix_fmt)
 
 
 def _iter_ffmpeg_rgb_frames(
@@ -1243,6 +1397,9 @@ def analyze_video_autotag_sync(
         audio_e = audio_curve[sec_idx] if 0 <= sec_idx < len(audio_curve) else 0.0
         _apply_audio_to_record(rec, aux, audio_e)
 
+    if not frame_records:
+        raise CorruptVideoError("Không trích xuất được khung hình nào từ video (file có thể bị hỏng hoặc thiếu dữ liệu hình ảnh)")
+
     if duration_ms <= 0 and frame_records:
         duration_ms = int(frame_records[-1]["timeMs"]) + int(round(1000.0 / sample_fps))
 
@@ -1556,6 +1713,7 @@ def _build_representative_sheet(
         t_sec = max(0.0, float(item["timeMs"]) / 1000.0)
         cmd = [
             ffmpeg, "-v", "error", "-nostdin",
+            "-err_detect", "ignore_err",
             "-ss", f"{t_sec:.3f}",
             "-i", video_path,
             "-frames:v", "1",
