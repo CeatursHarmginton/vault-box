@@ -35,7 +35,7 @@ router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[D
 
 AUTOTAG_COMPANION_SLOT = "autotag.json"
 AUTOTAG_SHEET_SLOT = "autotag.sheet.bin"
-AUTOTAG_PIPELINE_VERSION = "cpu_meta_v4"
+AUTOTAG_PIPELINE_VERSION = "cpu_meta_v5"
 
 _VBSHEET_MAGIC = b"VBSHEET1"
 _VBSHEET_KEY = hashlib.sha256(b"VaultBox-AI-Metadata-Sheet-v1").digest()
@@ -305,7 +305,10 @@ def _get_mobileclip_sessions() -> dict[str, Any] | None:
             return None
 
 
-def _analyze_clip_context_and_boost(rgb_frames: list[np.ndarray]) -> tuple[list[str], float]:
+def _analyze_clip_context_and_boost(
+    rgb_frames: list[np.ndarray],
+    emb_collector: list[np.ndarray] | None = None,
+) -> tuple[list[str], float]:
     if not rgb_frames:
         return [], 0.0
     clip = _get_mobileclip_sessions()
@@ -333,6 +336,8 @@ def _analyze_clip_context_and_boost(rgb_frames: list[np.ndarray]) -> tuple[list[
 
     mean_emb = np.mean(np.stack(embs, axis=0), axis=0)
     mean_emb = mean_emb / np.maximum(np.linalg.norm(mean_emb), 1e-8)
+    if emb_collector is not None:
+        emb_collector.append(mean_emb.astype(np.float32))
     sims = mean_emb @ txt_emb.T  # cosine similarities
     logits = (sims - np.max(sims)) * 22.0
     probs = np.exp(logits)
@@ -774,6 +779,7 @@ def _merge_frames_to_segments(
     duration_ms: int,
     sample_fps: float,
     use_clip: bool = True,
+    clip_emb_collector: list[np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
     if not frame_records:
         return []
@@ -903,7 +909,7 @@ def _merge_frames_to_segments(
                 rep_rgbs.append(mid_item["rgbRef"])
             if peak_item is not mid_item and peak_item.get("rgbRef") is not None:
                 rep_rgbs.append(peak_item["rgbRef"])
-            ctx_tags, score_delta = _analyze_clip_context_and_boost(rep_rgbs)
+            ctx_tags, score_delta = _analyze_clip_context_and_boost(rep_rgbs, emb_collector=clip_emb_collector)
             for ct in ctx_tags:
                 if ct not in top_tags:
                     top_tags.append(ct)
@@ -966,6 +972,61 @@ def _build_heatmap_curve(
         hi = min(len(raw_vals), i + 2)
         smooth.append(round(sum(raw_vals[lo:hi]) / (hi - lo), 2))
     return smooth
+
+
+def _gray_to_grid8x6_unit(gray: np.ndarray) -> np.ndarray:
+    pil = Image.fromarray(gray.astype(np.uint8))
+    small = pil.resize((8, 6), Image.Resampling.BILINEAR)
+    vec = np.asarray(small, dtype=np.float32).reshape(-1)
+    vec = vec - float(np.mean(vec))
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-6:
+        vec = vec / norm
+    return vec
+
+
+def _quantize_unit_vec_b64(vec: np.ndarray) -> str:
+    scaled = np.clip(np.round(vec * 127.0), -127, 127).astype(np.int8)
+    return base64.b64encode(scaled.tobytes()).decode("ascii")
+
+
+def _build_visual_signature(
+    *,
+    frame_aux: list[dict[str, Any]],
+    duration_ms: int,
+    clip_embs: list[np.ndarray] | None = None,
+) -> dict[str, Any] | None:
+    valid_indices = [i for i, ax in enumerate(frame_aux) if ax.get("small_gray") is not None]
+    if not valid_indices:
+        return None
+    n = len(valid_indices)
+    sample_ratios = [0.10, 0.26, 0.42, 0.58, 0.74, 0.90]
+    sample_vecs: list[np.ndarray] = []
+    for r in sample_ratios:
+        pos = min(n - 1, max(0, int(round(r * (n - 1)))))
+        gray = frame_aux[valid_indices[pos]]["small_gray"]
+        sample_vecs.append(_gray_to_grid8x6_unit(gray))
+
+    mean_vec = np.mean(np.stack(sample_vecs, axis=0), axis=0)
+    mean_norm = float(np.linalg.norm(mean_vec))
+    if mean_norm > 1e-6:
+        mean_vec = mean_vec / mean_norm
+
+    sig: dict[str, Any] = {
+        "algo": "grid8x6_v1",
+        "durationMs": int(max(0, duration_ms)),
+        "meanGridB64": _quantize_unit_vec_b64(mean_vec),
+        "sampleGridsB64": _quantize_unit_vec_b64(np.concatenate(sample_vecs, axis=0)),
+        "sampleCount": len(sample_vecs),
+    }
+    if clip_embs:
+        mean_clip = np.mean(np.stack(clip_embs, axis=0), axis=0)
+        c_norm = float(np.linalg.norm(mean_clip))
+        if c_norm > 1e-6:
+            mean_clip = mean_clip / c_norm
+            sig["clipB64"] = _quantize_unit_vec_b64(mean_clip)
+            sig["clipDim"] = int(mean_clip.shape[0])
+    return sig
 
 
 def analyze_video_autotag_sync(
@@ -1088,7 +1149,10 @@ def analyze_video_autotag_sync(
     if progress_cb:
         progress_cb({"stage": "merging", "percent": 95.0, "message": "Đang gom phân đoạn & gắn thẻ ngữ cảnh..."})
 
-    segments = _merge_frames_to_segments(frame_records, duration_ms, sample_fps, use_clip=use_clip)
+    clip_embs: list[np.ndarray] = []
+    segments = _merge_frames_to_segments(
+        frame_records, duration_ms, sample_fps, use_clip=use_clip, clip_emb_collector=clip_embs
+    )
     # Free temporary RGB refs
     for r in frame_records:
         r.pop("rgbRef", None)
@@ -1104,6 +1168,7 @@ def analyze_video_autotag_sync(
         min_highlight_score=float(min_highlight_score),
     )
 
+    visual_sig = _build_visual_signature(frame_aux=frame_aux, duration_ms=duration_ms, clip_embs=clip_embs)
     key_frames_meta: dict[str, Any] | None = None
     sheet_b64 = ""
     try:
@@ -1140,6 +1205,8 @@ def analyze_video_autotag_sync(
         "curve": heatmap_curve,
         "segments": segments,
     }
+    if visual_sig:
+        out_payload["visualSignature"] = visual_sig
     if key_frames_meta:
         out_payload["keyFrames"] = key_frames_meta
     if sheet_b64:
@@ -1419,6 +1486,9 @@ def _build_representative_sheet(
     sheet.save(buf, format="WEBP", quality=88, method=4)
     masked_bytes = encode_vbsheet_bytes(buf.getvalue())
     b64_sheet = base64.b64encode(masked_bytes).decode("ascii")
+    best_frame_idx = 0
+    if frames_meta:
+        best_frame_idx = max(range(len(frames_meta)), key=lambda i: float(frames_meta[i].get("score") or 0.0))
     return {
         "slot": AUTOTAG_SHEET_SLOT,
         "cols": cols,
@@ -1426,6 +1496,7 @@ def _build_representative_sheet(
         "cellWidth": cell_w,
         "cellHeight": cell_h,
         "count": len(frames_meta),
+        "bestFrameIdx": best_frame_idx,
         "frames": frames_meta,
     }, b64_sheet
 

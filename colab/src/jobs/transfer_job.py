@@ -728,14 +728,14 @@ async def run_transfer(job: JobState) -> None:
             from .autotag_pipeline import run_autotag_batch_job
             await run_autotag_batch_job(job, dirs, source, target, options, src, dst)
             job.log(
-                f"Done: Auto-Tag CPU completed for {job.files_uploaded}/{job.files_to_download} video(s) -> VAULTDATA "
+                f"Done: AI Metadata CPU completed for {job.files_uploaded}/{job.files_to_download} video(s) -> VAULTDATA "
                 f"(skipped {job.files_skipped} item(s))"
             )
             _log_skip_summary(job)
             if job.failed_items and not job.completed_items and job.files_skipped == 0:
                 raise ProviderFailure(
                     "AUTOTAG_FAILED",
-                    f"All {len(job.failed_items)} item(s) failed during Auto-Tag CPU analysis",
+                    f"All {len(job.failed_items)} item(s) failed during AI Metadata CPU analysis",
                     {"failedItems": job.failed_items[:5]},
                 )
             job.set(status="completed", step="completed")

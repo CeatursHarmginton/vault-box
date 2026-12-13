@@ -186,11 +186,11 @@ async def run_autotag_batch_job(
 
     _emit_telemetry("installing_autotag", active=True, overall_pct=2.0, sub_step=0, stage_label="Đang cài & nạp model ONNX CPU...")
     job.set(status="running", step="optimizing", current_file="")
-    job.log(f"[Auto-Tag CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score})...")
+    job.log(f"[AI Metadata CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score})...")
     await asyncio.to_thread(ensure_autotag_installed, True, preset != "fast")
     st = get_autotag_status()
     hw_cores = int(st.get("cpuCores") or 2)
-    job.log(f"[Auto-Tag CPU] Sẵn sàng trên {hw_cores} CPU cores.")
+    job.log(f"[AI Metadata CPU] Sẵn sàng trên {hw_cores} CPU cores.")
 
     # Stage 0: Expand folders and filter video candidates
     _emit_telemetry("scanning_folders", active=True, overall_pct=3.0, sub_step=0, stage_label="Đang quét danh sách video...")
@@ -675,4 +675,4 @@ async def run_autotag_batch_job(
     if expanded_folders:
         _finish_items(job, source, expanded_folders)
     _emit_telemetry("completed", active=False, total_items=total_candidates, overall_pct=100.0, sub_step=4)
-    job.log(f"[Auto-Tag CPU] Hoàn tất batch: {job.files_uploaded} video đã gắn thẻ (tổng {time.monotonic() - t_pipeline_start:.1f}s).")
+    job.log(f"[AI Metadata CPU] Hoàn tất batch: {job.files_uploaded} video đã xuất metadata (tổng {time.monotonic() - t_pipeline_start:.1f}s).")
