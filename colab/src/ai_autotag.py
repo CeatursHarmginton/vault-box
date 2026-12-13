@@ -35,6 +35,7 @@ router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[D
 
 AUTOTAG_COMPANION_SLOT = "autotag.json"
 AUTOTAG_SHEET_SLOT = "autotag.sheet.bin"
+AUTOTAG_STORYBOARD_SLOT = "autotag.storyboard.bin"
 AUTOTAG_PIPELINE_VERSION = "cpu_meta_v5"
 
 _VBSHEET_MAGIC = b"VBSHEET1"
@@ -1029,6 +1030,90 @@ def _build_visual_signature(
     return sig
 
 
+def _compute_storyboard_dims(width: int, height: int) -> tuple[int, int]:
+    """Compute compact storyboard tile dimensions preserving portrait vs landscape orientation."""
+    w = max(16, int(width or 640))
+    h = max(16, int(height or 360))
+    if h > w:
+        tile_w = 112
+        tile_h = max(120, min(208, int(round(tile_w * (h / w)))))
+        tile_h -= tile_h % 2
+        if tile_h <= tile_w:
+            tile_h = tile_w + 16
+        return tile_w, tile_h
+    tile_w = 200
+    tile_h = max(84, min(200, int(round(tile_w * (h / w)))))
+    tile_h -= tile_h % 2
+    if tile_h > tile_w:
+        tile_h = tile_w
+    return tile_w, tile_h
+
+
+def _target_storyboard_count(duration_ms: int) -> int:
+    """Adaptive storyboard tile count (16–144 frames) scaling cleanly with video duration."""
+    if int(duration_ms or 0) <= 0:
+        return 64
+    dur_s = max(1.0, float(duration_ms) / 1000.0)
+    if dur_s <= 40.0:
+        return max(8, min(20, int(round(dur_s / 2.0))))
+    if dur_s <= 300.0:
+        return max(24, min(48, int(round(dur_s / 5.0))))
+    if dur_s <= 1800.0:
+        return max(48, min(96, int(round(dur_s / 15.0))))
+    return min(144, max(96, int(round(dur_s / 25.0))))
+
+
+def _resize_letterbox_rgb(bgr: np.ndarray, target_w: int, target_h: int) -> Image.Image:
+    rgb = bgr[:, :, ::-1]
+    im = Image.fromarray(rgb.astype(np.uint8))
+    src_w, src_h = im.size
+    if src_w <= 0 or src_h <= 0:
+        return Image.new("RGB", (target_w, target_h), (11, 15, 25))
+    scale = min(target_w / src_w, target_h / src_h)
+    new_w = max(1, int(round(src_w * scale)))
+    new_h = max(1, int(round(src_h * scale)))
+    resized = im.resize((new_w, new_h), Image.Resampling.BILINEAR)
+    if new_w == target_w and new_h == target_h:
+        return resized
+    canvas = Image.new("RGB", (target_w, target_h), (11, 15, 25))
+    canvas.paste(resized, ((target_w - new_w) // 2, (target_h - new_h) // 2))
+    return canvas
+
+
+def _encode_storyboard_sheet(
+    sb_samples: list[tuple[int, Image.Image]],
+    frame_w: int,
+    frame_h: int,
+    duration_ms: int,
+) -> tuple[dict[str, Any] | None, str]:
+    n = len(sb_samples)
+    if n < 2:
+        return None, ""
+    if frame_h > frame_w:
+        cols = min(12, max(2, int(math.ceil(math.sqrt(n * 1.4)))))
+    else:
+        cols = min(12, max(2, int(math.ceil(math.sqrt(n)))))
+    rows = int(math.ceil(n / cols))
+    sheet = Image.new("RGB", (cols * frame_w, rows * frame_h), (11, 15, 25))
+    for i, (_t_ms, im) in enumerate(sb_samples):
+        sheet.paste(im, ((i % cols) * frame_w, (i // cols) * frame_h))
+    buf = io.BytesIO()
+    sheet.save(buf, format="WEBP", quality=62, method=4)
+    masked_bytes = encode_vbsheet_bytes(buf.getvalue())
+    b64_sb = base64.b64encode(masked_bytes).decode("ascii")
+    dur_s = max(0.5, float(duration_ms or 0) / 1000.0)
+    sampling_interval = round(max(0.25, dur_s / float(n)), 4)
+    return {
+        "slot": AUTOTAG_STORYBOARD_SLOT,
+        "cols": cols,
+        "rows": rows,
+        "frameWidth": int(frame_w),
+        "frameHeight": int(frame_h),
+        "count": int(n),
+        "samplingIntervalSec": sampling_interval,
+    }, b64_sb
+
+
 def analyze_video_autotag_sync(
     video_path: str,
     *,
@@ -1078,8 +1163,23 @@ def analyze_video_autotag_sync(
         frame_records: list[dict[str, Any]] = []
         frame_aux: list[dict[str, Any]] = []
         clip_step = max(1, int(round(sample_fps * 2)))
+        sb_w, sb_h = _compute_storyboard_dims(meta["width"], meta["height"])
+        sb_target = _target_storyboard_count(duration_ms)
+        sb_interval_ms = (float(duration_ms) / float(max(1, sb_target))) if duration_ms > 0 else 0.0
+        next_sb_t_ms = 0.0
+        sb_stride = 1
+        sb_samples: list[tuple[int, Image.Image]] = []
 
         for idx, t_ms, bgr in _iter_ffmpeg_frames(video_path, scaled_w, scaled_h, sample_fps, pix_fmt="bgr24"):
+            if duration_ms > 0:
+                if float(t_ms) >= next_sb_t_ms and len(sb_samples) < 144:
+                    sb_samples.append((t_ms, _resize_letterbox_rgb(bgr, sb_w, sb_h)))
+                    next_sb_t_ms = max(next_sb_t_ms + sb_interval_ms, float(t_ms) + sb_interval_ms * 0.5)
+            elif idx % sb_stride == 0:
+                sb_samples.append((t_ms, _resize_letterbox_rgb(bgr, sb_w, sb_h)))
+                if len(sb_samples) >= 144:
+                    sb_samples = sb_samples[::2]
+                    sb_stride *= 2
             brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
 
             can_reuse = (
@@ -1186,6 +1286,15 @@ def analyze_video_autotag_sync(
         for ax in frame_aux:
             ax.pop("small_gray", None)
 
+    storyboard_meta: dict[str, Any] | None = None
+    storyboard_b64 = ""
+    try:
+        storyboard_meta, storyboard_b64 = _encode_storyboard_sheet(sb_samples, sb_w, sb_h, duration_ms)
+    except Exception as exc:
+        logger.debug("[Auto-Tag] Storyboard sheet build skipped: %s", exc)
+    finally:
+        sb_samples.clear()
+
     out_payload: dict[str, Any] = {
         "version": 2,
         "pipeline": AUTOTAG_PIPELINE_VERSION,
@@ -1211,6 +1320,10 @@ def analyze_video_autotag_sync(
         out_payload["keyFrames"] = key_frames_meta
     if sheet_b64:
         out_payload["_sheetBytesBase64"] = sheet_b64
+    if storyboard_meta:
+        out_payload["storyboard"] = storyboard_meta
+    if storyboard_b64:
+        out_payload["_storyboardBytesBase64"] = storyboard_b64
     return out_payload
 
 

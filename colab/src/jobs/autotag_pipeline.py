@@ -11,6 +11,7 @@ from typing import Any
 from ..ai_autotag import (
     AUTOTAG_COMPANION_SLOT,
     AUTOTAG_SHEET_SLOT,
+    AUTOTAG_STORYBOARD_SLOT,
     analyze_video_autotag_sync,
     cut_highlights_ffmpeg_sync,
     ensure_autotag_installed,
@@ -21,6 +22,7 @@ from ..providers.base import ProviderFailure, download_with_retry, is_skippable_
 from ..utils.media_converter import is_file_filter_enabled, should_download_file_item
 from .progress import JobCancelled, JobState
 from .vd_pool_utils import (
+    make_scoped_companion_filename,
     should_route_item_to_pool,
     upload_companion_with_pool,
     vd_pool_item_identity,
@@ -261,6 +263,14 @@ async def run_autotag_batch_job(
         candidates.append(item)
 
     total_candidates = len(candidates)
+    cand_name_counts: dict[tuple[str, str], int] = {}
+    for cand in candidates:
+        c_name = safe_name(_item_name(cand))
+        c_parent = str(cand.get("real_parent_id") or cand.get("parent_id") or target.get("folder", {}).get("id") or target.get("folder", {}).get("path") or "/")
+        c_rel = str(cand.get("_relative_path") or "").replace("\\", "/").strip("/")
+        c_dir = c_rel.rsplit("/", 1)[0] if "/" in c_rel else ""
+        nk = (f"{c_parent}:{c_dir}", c_name)
+        cand_name_counts[nk] = cand_name_counts.get(nk, 0) + 1
     job.files_to_download = total_candidates
     job.files_to_upload = total_candidates
     if total_candidates == 0:
@@ -325,7 +335,16 @@ async def run_autotag_batch_job(
                         if len(parts) > 1:
                             rel_sub_dir = "/".join(parts[:-1])
 
-                    comp_name = f"{vid_name}__{AUTOTAG_COMPANION_SLOT}"
+                    c_parent = str(item.get("real_parent_id") or item.get("parent_id") or target.get("folder", {}).get("id") or target.get("folder", {}).get("path") or "/")
+                    c_rel_raw = str(item.get("_relative_path") or "").replace("\\", "/").strip("/")
+                    c_dir_raw = c_rel_raw.rsplit("/", 1)[0] if "/" in c_rel_raw else ""
+                    is_dup_name = cand_name_counts.get((f"{c_parent}:{c_dir_raw}", vid_name), 1) > 1
+                    item_fid_clean = str(item.get("real_file_id") or item.get("id") or item.get("path") or "").strip()
+                    if item_fid_clean.startswith("id:"):
+                        item_fid_clean = item_fid_clean[3:]
+                    scoped_fid = item_fid_clean if is_dup_name else ""
+
+                    comp_name = make_scoped_companion_filename(vid_name, AUTOTAG_COMPANION_SLOT, scoped_file_id=scoped_fid)
                     vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
 
                     cur_skip_opts = _live_options(job, options)
@@ -450,6 +469,8 @@ async def run_autotag_batch_job(
                         "rel_sub_dir": rel_sub_dir,
                         "comp_name": comp_name,
                         "vd_rel_path": vd_rel_path,
+                        "scoped_fid": scoped_fid,
+                        "item_fid_clean": item_fid_clean,
                     })
                     handed_off = True
                 except JobCancelled as exc:
@@ -502,6 +523,8 @@ async def run_autotag_batch_job(
             rel_sub_dir = pkt["rel_sub_dir"]
             comp_name = pkt["comp_name"]
             vd_rel_path = pkt["vd_rel_path"]
+            scoped_fid = str(pkt.get("scoped_fid") or "")
+            item_fid_clean = str(pkt.get("item_fid_clean") or "")
 
             try:
                 job.check_cancelled()
@@ -556,7 +579,12 @@ async def run_autotag_batch_job(
                 infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 infer_times_ms.append(infer_ms)
 
+                if item_fid_clean:
+                    tag_data["sourceFileId"] = item_fid_clean
+                if orig_sz > 0:
+                    tag_data["sourceFileSize"] = int(orig_sz)
                 sheet_b64 = str(tag_data.pop("_sheetBytesBase64", "") or "")
+                storyboard_b64 = str(tag_data.pop("_storyboardBytesBase64", "") or "")
                 json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 out_json_path = item_tmp / comp_name
                 out_json_path.write_bytes(json_bytes)
@@ -614,7 +642,9 @@ async def run_autotag_batch_job(
                     try:
                         sheet_bytes = base64.b64decode(sheet_b64.encode("ascii"))
                         if sheet_bytes:
-                            sheet_comp_name = f"{vid_name}__{AUTOTAG_SHEET_SLOT}"
+                            sheet_comp_name = make_scoped_companion_filename(
+                                vid_name, AUTOTAG_SHEET_SLOT, scoped_file_id=scoped_fid
+                            )
                             vd_sheet_rel_path = f"{rel_sub_dir}/VAULTDATA/{sheet_comp_name}".lstrip("/")
                             out_sheet_path = item_tmp / sheet_comp_name
                             out_sheet_path.write_bytes(sheet_bytes)
@@ -652,6 +682,51 @@ async def run_autotag_batch_job(
                                 checker.record_uploaded(vd_sheet_rel_path, cur_opts, size=len(sheet_bytes), already_prefixed=True)
                     except Exception as sheet_exc:
                         job.log(f"[{idx}/{total_candidates}] [WARN] Lưu ảnh đại diện thất bại ({sheet_exc}), đã lưu JSON.")
+
+                if storyboard_b64:
+                    try:
+                        sb_bytes = base64.b64decode(storyboard_b64.encode("ascii"))
+                        if sb_bytes:
+                            sb_comp_name = make_scoped_companion_filename(
+                                vid_name, AUTOTAG_STORYBOARD_SLOT, scoped_file_id=scoped_fid
+                            )
+                            vd_sb_rel_path = f"{rel_sub_dir}/VAULTDATA/{sb_comp_name}".lstrip("/")
+                            out_sb_path = item_tmp / sb_comp_name
+                            out_sb_path.write_bytes(sb_bytes)
+                            sb_ref = {**target_folder_obj, "relative_path": vd_sb_rel_path}
+                            pool_ident_sb = vd_pool_item_identity(
+                                item, source, eff_target, target_folder_obj, vid_name, slot=AUTOTAG_STORYBOARD_SLOT
+                            )
+                            use_pool_sb = uploaded_json_pool or should_route_item_to_pool(
+                                vd_pool_cfg,
+                                pool_ident_sb["prov"],
+                                pool_ident_sb["acct"],
+                                category="autotag",
+                                size_bytes=len(sb_bytes),
+                            )
+                            uploaded_sb_pool, sb_pool_rec = await upload_companion_with_pool(
+                                job=job,
+                                local_path=out_sb_path,
+                                content_bytes=sb_bytes,
+                                pool_ident=pool_ident_sb,
+                                category="autotag",
+                                mime_type="application/octet-stream",
+                                vd_pool_cfg=vd_pool_cfg,
+                                use_drive_pool=use_pool_sb,
+                                active_dst=active_dst,
+                                creds=creds,
+                                upload_ref=sb_ref,
+                                vd_dir_key=vd_dir_key,
+                                vd_dir_locks=vd_dir_locks,
+                                vd_dir_ready=vd_dir_ready,
+                                log_prefix=f"[{idx}/{total_candidates}] [POOL-FALLBACK] {vid_name}",
+                            )
+                            if uploaded_sb_pool and sb_pool_rec:
+                                pool_records.append(sb_pool_rec)
+                            else:
+                                checker.record_uploaded(vd_sb_rel_path, cur_opts, size=len(sb_bytes), already_prefixed=True)
+                    except Exception as sb_exc:
+                        job.log(f"[{idx}/{total_candidates}] [WARN] Lưu storyboard thất bại ({sb_exc}), đã lưu JSON.")
 
                 hl_uploaded_name = ""
                 if auto_cut:

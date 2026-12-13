@@ -10,6 +10,23 @@ from ..providers import PROVIDERS
 from ..providers.base import ProviderFailure
 
 
+def file_id_hash_token(file_id: Any) -> str:
+    raw = str(file_id or "").strip()
+    clean = raw[3:] if raw.startswith("id:") else raw
+    if not clean:
+        return ""
+    return hashlib.sha1(clean.encode("utf-8", errors="ignore")).hexdigest()[:10]
+
+
+def make_scoped_companion_filename(source_filename: str, slot: str, *, scoped_file_id: str = "") -> str:
+    clean_src = PurePosixPath(str(source_filename or "").replace("\\", "/")).name.strip()
+    clean_slot = str(slot or "").strip().lstrip("_/")
+    tok = file_id_hash_token(scoped_file_id)
+    if tok:
+        return f"{clean_src}__fid.{tok}__{clean_slot}"
+    return f"{clean_src}__{clean_slot}"
+
+
 def vd_pool_norm_parent(prov: str, parent_id: Any) -> str:
     raw = str(parent_id or "").strip()
     if prov == "terabox":
