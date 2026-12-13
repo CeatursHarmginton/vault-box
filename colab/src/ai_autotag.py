@@ -1114,7 +1114,6 @@ def analyze_video_autotag_sync(
             frame_aux=frame_aux,
             segments=segments,
             duration_ms=duration_ms,
-            max_frames=8,
         )
     except Exception as exc:
         logger.debug("[Auto-Tag] Representative sheet extraction skipped: %s", exc)
@@ -1252,13 +1251,22 @@ def _build_video_meta_and_summary(
     return video_meta, summary_meta
 
 
+def _adaptive_keyframe_count(duration_ms: int) -> int:
+    dur_s = max(0.0, float(duration_ms or 0) / 1000.0)
+    if dur_s >= 15 * 60:
+        return 16
+    if dur_s >= 3 * 60:
+        return 12
+    return 8
+
+
 def _select_diverse_keyframe_candidates(
     *,
     frame_records: list[dict[str, Any]],
     frame_aux: list[dict[str, Any]],
     segments: list[dict[str, Any]],
     duration_ms: int,
-    max_frames: int = 8,
+    max_frames: int = 12,
 ) -> list[dict[str, Any]]:
     if not frame_records:
         return []
@@ -1293,9 +1301,10 @@ def _select_diverse_keyframe_candidates(
     if not cands:
         return []
     cands.sort(key=lambda x: x["rankScore"], reverse=True)
-    min_gap_ms = max(2500, int(max(duration_ms, 1000) / 14))
+    min_gap_ms = max(2000, int(max(duration_ms, 1000) / max(12, max_frames + 6)))
 
     picked: list[dict[str, Any]] = []
+    picked_times: set[int] = set()
     # Pass 1: strict time separation + visual diversity (avoids duplicate camera angles)
     for c in cands:
         if len(picked) >= max_frames:
@@ -1304,20 +1313,26 @@ def _select_diverse_keyframe_candidates(
             continue
         c_gray = c.get("gray")
         if c_gray is not None and any(
-            p.get("gray") is not None and float(np.mean(np.abs(c_gray.astype(np.int16) - p["gray"].astype(np.int16)))) < 6.5
+            p.get("gray") is not None and float(np.mean(np.abs(c_gray.astype(np.int16) - p["gray"].astype(np.int16)))) < 6.0
             for p in picked
         ):
             continue
         picked.append(c)
+        picked_times.add(c["timeMs"])
 
-    # Pass 2: relax visual similarity if video was short/monotonous, keep time gap
-    if len(picked) < min(4, len(cands)):
+    # Pass 2: relax visual similarity if needed to fill desired count cleanly
+    target_fill = min(max_frames, len(cands))
+    if len(picked) < target_fill:
+        relaxed_gap = max(1400, min_gap_ms // 2)
         for c in cands:
-            if len(picked) >= max_frames:
+            if len(picked) >= target_fill:
                 break
-            if any(abs(c["timeMs"] - p["timeMs"]) < max(1500, min_gap_ms // 2) for p in picked):
+            if c["timeMs"] in picked_times:
+                continue
+            if any(abs(c["timeMs"] - p["timeMs"]) < relaxed_gap for p in picked):
                 continue
             picked.append(c)
+            picked_times.add(c["timeMs"])
 
     picked.sort(key=lambda x: x["timeMs"])
     return picked
@@ -1331,17 +1346,18 @@ def _build_representative_sheet(
     frame_aux: list[dict[str, Any]],
     segments: list[dict[str, Any]],
     duration_ms: int,
-    max_frames: int = 8,
+    max_frames: int | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     if not video_path or not Path(video_path).is_file():
         return None, ""
 
+    eff_max_frames = int(max_frames) if max_frames is not None else _adaptive_keyframe_count(duration_ms)
     picked = _select_diverse_keyframe_candidates(
         frame_records=frame_records,
         frame_aux=frame_aux,
         segments=segments,
         duration_ms=duration_ms,
-        max_frames=max_frames,
+        max_frames=eff_max_frames,
     )
     if not picked:
         return None, ""
@@ -1349,8 +1365,9 @@ def _build_representative_sheet(
     ffmpeg = _find_ffmpeg_bin("ffmpeg")
     src_w = max(16, int(meta.get("width") or 640))
     src_h = max(16, int(meta.get("height") or 360))
-    cell_w = 480 if src_w >= src_h else 320
-    cell_h = max(180, min(480, int(round(cell_w * (src_h / src_w)))))
+    cell_w = 640 if src_w >= src_h else 480
+    max_cell_h = 640 if src_w >= src_h else 720
+    cell_h = max(240, min(max_cell_h, int(round(cell_w * (src_h / src_w)))))
     cell_w -= cell_w % 2
     cell_h -= cell_h % 2
 
@@ -1399,7 +1416,7 @@ def _build_representative_sheet(
         })
 
     buf = io.BytesIO()
-    sheet.save(buf, format="WEBP", quality=80, method=4)
+    sheet.save(buf, format="WEBP", quality=88, method=4)
     masked_bytes = encode_vbsheet_bytes(buf.getvalue())
     b64_sheet = base64.b64encode(masked_bytes).decode("ascii")
     return {
