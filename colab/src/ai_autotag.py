@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import io
 import json
 import logging
 import math
@@ -31,7 +34,35 @@ logger = logging.getLogger("vaultbox.colab.ai_autotag")
 router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[Depends(require_token)])
 
 AUTOTAG_COMPANION_SLOT = "autotag.json"
-AUTOTAG_PIPELINE_VERSION = "cpu_fast_v3"
+AUTOTAG_SHEET_SLOT = "autotag.sheet.bin"
+AUTOTAG_PIPELINE_VERSION = "cpu_meta_v4"
+
+_VBSHEET_MAGIC = b"VBSHEET1"
+_VBSHEET_KEY = hashlib.sha256(b"VaultBox-AI-Metadata-Sheet-v1").digest()
+
+
+def encode_vbsheet_bytes(webp_bytes: bytes) -> bytes:
+    if not webp_bytes:
+        return b""
+    n = len(webp_bytes)
+    mask = (_VBSHEET_KEY * ((n // len(_VBSHEET_KEY)) + 1))[:n]
+    xored = (int.from_bytes(webp_bytes, "little") ^ int.from_bytes(mask, "little")).to_bytes(n, "little")
+    return _VBSHEET_MAGIC + xored
+
+
+def decode_vbsheet_bytes(raw_bytes: bytes) -> bytes:
+    if not raw_bytes:
+        return b""
+    if raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:16]:
+        return raw_bytes
+    if not raw_bytes.startswith(_VBSHEET_MAGIC):
+        raise ValueError("Invalid VBSHEET binary header")
+    payload = raw_bytes[len(_VBSHEET_MAGIC):]
+    n = len(payload)
+    if n == 0:
+        return b""
+    mask = (_VBSHEET_KEY * ((n // len(_VBSHEET_KEY)) + 1))[:n]
+    return (int.from_bytes(payload, "little") ^ int.from_bytes(mask, "little")).to_bytes(n, "little")
 
 AUTOTAG_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {"sample_fps": 0.5, "nudenet_model": "320n", "use_clip": False, "max_edge": 320, "delta_thresh": 1.6, "max_reuse_ms": 4000},
@@ -341,21 +372,45 @@ def _probe_video_meta(video_path: str) -> dict[str, Any]:
     ffprobe = _find_ffmpeg_bin("ffprobe")
     cmd = [
         ffprobe, "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,duration",
-        "-show_entries", "format=duration",
+        "-show_entries", "stream=codec_type,codec_name,width,height,r_frame_rate,duration,bit_rate",
+        "-show_entries", "format=duration,bit_rate",
         "-of", "json",
         video_path,
     ]
     out = subprocess.check_output(cmd, text=True, timeout=20)
     data = json.loads(out or "{}")
-    streams = data.get("streams") or [{}]
-    st = streams[0] if streams else {}
+    streams = data.get("streams") or []
+    v_stream = next((s for s in streams if str(s.get("codec_type") or "") == "video"), None) or (streams[0] if streams else {})
+    has_audio = any(str(s.get("codec_type") or "") == "audio" for s in streams)
     fmt = data.get("format") or {}
-    dur_s = float(st.get("duration") or fmt.get("duration") or 0.0)
-    w = int(st.get("width") or 640)
-    h = int(st.get("height") or 360)
-    return {"durationSec": max(0.0, dur_s), "width": w, "height": h}
+    dur_s = float(v_stream.get("duration") or fmt.get("duration") or 0.0)
+    w = int(v_stream.get("width") or 640)
+    h = int(v_stream.get("height") or 360)
+    codec = str(v_stream.get("codec_name") or "").lower()
+    raw_fps = str(v_stream.get("r_frame_rate") or "0/1")
+    fps_val = 0.0
+    try:
+        if "/" in raw_fps:
+            num, den = raw_fps.split("/", 1)
+            fps_val = round(float(num) / max(1.0, float(den)), 2)
+        else:
+            fps_val = round(float(raw_fps), 2)
+    except Exception:
+        fps_val = 0.0
+    br_raw = v_stream.get("bit_rate") or fmt.get("bit_rate") or 0
+    try:
+        br_kbps = int(round(int(br_raw) / 1000.0))
+    except Exception:
+        br_kbps = 0
+    return {
+        "durationSec": max(0.0, dur_s),
+        "width": w,
+        "height": h,
+        "fps": fps_val,
+        "codec": codec,
+        "bitRateKbps": br_kbps,
+        "hasAudio": has_audio,
+    }
 
 
 def _compute_scaled_dims(src_w: int, src_h: int, max_edge: int) -> tuple[int, int]:
@@ -996,6 +1051,7 @@ def analyze_video_autotag_sync(
                 precomputed_motion=(brightness, lap_var, motion_score, small_gray),
             )
             rec["timeMs"] = t_ms
+            aux["small_gray"] = small_gray
             if use_clip and (idx % clip_step == 0 or rec["score"] >= 5.1):
                 rec["rgbRef"] = bgr[:, :, ::-1].copy()
             frame_records.append(rec)
@@ -1040,8 +1096,34 @@ def analyze_video_autotag_sync(
     highlight_count = sum(1 for s in segments if float(s.get("score") or 0.0) >= float(min_highlight_score))
     elapsed_total = round(time.time() - t_start, 2)
     heatmap_curve = _build_heatmap_curve(frame_records, duration_ms, target_points=120)
-    return {
-        "version": 1,
+    video_meta, summary_meta = _build_video_meta_and_summary(
+        meta=meta,
+        frame_aux=frame_aux,
+        segments=segments,
+        duration_ms=duration_ms,
+        min_highlight_score=float(min_highlight_score),
+    )
+
+    key_frames_meta: dict[str, Any] | None = None
+    sheet_b64 = ""
+    try:
+        key_frames_meta, sheet_b64 = _build_representative_sheet(
+            video_path=video_path,
+            meta=meta,
+            frame_records=frame_records,
+            frame_aux=frame_aux,
+            segments=segments,
+            duration_ms=duration_ms,
+            max_frames=8,
+        )
+    except Exception as exc:
+        logger.debug("[Auto-Tag] Representative sheet extraction skipped: %s", exc)
+    finally:
+        for ax in frame_aux:
+            ax.pop("small_gray", None)
+
+    out_payload: dict[str, Any] = {
+        "version": 2,
         "pipeline": AUTOTAG_PIPELINE_VERSION,
         "preset": preset,
         "durationMs": duration_ms,
@@ -1054,9 +1136,281 @@ def analyze_video_autotag_sync(
         },
         "minHighlightScore": float(min_highlight_score),
         "highlightCount": highlight_count,
+        "videoMeta": video_meta,
+        "summary": summary_meta,
         "curve": heatmap_curve,
         "segments": segments,
     }
+    if key_frames_meta:
+        out_payload["keyFrames"] = key_frames_meta
+    if sheet_b64:
+        out_payload["_sheetBytesBase64"] = sheet_b64
+    return out_payload
+
+
+def _resolution_tier_label(w: int, h: int) -> str:
+    long_edge = max(int(w or 0), int(h or 0))
+    short_edge = min(int(w or 0), int(h or 0))
+    if long_edge >= 3800 or short_edge >= 2100:
+        return "4K"
+    if short_edge >= 1400:
+        return "1440p"
+    if short_edge >= 1000:
+        return "1080p"
+    if short_edge >= 700:
+        return "720p"
+    if short_edge >= 460:
+        return "480p"
+    return "SD"
+
+
+def _build_video_meta_and_summary(
+    *,
+    meta: dict[str, Any],
+    frame_aux: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+    duration_ms: int,
+    min_highlight_score: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    w = int(meta.get("width") or 640)
+    h = int(meta.get("height") or 360)
+    laps = [float(a.get("lap_var") or 0.0) for a in frame_aux]
+    brights = [float(a.get("brightness") or 0.0) for a in frame_aux]
+    avg_lap = (sum(laps) / len(laps)) if laps else 60.0
+    avg_bright = (sum(brights) / len(brights)) if brights else 0.45
+
+    sharp_score = round(min(10.0, max(1.0, avg_lap / 28.0)), 1)
+    sharp_lbl = "Sắc nét" if avg_lap >= 95.0 else ("Khá nét" if avg_lap >= 40.0 else "Hơi mờ")
+    light_score = round(min(10.0, max(1.0, (1.0 - abs(avg_bright - 0.48) * 1.4) * 10.0)), 1)
+    light_lbl = "Sáng rõ" if avg_bright >= 0.24 else ("Trung bình" if avg_bright >= 0.13 else "Thiếu sáng")
+
+    video_meta = {
+        "width": w,
+        "height": h,
+        "resolutionLabel": _resolution_tier_label(w, h),
+        "orientation": "portrait" if h > w else "landscape",
+        "fps": float(meta.get("fps") or 0.0),
+        "codec": str(meta.get("codec") or ""),
+        "bitRateKbps": int(meta.get("bitRateKbps") or 0),
+        "hasAudio": bool(meta.get("hasAudio", True)),
+        "sharpnessScore": sharp_score,
+        "sharpnessLabel": sharp_lbl,
+        "lightingScore": light_score,
+        "lightingLabel": light_lbl,
+    }
+
+    total_seg_dur = sum(max(1, int(s.get("endMs") or 0) - int(s.get("startMs") or 0)) for s in segments)
+    eff_dur = max(1, duration_ms, total_seg_dur)
+    hl_dur = sum(
+        max(1, int(s.get("endMs") or 0) - int(s.get("startMs") or 0))
+        for s in segments
+        if float(s.get("score") or 0.0) >= min_highlight_score
+    )
+    hl_ratio = round(min(100.0, (hl_dur / eff_dur) * 100.0), 1)
+
+    # Top-30% weighted score so long calm intros don't sink intense videos
+    if segments:
+        sorted_segs = sorted(
+            segments,
+            key=lambda s: float(s.get("score") or 0.0),
+            reverse=True,
+        )
+        top_slice = sorted_segs[: max(1, math.ceil(len(sorted_segs) * 0.35))]
+        w_sum = 0.0
+        d_sum = 0
+        for s in top_slice:
+            d = max(1000, int(s.get("endMs") or 0) - int(s.get("startMs") or 0))
+            w_sum += float(s.get("score") or 0.0) * d
+            d_sum += d
+        overall_score = round(w_sum / max(1, d_sum), 1)
+        peak_seg = sorted_segs[0]
+        peak_moment = {
+            "timeMs": int(peak_seg.get("thumbnailTimeMs") or peak_seg.get("startMs") or 0),
+            "score": float(peak_seg.get("peakScore") or peak_seg.get("score") or 0.0),
+            "category": str(peak_seg.get("category") or "talk_intro"),
+        }
+    else:
+        overall_score = 0.0
+        peak_moment = None
+
+    tag_weights: dict[str, float] = {}
+    for s in segments:
+        if s.get("category") in ("static_outro",):
+            continue
+        dur_w = max(1.0, (int(s.get("endMs") or 0) - int(s.get("startMs") or 0)) / 1000.0)
+        sc_w = max(0.3, float(s.get("score") or 1.0) / 5.0)
+        for t in (s.get("tags") or []):
+            tag_weights[t] = tag_weights.get(t, 0.0) + dur_w * sc_w
+    top_tags = [k for k, _ in sorted(tag_weights.items(), key=lambda kv: kv[1], reverse=True)[:7]]
+
+    summary_meta = {
+        "overallScore": overall_score,
+        "highlightRatio": hl_ratio,
+        "topTags": top_tags,
+        "peakMoment": peak_moment,
+    }
+    return video_meta, summary_meta
+
+
+def _select_diverse_keyframe_candidates(
+    *,
+    frame_records: list[dict[str, Any]],
+    frame_aux: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+    duration_ms: int,
+    max_frames: int = 8,
+) -> list[dict[str, Any]]:
+    if not frame_records:
+        return []
+    seg_lookup = []
+    for s in segments:
+        seg_lookup.append((int(s.get("startMs") or 0), int(s.get("endMs") or 0), str(s.get("category") or "talk_intro"), list(s.get("tags") or [])))
+
+    def _find_seg_meta(t_ms: int) -> tuple[str, list[str]]:
+        for s_ms, e_ms, cat, tags in seg_lookup:
+            if s_ms <= t_ms <= e_ms:
+                return cat, tags
+        return "talk_intro", []
+
+    cands: list[dict[str, Any]] = []
+    for rec, aux in zip(frame_records, frame_aux):
+        if rec.get("isDarkOrBlur") or rec.get("category") == "static_outro":
+            continue
+        t_ms = int(rec.get("timeMs") or 0)
+        sc = float(rec.get("score") or 0.0)
+        lap = float(aux.get("lap_var") or 0.0)
+        cat, seg_tags = _find_seg_meta(t_ms)
+        rank_score = sc * 1.4 + min(1.5, lap / 140.0) + (0.4 if cat in ("action_climax", "action_main") else 0.0)
+        cands.append({
+            "timeMs": t_ms,
+            "score": round(sc, 1),
+            "category": cat if cat != "talk_intro" else str(rec.get("category") or cat),
+            "tags": seg_tags[:4] or list(rec.get("tags") or [])[:4],
+            "rankScore": rank_score,
+            "gray": aux.get("small_gray"),
+        })
+
+    if not cands:
+        return []
+    cands.sort(key=lambda x: x["rankScore"], reverse=True)
+    min_gap_ms = max(2500, int(max(duration_ms, 1000) / 14))
+
+    picked: list[dict[str, Any]] = []
+    # Pass 1: strict time separation + visual diversity (avoids duplicate camera angles)
+    for c in cands:
+        if len(picked) >= max_frames:
+            break
+        if any(abs(c["timeMs"] - p["timeMs"]) < min_gap_ms for p in picked):
+            continue
+        c_gray = c.get("gray")
+        if c_gray is not None and any(
+            p.get("gray") is not None and float(np.mean(np.abs(c_gray.astype(np.int16) - p["gray"].astype(np.int16)))) < 6.5
+            for p in picked
+        ):
+            continue
+        picked.append(c)
+
+    # Pass 2: relax visual similarity if video was short/monotonous, keep time gap
+    if len(picked) < min(4, len(cands)):
+        for c in cands:
+            if len(picked) >= max_frames:
+                break
+            if any(abs(c["timeMs"] - p["timeMs"]) < max(1500, min_gap_ms // 2) for p in picked):
+                continue
+            picked.append(c)
+
+    picked.sort(key=lambda x: x["timeMs"])
+    return picked
+
+
+def _build_representative_sheet(
+    *,
+    video_path: str,
+    meta: dict[str, Any],
+    frame_records: list[dict[str, Any]],
+    frame_aux: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+    duration_ms: int,
+    max_frames: int = 8,
+) -> tuple[dict[str, Any] | None, str]:
+    if not video_path or not Path(video_path).is_file():
+        return None, ""
+
+    picked = _select_diverse_keyframe_candidates(
+        frame_records=frame_records,
+        frame_aux=frame_aux,
+        segments=segments,
+        duration_ms=duration_ms,
+        max_frames=max_frames,
+    )
+    if not picked:
+        return None, ""
+
+    ffmpeg = _find_ffmpeg_bin("ffmpeg")
+    src_w = max(16, int(meta.get("width") or 640))
+    src_h = max(16, int(meta.get("height") or 360))
+    cell_w = 480 if src_w >= src_h else 320
+    cell_h = max(180, min(480, int(round(cell_w * (src_h / src_w)))))
+    cell_w -= cell_w % 2
+    cell_h -= cell_h % 2
+
+    extracted_cells: list[tuple[dict[str, Any], Image.Image]] = []
+    for item in picked:
+        t_sec = max(0.0, float(item["timeMs"]) / 1000.0)
+        cmd = [
+            ffmpeg, "-v", "error", "-nostdin",
+            "-ss", f"{t_sec:.3f}",
+            "-i", video_path,
+            "-frames:v", "1",
+            "-vf", f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:color=#0b0f19",
+            "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+        ]
+        try:
+            png_bytes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=12)
+            if not png_bytes:
+                continue
+            im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+            if im.size != (cell_w, cell_h):
+                im = im.resize((cell_w, cell_h), Image.Resampling.BILINEAR)
+            extracted_cells.append((item, im))
+        except Exception:
+            continue
+
+    if not extracted_cells:
+        return None, ""
+
+    n = len(extracted_cells)
+    cols = 4 if n >= 7 else (3 if n >= 5 else min(n, 4))
+    rows = int(math.ceil(n / cols))
+    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (11, 15, 25))
+    frames_meta: list[dict[str, Any]] = []
+    for i, (item, im) in enumerate(extracted_cells):
+        c_idx = i % cols
+        r_idx = i // cols
+        sheet.paste(im, (c_idx * cell_w, r_idx * cell_h))
+        frames_meta.append({
+            "idx": i,
+            "col": c_idx,
+            "row": r_idx,
+            "timeMs": int(item["timeMs"]),
+            "score": float(item["score"]),
+            "category": str(item["category"]),
+            "tags": list(item.get("tags") or []),
+        })
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="WEBP", quality=80, method=4)
+    masked_bytes = encode_vbsheet_bytes(buf.getvalue())
+    b64_sheet = base64.b64encode(masked_bytes).decode("ascii")
+    return {
+        "slot": AUTOTAG_SHEET_SLOT,
+        "cols": cols,
+        "rows": rows,
+        "cellWidth": cell_w,
+        "cellHeight": cell_h,
+        "count": len(frames_meta),
+        "frames": frames_meta,
+    }, b64_sheet
 
 
 def cut_highlights_ffmpeg_sync(

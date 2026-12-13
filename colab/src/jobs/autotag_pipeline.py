@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shutil
 import time
@@ -9,6 +10,7 @@ from typing import Any
 
 from ..ai_autotag import (
     AUTOTAG_COMPANION_SLOT,
+    AUTOTAG_SHEET_SLOT,
     analyze_video_autotag_sync,
     cut_highlights_ffmpeg_sync,
     ensure_autotag_installed,
@@ -528,13 +530,14 @@ async def run_autotag_batch_job(
                 infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 infer_times_ms.append(infer_ms)
 
+                sheet_b64 = str(tag_data.pop("_sheetBytesBase64", "") or "")
                 json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 out_json_path = item_tmp / comp_name
                 out_json_path.write_bytes(json_bytes)
 
                 bf_entry.update({
                     "activePhase": "upload",
-                    "stage": "Đang lưu autotag.json vào VAULTDATA...",
+                    "stage": "Đang lưu AI Metadata & Keyframes vào VAULTDATA...",
                     "subStage": "uploading_vaultdata",
                     "percent": 92.0,
                     "spatialPercent": 100.0,
@@ -556,6 +559,20 @@ async def run_autotag_batch_job(
                     await active_dst.upload_file(creds, out_json_path, upload_ref, job)
 
                 checker.record_uploaded(vd_rel_path, live_opts, size=len(json_bytes), already_prefixed=True)
+
+                if sheet_b64:
+                    try:
+                        sheet_bytes = base64.b64decode(sheet_b64.encode("ascii"))
+                        if sheet_bytes:
+                            sheet_comp_name = f"{vid_name}__{AUTOTAG_SHEET_SLOT}"
+                            vd_sheet_rel_path = f"{rel_sub_dir}/VAULTDATA/{sheet_comp_name}".lstrip("/")
+                            out_sheet_path = item_tmp / sheet_comp_name
+                            out_sheet_path.write_bytes(sheet_bytes)
+                            sheet_ref = {**target_folder_obj, "relative_path": vd_sheet_rel_path}
+                            await active_dst.upload_file(creds, out_sheet_path, sheet_ref, job)
+                            checker.record_uploaded(vd_sheet_rel_path, live_opts, size=len(sheet_bytes), already_prefixed=True)
+                    except Exception as sheet_exc:
+                        job.log(f"[{idx}/{total_candidates}] [WARN] Lưu ảnh đại diện thất bại ({sheet_exc}), đã lưu JSON.")
 
                 hl_uploaded_name = ""
                 if auto_cut:
