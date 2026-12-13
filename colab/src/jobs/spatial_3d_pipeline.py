@@ -31,6 +31,12 @@ from ..providers.base import ProviderFailure, download_with_retry, is_skippable_
 from ..utils.image_optimizer import IMAGE_EXTENSIONS
 from ..utils.media_converter import is_file_filter_enabled, should_download_file_item
 from .progress import JobCancelled, JobState
+from .vd_pool_utils import (
+    is_pool_quota_exc as _is_pool_quota_exc,
+    should_route_item_to_pool as _shared_should_route_item_to_pool,
+    vd_pool_item_identity as _shared_vd_pool_item_identity,
+    vd_pool_norm_parent as _vd_pool_norm_parent,
+)
 
 PREFETCH_DOWNLOAD_CONCURRENCY = 4
 UPLOAD_VAULTDATA_CONCURRENCY = 4
@@ -74,18 +80,6 @@ def _is_retryable_upload_exc(exc: BaseException) -> bool:
     return isinstance(exc, (httpx.HTTPError, TimeoutError, OSError))
 
 
-def _vd_pool_norm_parent(prov: str, parent_id: Any) -> str:
-    raw = str(parent_id or "").strip()
-    if prov == "terabox":
-        if not raw or raw == "/":
-            return "/"
-        return posixpath.normpath("/" + raw.replace("\\", "/").lstrip("/"))
-    if prov == "drive":
-        clean = raw[3:] if raw.startswith("id:") else raw
-        return clean or "root"
-    return raw
-
-
 def _vd_pool_item_identity(
     item: dict[str, Any],
     source: dict[str, Any],
@@ -93,78 +87,26 @@ def _vd_pool_item_identity(
     target_folder_obj: dict[str, Any],
     item_name: str,
 ) -> dict[str, str]:
-    prov = str(item.get("_source_provider") or eff_target.get("provider") or source.get("provider") or "").strip().lower()
-    acct = str(item.get("_source_account_id") or eff_target.get("accountId") or eff_target.get("account_id") or source.get("accountId") or source.get("account_id") or "").strip()
-    raw_parent = item.get("real_parent_id") or item.get("parent_id") or target_folder_obj.get("path") or target_folder_obj.get("id") or ""
-    norm_parent = _vd_pool_norm_parent(prov, raw_parent)
     clean_name = PurePosixPath(str(item_name or "").replace("\\", "/")).name.strip()
-    raw_fid = str(item.get("real_file_id") or item.get("path") or item.get("id") or "").strip()
-    raw_fs = str(item.get("fs_id") or "").strip()
-    if raw_fs in {"0", "None", "null", "undefined"}:
-        raw_fs = ""
-
-    fallback_path = ""
-    if prov == "terabox":
-        if raw_fid.startswith("fs:") and len(raw_fid) > 3:
-            raw_fs = raw_fs or raw_fid[3:]
-        if raw_fid.startswith("/"):
-            fallback_path = posixpath.normpath("/" + raw_fid.lstrip("/"))
-        elif clean_name:
-            base_dir = "/" if norm_parent in {"", "/"} else norm_parent.rstrip("/")
-            fallback_path = f"{base_dir}/{clean_name}" if base_dir != "/" else f"/{clean_name}"
-        if raw_fs:
-            stable_id = f"fs:{raw_fs}"
-        elif fallback_path:
-            stable_id = f"path:{fallback_path}"
-        else:
-            stable_id = f"name:{norm_parent}|{clean_name}"
-    else:
-        clean_id = raw_fid[3:] if raw_fid.startswith("id:") else raw_fid
-        if clean_id and not clean_id.startswith("vault:"):
-            stable_id = clean_id
-        else:
-            stable_id = f"name:{norm_parent}|{clean_name}"
-
     slot = VIDEO_DEPTH_COMPANION_SLOT if _is_supported_spatial_video(clean_name) else VBSPLAT_COMPANION_SLOT
-    raw_key = f"{prov}:{acct}:{stable_id}"
-    key_hash = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:24]
-    shard = key_hash[:2]
-    return {
-        "prov": prov,
-        "acct": acct,
-        "parent_id": norm_parent,
-        "filename": clean_name,
-        "stable_id": stable_id,
-        "fallback_path": fallback_path,
-        "slot": slot,
-        "key_hash": key_hash,
-        "shard": shard,
-        "pool_filename": f"{key_hash}__{slot}",
-    }
+    return _shared_vd_pool_item_identity(
+        item,
+        source,
+        eff_target,
+        target_folder_obj,
+        item_name,
+        slot=slot,
+    )
 
 
 def _should_route_item_to_pool(vd_pool_cfg: dict[str, Any], prov: str, acct: str) -> bool:
-    if not isinstance(vd_pool_cfg, dict) or not vd_pool_cfg.get("enabled"):
-        return False
-    pool_acct = str(vd_pool_cfg.get("pool_account_id") or "").strip()
-    if not (pool_acct and vd_pool_cfg.get("shards_folder_id") and vd_pool_cfg.get("credentials")):
-        return False
-    if prov in {"", "local"} or (prov == "drive" and acct == pool_acct):
-        return False
-    ro_set = {str(x).strip() for x in (vd_pool_cfg.get("readonly_accounts") or []) if str(x or "").strip()}
-    if acct and acct in ro_set:
-        return True
-    mode = str(vd_pool_cfg.get("mode") or "offload_heavy").strip().lower()
-    if mode == "always":
-        return True
-    if mode == "offload_heavy" and prov == "terabox":
-        return True
-    return bool(vd_pool_cfg.get("use_pool"))
-
-
-def _is_pool_quota_exc(exc: BaseException) -> bool:
-    msg = str(exc or "").lower()
-    return any(tok in msg for tok in ("quota", "insufficient", "storage", "full", "507", "space", "exceeded", "readonly", "read-only"))
+    return _shared_should_route_item_to_pool(
+        vd_pool_cfg,
+        prov,
+        acct,
+        category="spatial3d",
+        size_bytes=1_000_000,
+    )
 
 
 def make_spatial_companion_name(source_filename: str) -> str:

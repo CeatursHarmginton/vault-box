@@ -20,6 +20,11 @@ from ..providers import PROVIDERS
 from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name
 from ..utils.media_converter import is_file_filter_enabled, should_download_file_item
 from .progress import JobCancelled, JobState
+from .vd_pool_utils import (
+    should_route_item_to_pool,
+    upload_companion_with_pool,
+    vd_pool_item_identity,
+)
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".wmv"}
 
@@ -323,18 +328,39 @@ async def run_autotag_batch_job(
                     comp_name = f"{vid_name}__{AUTOTAG_COMPANION_SLOT}"
                     vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
 
+                    cur_skip_opts = _live_options(job, options)
+                    vd_pool_skip_cfg = cur_skip_opts.get("_vd_pool") or {}
+                    pool_ident_skip = vd_pool_item_identity(
+                        item, source, eff_target, target_folder_obj, vid_name, slot=AUTOTAG_COMPANION_SLOT
+                    )
+                    existing_pool_keys = set(vd_pool_skip_cfg.get("existing_keys") or [])
+                    pool_hit = (
+                        bool(vd_pool_skip_cfg.get("enabled"))
+                        and (
+                            f"{pool_ident_skip['acct']}|{pool_ident_skip['stable_id']}|{AUTOTAG_COMPANION_SLOT}" in existing_pool_keys
+                            or (
+                                bool(pool_ident_skip["fallback_path"])
+                                and f"{pool_ident_skip['acct']}|path:{pool_ident_skip['fallback_path']}|{AUTOTAG_COMPANION_SLOT}" in existing_pool_keys
+                            )
+                        )
+                    )
+
                     if skip_existing:
-                        try:
-                            exists_already = await checker.relative_path_exists(vd_rel_path, live_opts, already_prefixed=True)
-                        except Exception:
-                            exists_already = False
+                        if pool_hit:
+                            exists_already = True
+                        else:
+                            try:
+                                exists_already = await checker.relative_path_exists(vd_rel_path, live_opts, already_prefixed=True)
+                            except Exception:
+                                exists_already = False
                         if exists_already:
+                            skip_where = "Drive Pool" if pool_hit else "VAULTDATA"
                             job.files_skipped += 1
                             done_count += 1
-                            bf_entry.update({"status": "skipped", "skipReason": "Đã có autotag.json trong VAULTDATA", "percent": 100.0})
-                            _record_optimized_skip(job, item, "Skipped (Already Auto-Tagged)")
+                            bf_entry.update({"status": "skipped", "skipReason": f"Đã có autotag.json trong {skip_where}", "percent": 100.0})
+                            _record_optimized_skip(job, item, f"Skipped (Already in {skip_where})")
                             _finish_items(job, source, [item])
-                            job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong VAULTDATA")
+                            job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong {skip_where}")
                             cur_primary = _pick_active_entry()
                             if cur_primary is None or cur_primary.get("activePhase") == "download":
                                 _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=1)
@@ -547,18 +573,42 @@ async def run_autotag_batch_job(
                 active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
                 creds = eff_target.get("credentials") or {}
                 upload_ref = {**target_folder_obj, "relative_path": vd_rel_path}
-
+                cur_opts = _live_options(job, options)
+                vd_pool_cfg = cur_opts.get("_vd_pool") or {}
+                pool_ident_json = vd_pool_item_identity(
+                    item, source, eff_target, target_folder_obj, vid_name, slot=AUTOTAG_COMPANION_SLOT
+                )
+                use_pool_json = should_route_item_to_pool(
+                    vd_pool_cfg,
+                    pool_ident_json["prov"],
+                    pool_ident_json["acct"],
+                    category="autotag",
+                    size_bytes=len(json_bytes),
+                )
                 vd_dir_key = f"{scope_key}:{rel_sub_dir}/VAULTDATA"
-                if vd_dir_key not in vd_dir_ready:
-                    dir_lock = vd_dir_locks.setdefault(vd_dir_key, asyncio.Lock())
-                    async with dir_lock:
-                        if vd_dir_key not in vd_dir_ready:
-                            await active_dst.upload_file(creds, out_json_path, upload_ref, job)
-                            vd_dir_ready.add(vd_dir_key)
-                else:
-                    await active_dst.upload_file(creds, out_json_path, upload_ref, job)
+                pool_records: list[dict[str, Any]] = []
 
-                checker.record_uploaded(vd_rel_path, live_opts, size=len(json_bytes), already_prefixed=True)
+                uploaded_json_pool, json_pool_rec = await upload_companion_with_pool(
+                    job=job,
+                    local_path=out_json_path,
+                    content_bytes=json_bytes,
+                    pool_ident=pool_ident_json,
+                    category="autotag",
+                    mime_type="application/json",
+                    vd_pool_cfg=vd_pool_cfg,
+                    use_drive_pool=use_pool_json,
+                    active_dst=active_dst,
+                    creds=creds,
+                    upload_ref=upload_ref,
+                    vd_dir_key=vd_dir_key,
+                    vd_dir_locks=vd_dir_locks,
+                    vd_dir_ready=vd_dir_ready,
+                    log_prefix=f"[{idx}/{total_candidates}] [POOL-FALLBACK] {vid_name}",
+                )
+                if uploaded_json_pool and json_pool_rec:
+                    pool_records.append(json_pool_rec)
+                else:
+                    checker.record_uploaded(vd_rel_path, cur_opts, size=len(json_bytes), already_prefixed=True)
 
                 if sheet_b64:
                     try:
@@ -569,8 +619,37 @@ async def run_autotag_batch_job(
                             out_sheet_path = item_tmp / sheet_comp_name
                             out_sheet_path.write_bytes(sheet_bytes)
                             sheet_ref = {**target_folder_obj, "relative_path": vd_sheet_rel_path}
-                            await active_dst.upload_file(creds, out_sheet_path, sheet_ref, job)
-                            checker.record_uploaded(vd_sheet_rel_path, live_opts, size=len(sheet_bytes), already_prefixed=True)
+                            pool_ident_sheet = vd_pool_item_identity(
+                                item, source, eff_target, target_folder_obj, vid_name, slot=AUTOTAG_SHEET_SLOT
+                            )
+                            use_pool_sheet = uploaded_json_pool or should_route_item_to_pool(
+                                vd_pool_cfg,
+                                pool_ident_sheet["prov"],
+                                pool_ident_sheet["acct"],
+                                category="autotag",
+                                size_bytes=len(sheet_bytes),
+                            )
+                            uploaded_sheet_pool, sheet_pool_rec = await upload_companion_with_pool(
+                                job=job,
+                                local_path=out_sheet_path,
+                                content_bytes=sheet_bytes,
+                                pool_ident=pool_ident_sheet,
+                                category="autotag",
+                                mime_type="application/octet-stream",
+                                vd_pool_cfg=vd_pool_cfg,
+                                use_drive_pool=use_pool_sheet,
+                                active_dst=active_dst,
+                                creds=creds,
+                                upload_ref=sheet_ref,
+                                vd_dir_key=vd_dir_key,
+                                vd_dir_locks=vd_dir_locks,
+                                vd_dir_ready=vd_dir_ready,
+                                log_prefix=f"[{idx}/{total_candidates}] [POOL-FALLBACK] {vid_name}",
+                            )
+                            if uploaded_sheet_pool and sheet_pool_rec:
+                                pool_records.append(sheet_pool_rec)
+                            else:
+                                checker.record_uploaded(vd_sheet_rel_path, cur_opts, size=len(sheet_bytes), already_prefixed=True)
                     except Exception as sheet_exc:
                         job.log(f"[{idx}/{total_candidates}] [WARN] Lưu ảnh đại diện thất bại ({sheet_exc}), đã lưu JSON.")
 
@@ -604,8 +683,13 @@ async def run_autotag_batch_job(
                 total_highlights_sum += hl_count
                 total_json_bytes += len(json_bytes)
 
-                out_display = f"VAULTDATA/{comp_name}" + (f" + {hl_uploaded_name}" if hl_uploaded_name else "")
-                job.optimized_files.append({
+                base_dest_label = (
+                    f"DrivePool/{pool_ident_json['shard']}/{pool_ident_json['pool_filename']}"
+                    if pool_records
+                    else f"VAULTDATA/{comp_name}"
+                )
+                out_display = base_dest_label + (f" + {hl_uploaded_name}" if hl_uploaded_name else "")
+                opt_entry: dict[str, Any] = {
                     "name": vid_name,
                     "source_name": vid_name,
                     "output_name": out_display,
@@ -615,8 +699,13 @@ async def run_autotag_batch_job(
                     "segments": seg_count,
                     "highlights": hl_count,
                     "infer_ms": infer_ms,
-                    "status": "VAULTDATA",
-                })
+                    "status": "DrivePool" if pool_records else "VAULTDATA",
+                }
+                if pool_records:
+                    opt_entry["storage_location"] = "pool"
+                    opt_entry["pool_record"] = pool_records[0]
+                    opt_entry["pool_records"] = pool_records
+                job.optimized_files.append(opt_entry)
                 bf_entry.update({
                     "status": "done",
                     "activePhase": "done",
