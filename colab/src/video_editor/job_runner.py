@@ -389,6 +389,8 @@ async def run_video_edit_job(job: JobState) -> None:
     target = payload.get("target") or {}
 
     try:
+        from ..providers.drive import _track_drive_job
+        _track_drive_job(job)
         runtime = await asyncio.to_thread(probe_video_runtime, False, dirs["work"])
         job.log(f"[Runtime] Detected Colab environment: {runtime.summary_label}")
         if not runtime.ffmpeg_available:

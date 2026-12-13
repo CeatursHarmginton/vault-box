@@ -292,6 +292,27 @@ def apply_live_credentials_sync(job: JobState | None, payload: dict[str, Any] | 
                 else:
                     relay_cfg["source_credentials"] = dict(creds)
                 updated = True
+            for it in sec.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                it_prov = str(it.get("provider") or (it.get("meta") or {}).get("provider") or sec_prov).strip().lower()
+                it_acc = str(it.get("accountId") or it.get("account_id") or "").strip()
+                if (not provider or it_prov == provider) and account_id and it_acc == account_id:
+                    if isinstance(it.get("credentials"), dict):
+                        it["credentials"].update(creds)
+                        updated = True
+                t_creds = it.get("target_credentials")
+                if isinstance(t_creds, dict) and account_id and str(t_creds.get("account_id") or t_creds.get("accountId") or "").strip() == account_id:
+                    t_creds.update(creds)
+                    updated = True
+        opts = job.payload.get("options") if isinstance(job.payload.get("options"), dict) else {}
+        vd_pool = opts.get("vaultdata_pool") if isinstance(opts.get("vaultdata_pool"), dict) else None
+        if isinstance(vd_pool, dict) and account_id and str(vd_pool.get("pool_account_id") or "").strip() == account_id:
+            if isinstance(vd_pool.get("credentials"), dict):
+                vd_pool["credentials"].update(creds)
+            else:
+                vd_pool["credentials"] = dict(creds)
+            updated = True
     if provider == "pikpak" or creds.get("encoded_token"):
         if sync_pikpak_live_credentials({**creds, **({"account_id": account_id} if account_id else {})}):
             updated = True

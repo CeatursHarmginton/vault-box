@@ -655,9 +655,8 @@ async def run_transfer(job: JobState) -> None:
         options = payload["options"]
         src = PROVIDERS[str(source.get("provider") or "").lower()]
         dst = PROVIDERS[str(target.get("provider") or "").lower()]
-        if str(source.get("provider") or "").lower() == "drive" or str(target.get("provider") or "").lower() == "drive":
-            from ..providers.drive import _track_drive_job
-            _track_drive_job(job)
+        from ..providers.drive import _track_drive_job
+        _track_drive_job(job)
         job.files_downloaded = 0
         job.files_to_download = 0
         job.files_uploaded = 0
@@ -3740,9 +3739,19 @@ def apply_retry_target_update(
     provider_changed = bool(old_prov and new_prov and new_prov != old_prov)
     same_session_refresh = (not account_changed and not provider_changed) and (
         (bool(old_acc) and bool(new_acc) and old_acc == new_acc)
-        or (isinstance(orig_creds, dict) and (orig_creds.get("auth_mode") == "web_session" or new_creds.get("auth_mode") == "web_session"))
+        or (
+            isinstance(orig_creds, dict)
+            and (
+                orig_creds.get("auth_mode") in ("web_session", "oauth")
+                or new_creds.get("auth_mode") in ("web_session", "oauth")
+            )
+        )
         or (not old_acc and not new_acc)
     )
+
+    if new_prov == "drive" and isinstance(new_creds, dict) and new_creds:
+        from ..providers.drive import sync_drive_live_credentials
+        sync_drive_live_credentials({**new_creds, **({"account_id": new_acc} if new_acc else {})})
 
     if account_changed or provider_changed:
         if merged.get("folder") == old_folder:

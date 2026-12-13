@@ -9336,6 +9336,77 @@ def test_drive_api_oauth_download_401_refreshes_and_retries(monkeypatch, tmp_pat
     assert seen_dl_auth == ["Bearer EXPIRED_DL", "Bearer FRESH_DL"]
 
 
+def test_drive_oauth_replace_strips_id_prefix_and_web_refresh_ignores_oauth(monkeypatch, tmp_path):
+    from src.providers.pikpak import apply_live_credentials_sync
+    from src.providers.drive import _LIVE_DRIVE_TOKENS, _LIVE_DRIVE_TOKEN_SEQ
+
+    _LIVE_DRIVE_TOKENS.clear()
+    _LIVE_DRIVE_TOKEN_SEQ.clear()
+
+    seen_urls = []
+    seen_auth = []
+
+    class Response:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        async def request(self, method, url, headers=None, **kwargs):
+            seen_urls.append((method, url))
+            seen_auth.append((headers or {}).get("Authorization", ""))
+            if method == "GET":
+                return Response(200, {"id": "real_fid_99", "name": "clip.mp4", "mimeType": "video/mp4", "size": "10"})
+            return Response(200, {"id": "real_fid_99", "name": "clip.mp4", "mimeType": "video/mp4", "size": "5"})
+
+    monkeypatch.setattr(drive_mod.DriveProvider, "_client", lambda self: Client())
+
+    provider = DriveProvider()
+    oauth_creds = {"account_id": "gd_oauth_rep", "auth_mode": "oauth", "access_token": "OLD_TOK"}
+    # Web session refresh must be a strict no-op for OAuth accounts and never inject cookies
+    assert asyncio.run(provider._refresh_web_session(oauth_creds)) is False
+    assert "cookies" not in oauth_creds
+
+    # Syncing live token updates item-level credentials, target_credentials, pool credentials, and _LIVE_DRIVE_TOKENS
+    cloned_item_creds = {"account_id": "gd_oauth_rep", "auth_mode": "oauth", "access_token": "OLD_TOK"}
+    pool_creds = {"account_id": "gd_oauth_rep", "auth_mode": "oauth", "access_token": "OLD_TOK"}
+    job = JobState("drive-oauth-replace", {
+        "source": {
+            "provider": "pikpak",
+            "items": [{
+                "id": "id:real_fid_99",
+                "provider": "drive",
+                "accountId": "gd_oauth_rep",
+                "credentials": cloned_item_creds,
+                "target_credentials": dict(cloned_item_creds),
+            }],
+        },
+        "target": {"provider": "pikpak"},
+        "options": {"vaultdata_pool": {"pool_account_id": "gd_oauth_rep", "credentials": pool_creds}},
+    })
+    apply_live_credentials_sync(job, {
+        "provider": "drive",
+        "accountId": "gd_oauth_rep",
+        "credentials": {"auth_mode": "oauth", "access_token": "SYNCED_TOK"},
+    })
+    assert cloned_item_creds["access_token"] == "SYNCED_TOK"
+    assert pool_creds["access_token"] == "SYNCED_TOK"
+
+    # Even an unsynced dict copy for the same account picks up SYNCED_TOK from _LIVE_DRIVE_TOKENS
+    local_file = tmp_path / "clip.mp4"
+    local_file.write_bytes(b"12345")
+    out = asyncio.run(provider.replace_file(oauth_creds, local_file, {"id": "id:real_fid_99", "name": "clip.mp4"}, job))
+    assert out["id"] == "real_fid_99"
+    assert all("id:real_fid_99" not in u for _, u in seen_urls)
+    assert any(u.endswith("/files/real_fid_99") for _, u in seen_urls)
+    assert seen_auth == ["Bearer SYNCED_TOK", "Bearer SYNCED_TOK"]
+
+
 
 
 

@@ -39,6 +39,12 @@ DRIVE_KEY_HOST_ORDER = (
     "clients6.google.com",
 )
 FOLDER_MIME = "application/vnd.google-apps.folder"
+EXPORT_MIME_BY_GOOGLE_TYPE = {
+    "application/vnd.google-apps.document": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"),
+    "application/vnd.google-apps.spreadsheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
+    "application/vnd.google-apps.presentation": ("application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"),
+    "application/vnd.google-apps.drawing": ("application/pdf", ".pdf"),
+}
 FIELDS = "id,name,mimeType,size,parents,webContentLink,webViewLink"
 CHUNK = 8 * 1024 * 1024
 WEB_MULTIPART_MAX = 5 * 1024 * 1024
@@ -237,6 +243,14 @@ class DriveProvider(BaseProvider):
             raise ProviderFailure("DRIVE_NOT_MOUNTED", "Mount Google Drive in Colab first")
 
     def _token(self, c: dict[str, Any]) -> str:
+        if isinstance(c, dict) and not self._web_session(c):
+            acc_key = _drive_account_key(c)
+            if acc_key:
+                live = _LIVE_DRIVE_TOKENS.get(acc_key)
+                if live and live.get("access_token"):
+                    if c.get("access_token") != live["access_token"]:
+                        c["access_token"] = live["access_token"]
+                    return str(live["access_token"])
         token = c.get("access_token") or c.get("token") or c.get("web_access_token")
         if not token:
             cookies = c.get("cookies") or {}
@@ -485,6 +499,8 @@ class DriveProvider(BaseProvider):
 
     async def _refresh_web_session(self, credentials: dict[str, Any]) -> bool:
         """Refresh browser-session cookies inside the Colab job only (single-flight per credentials)."""
+        if not isinstance(credentials, dict) or not self._web_session(credentials):
+            return False
         refresh_state = owner_store(f"{self.name}:web_refresh", credentials)
         inflight = refresh_state.get("task")
         if isinstance(inflight, asyncio.Task) and not inflight.done():
@@ -831,9 +847,9 @@ class DriveProvider(BaseProvider):
         name = file_ref.get("name") or meta.get("name") or fid
         dest = (local_path / safe_name(name)) if (local_path.is_dir() or not local_path.suffix) else local_path
         if str(meta.get("mimeType") or "").startswith("application/vnd.google-apps."):
-            export_mime, ext = ("application/pdf", ".pdf")
+            export_mime, ext = EXPORT_MIME_BY_GOOGLE_TYPE.get(str(meta.get("mimeType") or ""), ("application/pdf", ".pdf"))
             url = f"{DRIVE_API}/files/{fid}/export?{urlencode({'mimeType': export_mime})}"
-            if not dest.name.endswith(ext):
+            if not dest.name.lower().endswith(ext):
                 dest = dest.with_name(dest.name + ext)
         else:
             url = f"{DRIVE_API}/files/{fid}?alt=media&supportsAllDrives=true"
@@ -1019,7 +1035,8 @@ class DriveProvider(BaseProvider):
 
     async def replace_file(self, credentials: dict[str, Any], local_path: Path, source_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
         _track_drive_job(progress)
-        fid = str(source_ref.get("id") or source_ref.get("path") or "")
+        raw_fid = str(source_ref.get("id") or source_ref.get("path") or "")
+        fid = _clean_id(raw_fid)
         if self._use_mount(credentials) and self._mount_ref(source_ref):
             self._require_mount()
             dest = self._mount_path(source_ref)
