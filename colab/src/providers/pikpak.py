@@ -295,6 +295,10 @@ def apply_live_credentials_sync(job: JobState | None, payload: dict[str, Any] | 
     if provider == "pikpak" or creds.get("encoded_token"):
         if sync_pikpak_live_credentials({**creds, **({"account_id": account_id} if account_id else {})}):
             updated = True
+    elif provider == "drive":
+        from .drive import sync_drive_live_credentials
+        if sync_drive_live_credentials({**creds, **({"account_id": account_id} if account_id else {})}):
+            updated = True
     req = getattr(job, "auth_refresh_request", None)
     if isinstance(req, dict) and (not account_id or str(req.get("accountId") or "") == account_id):
         job.auth_refresh_request = None

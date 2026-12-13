@@ -655,6 +655,9 @@ async def run_transfer(job: JobState) -> None:
         options = payload["options"]
         src = PROVIDERS[str(source.get("provider") or "").lower()]
         dst = PROVIDERS[str(target.get("provider") or "").lower()]
+        if str(source.get("provider") or "").lower() == "drive" or str(target.get("provider") or "").lower() == "drive":
+            from ..providers.drive import _track_drive_job
+            _track_drive_job(job)
         job.files_downloaded = 0
         job.files_to_download = 0
         job.files_uploaded = 0

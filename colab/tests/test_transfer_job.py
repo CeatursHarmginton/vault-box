@@ -9198,6 +9198,145 @@ def test_pikpak_relay_rotation_preserves_aria2_checkpoint_and_resumes_without_do
     assert job.bytes_done == 20 * 1024 * 1024
 
 
+def test_drive_api_oauth_401_triggers_live_sync_refresh_and_retries(monkeypatch, tmp_path):
+    from src.providers.pikpak import apply_live_credentials_sync
+    from src.providers.drive import _LIVE_DRIVE_TOKENS, _LIVE_DRIVE_TOKEN_SEQ, _track_drive_job
+
+    _LIVE_DRIVE_TOKENS.clear()
+    _LIVE_DRIVE_TOKEN_SEQ.clear()
+
+    seen_tokens = []
+
+    class Response:
+        def __init__(self, status_code, payload=None, headers=None, text=""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.headers = headers or {}
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        async def request(self, method, url, headers=None, **kwargs):
+            auth = (headers or {}).get("Authorization", "")
+            seen_tokens.append(auth)
+            if auth == "Bearer EXPIRED_TOK":
+                return Response(401, text="Invalid Credentials")
+            if method == "POST" and "uploadType=resumable" in str((kwargs.get("params") or {}).get("uploadType", "")):
+                return Response(200, headers={"Location": "https://upload.test/resumable-oauth"})
+            return Response(200, headers={"Location": "https://upload.test/resumable-oauth"}, payload={"id": "up_1", "name": "big.bin"})
+
+        async def put(self, url, headers=None, **kwargs):
+            auth = (headers or {}).get("Authorization", "")
+            seen_tokens.append(auth)
+            if auth == "Bearer EXPIRED_TOK":
+                return Response(401, text="Invalid Credentials")
+            if "bytes */" in str((headers or {}).get("Content-Range", "")):
+                return Response(308, headers={"Range": "bytes=0--1"})
+            return Response(200, payload={"id": "up_1", "name": "big.bin", "size": str(6 * 1024 * 1024)})
+
+    monkeypatch.setattr(drive_mod.DriveProvider, "_client", lambda self: Client())
+
+    creds = {
+        "account_id": "gd_oauth_1",
+        "auth_mode": "oauth",
+        "access_token": "EXPIRED_TOK",
+        "refresh_token": "RT",
+        "cookies": {"SAPISID": "stale_cookie_should_be_ignored"},
+    }
+    job = JobState("drive-oauth-refresh", {"target": {"provider": "drive", "accountId": "gd_oauth_1", "credentials": creds}})
+    _track_drive_job(job)
+
+    provider = DriveProvider()
+    assert provider._web_session(creds) is False
+
+    big_file = tmp_path / "big.bin"
+    big_file.write_bytes(b"x" * (6 * 1024 * 1024))
+
+    async def scenario():
+        async def responder():
+            while not job.auth_refresh_request:
+                await asyncio.sleep(0.01)
+            assert job.auth_refresh_request["provider"] == "drive"
+            assert job.auth_refresh_request["accountId"] == "gd_oauth_1"
+            apply_live_credentials_sync(job, {
+                "provider": "drive",
+                "accountId": "gd_oauth_1",
+                "credentials": {"auth_mode": "oauth", "access_token": "FRESH_TOK"},
+            })
+
+        task = asyncio.create_task(responder())
+        out = await provider.upload_file(creds, big_file, {"id": "root"}, job)
+        await task
+        return out
+
+    out = asyncio.run(scenario())
+    assert out["id"] == "up_1"
+    assert creds["access_token"] == "FRESH_TOK"
+    assert "Bearer EXPIRED_TOK" in seen_tokens
+    assert "Bearer FRESH_TOK" in seen_tokens
+
+
+def test_drive_api_oauth_download_401_refreshes_and_retries(monkeypatch, tmp_path):
+    from src.providers.pikpak import apply_live_credentials_sync
+    from src.providers.drive import _LIVE_DRIVE_TOKENS, _LIVE_DRIVE_TOKEN_SEQ, _track_drive_job
+
+    _LIVE_DRIVE_TOKENS.clear()
+    _LIVE_DRIVE_TOKEN_SEQ.clear()
+
+    class Response:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        async def request(self, method, url, headers=None, **kwargs):
+            return Response(200, {"id": "f_dl", "name": "video.mp4", "mimeType": "video/mp4", "size": "4"})
+
+    seen_dl_auth = []
+
+    async def fake_stream_download(url, dest, progress, headers=None, cookies=None):
+        auth = (headers or {}).get("Authorization", "")
+        seen_dl_auth.append(auth)
+        if auth == "Bearer EXPIRED_DL":
+            raise drive_mod.ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "401", {"status": 401})
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"DATA")
+        return dest
+
+    monkeypatch.setattr(drive_mod.DriveProvider, "_client", lambda self: Client())
+    monkeypatch.setattr(drive_mod, "stream_download", fake_stream_download)
+
+    creds = {"account_id": "gd_oauth_dl", "auth_mode": "oauth", "access_token": "EXPIRED_DL"}
+    job = JobState("drive-oauth-dl-refresh", {"source": {"provider": "drive", "accountId": "gd_oauth_dl", "credentials": creds}})
+    _track_drive_job(job)
+
+    async def scenario():
+        async def responder():
+            while not job.auth_refresh_request:
+                await asyncio.sleep(0.01)
+            apply_live_credentials_sync(job, {
+                "provider": "drive",
+                "accountId": "gd_oauth_dl",
+                "credentials": {"auth_mode": "oauth", "access_token": "FRESH_DL"},
+            })
+
+        task = asyncio.create_task(responder())
+        out = await DriveProvider().download_file(creds, {"id": "f_dl", "name": "video.mp4"}, tmp_path, job)
+        await task
+        return out
+
+    dest = asyncio.run(scenario())
+    assert dest.read_bytes() == b"DATA"
+    assert seen_dl_auth == ["Bearer EXPIRED_DL", "Bearer FRESH_DL"]
+
+
+
 
 
 

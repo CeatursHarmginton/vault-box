@@ -784,10 +784,16 @@ def _get_hls_upload_semaphore(
     )
     t_prov = str(live_target.get("provider") or "").strip().lower()
     t_creds = live_target.get("credentials") or {}
+    t_auth_mode = str(t_creds.get("auth_mode") or "").strip().lower()
     is_drive_web = t_prov == "drive" and (
-        t_creds.get("auth_mode") == "web_session"
-        or bool(t_creds.get("cookies"))
-        or str(t_creds.get("access_token") or t_creds.get("web_access_token") or "").lower().startswith("sapisidhash")
+        t_auth_mode == "web_session"
+        or (
+            t_auth_mode != "oauth"
+            and (
+                bool(t_creds.get("cookies"))
+                or str(t_creds.get("access_token") or t_creds.get("web_access_token") or "").lower().startswith("sapisidhash")
+            )
+        )
     )
     raw_limit = (
         options.get("upload_concurrency")

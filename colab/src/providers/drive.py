@@ -9,6 +9,8 @@ import shutil
 import time
 import unicodedata
 import asyncio
+import uuid
+import weakref
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlencode
@@ -117,6 +119,58 @@ def _parse_resp_json(resp: Any) -> Any:
     return resp.json()
 
 
+_LIVE_DRIVE_TOKENS: dict[str, dict[str, str]] = {}
+_LIVE_DRIVE_TOKEN_SEQ: dict[str, int] = {}
+_ACTIVE_DRIVE_JOBS: dict[int, weakref.ReferenceType[JobState]] = {}
+
+
+def _track_drive_job(job: Any) -> None:
+    if job is None or not hasattr(job, "auth_refresh_request"):
+        return
+    jid = id(job)
+    if jid not in _ACTIVE_DRIVE_JOBS:
+        try:
+            _ACTIVE_DRIVE_JOBS[jid] = weakref.ref(job, lambda _r, k=jid: _ACTIVE_DRIVE_JOBS.pop(k, None))
+        except TypeError:
+            pass
+
+
+def _iter_active_drive_jobs() -> list[JobState]:
+    out: list[JobState] = []
+    for k, ref_obj in list(_ACTIVE_DRIVE_JOBS.items()):
+        j = ref_obj()
+        if j is None:
+            _ACTIVE_DRIVE_JOBS.pop(k, None)
+        else:
+            out.append(j)
+    return out
+
+
+def _drive_account_key(c: dict[str, Any] | None) -> str:
+    if not isinstance(c, dict):
+        return ""
+    return str(c.get("account_id") or c.get("accountId") or c.get("email") or "").strip()
+
+
+def sync_drive_live_credentials(creds: dict[str, Any] | None) -> bool:
+    if not isinstance(creds, dict):
+        return False
+    acc_id = _drive_account_key(creds)
+    at = str(creds.get("access_token") or creds.get("token") or "").strip()
+    if not acc_id or not at or at.lower().startswith("sapisidhash"):
+        return False
+    prev = _LIVE_DRIVE_TOKENS.get(acc_id) or {}
+    entry = {
+        "access_token": at,
+        "refresh_token": str(creds.get("refresh_token") or prev.get("refresh_token") or ""),
+    }
+    changed = entry.get("access_token") != prev.get("access_token")
+    _LIVE_DRIVE_TOKENS[acc_id] = entry
+    if changed:
+        _LIVE_DRIVE_TOKEN_SEQ[acc_id] = _LIVE_DRIVE_TOKEN_SEQ.get(acc_id, 0) + 1
+    return changed
+
+
 class DriveProvider(BaseProvider):
     name = "drive"
 
@@ -192,8 +246,11 @@ class DriveProvider(BaseProvider):
         return str(token)
 
     def _web_session(self, c: dict[str, Any]) -> bool:
-        if c.get("auth_mode") == "web_session":
+        raw_mode = str(c.get("auth_mode") or "").strip().lower()
+        if raw_mode == "web_session":
             return True
+        if raw_mode == "oauth":
+            return False
         cookies = c.get("cookies") or {}
         if any(cookies.get(k) for k in ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID", "HSID", "SSID")):
             return True
@@ -302,9 +359,61 @@ class DriveProvider(BaseProvider):
             return await client.request(method, url, **kwargs)
         raise AttributeError(f"{client} has no {method.lower()} or request method")
 
+    async def _refresh_oauth_token(self, credentials: dict[str, Any]) -> bool:
+        """Request a fresh OAuth access token from VaultBox backend via live auth_refresh_request."""
+        if not isinstance(credentials, dict) or self._web_session(credentials):
+            return False
+        acc_id = _drive_account_key(credentials)
+        if not acc_id:
+            return False
+        failed_tok = str(credentials.get("access_token") or credentials.get("token") or "").strip()
+        locks = _loop_store(f"{self.name}:oauth_refresh_locks")
+        async with dict_lock(locks, acc_id):
+            live = _LIVE_DRIVE_TOKENS.get(acc_id)
+            if live and live.get("access_token") and live["access_token"] != failed_tok:
+                credentials["access_token"] = live["access_token"]
+                if live.get("refresh_token"):
+                    credentials["refresh_token"] = live["refresh_token"]
+                return True
+            cur_tok = str(credentials.get("access_token") or credentials.get("token") or "").strip()
+            if cur_tok and cur_tok != failed_tok and not cur_tok.lower().startswith("sapisidhash"):
+                return True
+            matching_jobs = [
+                j for j in _iter_active_drive_jobs()
+                if str(getattr(j, "status", "")).lower() not in {"completed", "failed", "cancelled"}
+            ]
+            if not matching_jobs:
+                return False
+            start_seq = _LIVE_DRIVE_TOKEN_SEQ.get(acc_id, 0)
+            nonce = uuid.uuid4().hex[:12]
+            req_obj = {"provider": "drive", "accountId": acc_id, "nonce": nonce, "ts": time.time()}
+            for j in matching_jobs:
+                j.auth_refresh_request = req_obj
+                j.updated_at = time.time()
+            try:
+                for _ in range(75):
+                    await asyncio.sleep(0.2)
+                    live = _LIVE_DRIVE_TOKENS.get(acc_id)
+                    if live and live.get("access_token") and live["access_token"] != failed_tok:
+                        credentials["access_token"] = live["access_token"]
+                        if live.get("refresh_token"):
+                            credentials["refresh_token"] = live["refresh_token"]
+                        return True
+                    if _LIVE_DRIVE_TOKEN_SEQ.get(acc_id, 0) > start_seq:
+                        new_tok = str(credentials.get("access_token") or credentials.get("token") or "").strip()
+                        if new_tok and new_tok != failed_tok:
+                            return True
+            finally:
+                for j in matching_jobs:
+                    if isinstance(getattr(j, "auth_refresh_request", None), dict) and j.auth_refresh_request.get("nonce") == nonce:
+                        j.auth_refresh_request = None
+                        j.updated_at = time.time()
+        return False
+
     async def _request(self, c: dict[str, Any], method: str, url: str, **kw: Any) -> httpx.Response:
         base_headers = kw.pop("headers", None)
         last_exc: Exception | None = None
+        refreshed_auth = False
         for attempt in range(4):
             headers = self._headers(c, base_headers)
             try:
@@ -316,6 +425,10 @@ class DriveProvider(BaseProvider):
                     continue
                 raise ProviderFailure("UPLOAD_FAILED" if method != "GET" else "DOWNLOAD_FAILED", f"Drive network error: {exc}") from exc
             if resp.status_code == 401:
+                if not refreshed_auth:
+                    refreshed_auth = True
+                    if await self._refresh_oauth_token(c):
+                        continue
                 raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "Drive token expired or revoked")
             if resp.status_code in (429, 500, 502, 503, 504) or (resp.status_code == 403 and _is_rate_limit_or_transient_403(resp.text[:500])):
                 if attempt < 3:
@@ -672,6 +785,7 @@ class DriveProvider(BaseProvider):
         return {"items": all_api_files}
 
     async def download_file(self, credentials: dict[str, Any], file_ref: dict[str, Any], local_path: Path, progress: JobState) -> Path:
+        _track_drive_job(progress)
         if self._use_mount(credentials) and self._mount_ref(file_ref):
             self._require_mount()
             src = self._mount_path(file_ref)
@@ -724,9 +838,143 @@ class DriveProvider(BaseProvider):
         else:
             url = f"{DRIVE_API}/files/{fid}?alt=media&supportsAllDrives=true"
         progress.set(step="downloading", current_file=dest.name)
-        return await stream_download(url, dest, progress, headers=self._headers(credentials))
+        try:
+            return await stream_download(url, dest, progress, headers=self._headers(credentials))
+        except ProviderFailure as exc:
+            if exc.code != "INVALID_PROVIDER_CREDENTIALS" and int((exc.details or {}).get("status") or 0) != 401:
+                raise
+            if not await self._refresh_oauth_token(credentials):
+                raise
+            return await stream_download(url, dest, progress, headers=self._headers(credentials))
+
+    async def _api_resumable_upload(
+        self,
+        credentials: dict[str, Any],
+        local_path: Path,
+        method: str,
+        url: str,
+        meta_dict: dict[str, Any],
+        progress: JobState,
+        *,
+        expected_fid: str = "",
+    ) -> dict[str, Any]:
+        size = local_path.stat().st_size
+        name = str(meta_dict.get("name") or local_path.name)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+        async def new_session() -> str:
+            init = await self._request(
+                credentials,
+                method,
+                url,
+                params={"uploadType": "resumable", "fields": FIELDS, "supportsAllDrives": "true"},
+                headers={
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "X-Upload-Content-Type": mime,
+                    "X-Upload-Content-Length": str(size),
+                },
+                content=json.dumps(meta_dict, ensure_ascii=False),
+            )
+            session_uri = init.headers.get("Location") or init.headers.get("location")
+            if not session_uri:
+                raise ProviderFailure("UPLOAD_FAILED", "Drive resumable session missing")
+            return str(session_uri)
+
+        async def query_api_offset(session_uri: str) -> int:
+            try:
+                resp = await self._send_request(
+                    self._client(),
+                    "PUT",
+                    session_uri,
+                    headers=self._headers(credentials, {"Content-Length": "0", "Content-Range": f"bytes */{size}"}),
+                )
+                if resp.status_code == 308:
+                    rng = resp.headers.get("Range") or resp.headers.get("range") or ""
+                    return int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else 0
+                if resp.status_code in (200, 201):
+                    return size
+            except Exception:
+                pass
+            return 0
+
+        session = await new_session()
+        offset = 0
+        client = self._client()
+        with local_path.open("rb") as fh:
+            while offset < size:
+                progress.check_cancelled()
+                data_offset = offset
+                data = await asyncio.to_thread(_read_at, fh, offset, min(CHUNK, size - offset))
+                if not data:
+                    break
+                end = offset + len(data) - 1
+                for attempt in range(5):
+                    if offset >= size:
+                        return {"id": expected_fid, "name": name}
+                    if offset != data_offset:
+                        data_offset = offset
+                        data = await asyncio.to_thread(_read_at, fh, offset, min(CHUNK, size - offset))
+                        if not data:
+                            break
+                        end = offset + len(data) - 1
+                    try:
+                        resp = await self._send_request(
+                            client,
+                            "PUT",
+                            session,
+                            headers=self._headers(credentials, {"Content-Length": str(len(data)), "Content-Range": f"bytes {offset}-{end}/{size}"}),
+                            content=data,
+                        )
+                        if resp.status_code in (200, 201):
+                            progress.add_bytes(len(data), size, "upload", str(local_path))
+                            out = resp.json()
+                            if expected_fid and (out.get("id") != expected_fid or int(out.get("size") or 0) != size):
+                                raise ProviderFailure("UPLOAD_FAILED", "Drive overwrite verification failed")
+                            return out
+                        if resp.status_code == 308:
+                            rng = resp.headers.get("Range") or resp.headers.get("range") or ""
+                            next_offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
+                            progress.add_bytes(max(0, next_offset - offset), size, "upload", str(local_path))
+                            offset = next_offset
+                            break
+                        if resp.status_code == 401:
+                            if await self._refresh_oauth_token(credentials) and attempt < 4:
+                                new_offset = await query_api_offset(session)
+                                if new_offset > offset:
+                                    progress.add_bytes(new_offset - offset, size, "upload", str(local_path))
+                                offset = new_offset
+                                continue
+                            raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "Drive token expired or revoked")
+                        if resp.status_code >= 500 or resp.status_code in (400, 404, 408, 410, 429) or (resp.status_code == 403 and _is_rate_limit_or_transient_403(resp.text[:500])):
+                            if attempt < 4:
+                                await asyncio.sleep(min(2 ** attempt, 8))
+                                new_offset = await query_api_offset(session)
+                                if new_offset >= size:
+                                    progress.add_bytes(max(0, size - offset), size, "upload", str(local_path))
+                                    return {"id": expected_fid, "name": name}
+                                if new_offset > offset:
+                                    progress.add_bytes(new_offset - offset, size, "upload", str(local_path))
+                                offset = new_offset
+                                if offset == 0 and resp.status_code in (400, 404, 410):
+                                    session = await new_session()
+                                continue
+                        raise ProviderFailure("UPLOAD_FAILED", resp.text[:500], {"status": resp.status_code})
+                    except (httpx.HTTPError, OSError) as net_err:
+                        if attempt < 4:
+                            await asyncio.sleep(min(2 ** attempt, 8))
+                            new_offset = await query_api_offset(session)
+                            if new_offset >= size:
+                                progress.add_bytes(max(0, size - offset), size, "upload", str(local_path))
+                                return {"id": expected_fid, "name": name}
+                            if new_offset > offset:
+                                progress.add_bytes(new_offset - offset, size, "upload", str(local_path))
+                            offset = new_offset
+                            continue
+                        raise ProviderFailure("UPLOAD_FAILED", f"Network error during upload: {net_err}") from net_err
+        raise ProviderFailure("UPLOAD_FAILED", "Drive upload ended early")
 
     async def upload_file(self, credentials: dict[str, Any], local_path: Path, target_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+        _track_drive_job(progress)
         if self._use_mount(credentials):
             self._require_mount()
             rel = str(target_ref.get("relative_path") or local_path.name).strip("/")
@@ -767,33 +1015,10 @@ class DriveProvider(BaseProvider):
             resp = await self._request(credentials, "POST", f"{DRIVE_UPLOAD_API}/files", params={"uploadType": "multipart", "fields": FIELDS, "supportsAllDrives": "true"}, headers={"Content-Type": f"multipart/related; boundary={boundary}"}, content=body)
             progress.add_bytes(size, size, "upload", str(local_path))
             return resp.json()
-        init = await self._request(credentials, "POST", f"{DRIVE_UPLOAD_API}/files", params={"uploadType": "resumable", "fields": FIELDS, "supportsAllDrives": "true"}, headers={
-            "Content-Type": "application/json; charset=UTF-8",
-            "X-Upload-Content-Type": mime,
-            "X-Upload-Content-Length": str(size),
-        }, content=json.dumps(meta_dict))
-        session = init.headers.get("Location")
-        if not session:
-            raise ProviderFailure("UPLOAD_FAILED", "Drive resumable session missing")
-        offset = 0
-        with local_path.open("rb") as fh:
-            while offset < size:
-                progress.check_cancelled()
-                data = await asyncio.to_thread(_read_at, fh, offset, min(CHUNK, size - offset))
-                end = offset + len(data) - 1
-                resp = await self._client().put(session, headers=self._headers(credentials, {"Content-Length": str(len(data)), "Content-Range": f"bytes {offset}-{end}/{size}"}), content=data)
-                if resp.status_code in (200, 201):
-                    progress.add_bytes(len(data), size, "upload", str(local_path))
-                    return resp.json()
-                if resp.status_code != 308:
-                    raise ProviderFailure("UPLOAD_FAILED", resp.text[:500], {"status": resp.status_code})
-                rng = resp.headers.get("Range", "")
-                next_offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
-                progress.add_bytes(max(0, next_offset - offset), size, "upload", str(local_path))
-                offset = next_offset
-        raise ProviderFailure("UPLOAD_FAILED", "Drive upload ended early")
+        return await self._api_resumable_upload(credentials, local_path, "POST", f"{DRIVE_UPLOAD_API}/files", meta_dict, progress)
 
     async def replace_file(self, credentials: dict[str, Any], local_path: Path, source_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
+        _track_drive_job(progress)
         fid = str(source_ref.get("id") or source_ref.get("path") or "")
         if self._use_mount(credentials) and self._mount_ref(source_ref):
             self._require_mount()
@@ -854,34 +1079,15 @@ class DriveProvider(BaseProvider):
             if out.get("id") != fid or int(out.get("size") or 0) != size:
                 raise ProviderFailure("UPLOAD_FAILED", "Drive overwrite verification failed")
             return out
-        init = await self._request(credentials, "PATCH", f"{DRIVE_UPLOAD_API}/files/{fid}", params={"uploadType": "resumable", "fields": FIELDS, "supportsAllDrives": "true"}, headers={
-            "Content-Type": "application/json; charset=UTF-8",
-            "X-Upload-Content-Type": mime,
-            "X-Upload-Content-Length": str(size),
-        }, content=json.dumps(meta_dict))
-        session = init.headers.get("Location")
-        if not session:
-            raise ProviderFailure("UPLOAD_FAILED", "Drive resumable session missing")
-        offset = 0
-        with local_path.open("rb") as fh:
-            while offset < size:
-                progress.check_cancelled()
-                data = await asyncio.to_thread(_read_at, fh, offset, min(CHUNK, size - offset))
-                end = offset + len(data) - 1
-                resp = await self._client().put(session, headers=self._headers(credentials, {"Content-Length": str(len(data)), "Content-Range": f"bytes {offset}-{end}/{size}"}), content=data)
-                if resp.status_code in (200, 201):
-                    progress.add_bytes(len(data), size, "upload", str(local_path))
-                    out = resp.json()
-                    if out.get("id") != fid or int(out.get("size") or 0) != size:
-                        raise ProviderFailure("UPLOAD_FAILED", "Drive overwrite verification failed")
-                    return out
-                if resp.status_code != 308:
-                    raise ProviderFailure("UPLOAD_FAILED", resp.text[:500], {"status": resp.status_code})
-                rng = resp.headers.get("Range", "")
-                next_offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
-                progress.add_bytes(max(0, next_offset - offset), size, "upload", str(local_path))
-                offset = next_offset
-        raise ProviderFailure("UPLOAD_FAILED", "Drive overwrite ended early")
+        return await self._api_resumable_upload(
+            credentials,
+            local_path,
+            "PATCH",
+            f"{DRIVE_UPLOAD_API}/files/{fid}",
+            meta_dict,
+            progress,
+            expected_fid=fid,
+        )
 
     async def _api_ensure_relative_parent(self, credentials: dict[str, Any], parent: str, relative_path: str) -> str:
         cache = self._folder_cache(credentials)
