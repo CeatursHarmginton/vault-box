@@ -691,31 +691,31 @@ export class JobCardComponent {
     let subText = "";
     if (isMeta) {
       if (status === "completed" || phase === "completed") {
-        subText = `Đã gắn thẻ xong ${doneP} video · ${upProg?.totalSegments || 0} phân đoạn (${upProg?.totalHighlights || 0} hay) → VAULTDATA`;
+        subText = `Xong ${doneP} video · ${upProg?.totalSegments || 0} đoạn (${upProg?.totalHighlights || 0} hay)`;
       } else if (phase === "installing_autotag") {
-        subText = "Đang cài đặt NudeNet v3 + MobileCLIP2 ONNX lên Colab CPU...";
+        subText = "Đang cài NudeNet v3 + MobileCLIP2 ONNX...";
       } else if (phase === "scanning_folders") {
-        subText = "Đang quét danh sách video & kiểm tra autotag.json trong VAULTDATA...";
+        subText = "Đang quét video & kiểm tra VAULTDATA...";
       } else {
-        subText = `Đang phân tích video ${curIdx}/${totP || 1} bằng CPU ${upProg?.cpuCores || 2} vCPU (preset ${String(upProg?.preset || "balanced").toUpperCase()}) · Bản gốc giữ nguyên 100%`;
+        subText = `Video ${curIdx}/${totP || 1} · CPU ${upProg?.cpuCores || 2}x · ${String(upProg?.preset || "balanced").toUpperCase()}`;
       }
     } else {
       if (status === "completed" || phase === "completed") {
-        subText = `Đã tạo xong ${doneP} cảnh 3D (${skipP > 0 ? `${skipP} tệp đã có sẵn bỏ qua · ` : ""}tổng ${formatBytes(Number(upProg?.totalVbsplatBytes || 0))} trong VAULTDATA)`;
+        subText = `Xong ${doneP} cảnh 3D · ${formatBytes(Number(upProg?.totalVbsplatBytes || 0))} (VAULTDATA)`;
       } else if (phase === "installing_sharp") {
-        subText = "Đang tự động cài đặt & nạp mô hình Apple ML-SHARP lên Colab...";
+        subText = "Đang cài & nạp Apple ML-SHARP...";
       } else if (phase === "scanning_folders") {
-        subText = "Đang quét danh sách tệp & kiểm tra dữ liệu 3D trong VAULTDATA...";
+        subText = "Đang quét tệp & kiểm tra VAULTDATA...";
       } else {
         const hwDesc = upProg?.hasGpu
-          ? `GPU ${upProg.gpuName || "CUDA"}${isVideoActive ? " · LDV 2-Lớp" : ""}`
-          : `CPU ${upProg?.cpuCores || 2} vCPU`;
+          ? `GPU ${upProg.gpuName || "CUDA"}${isVideoActive ? " · LDV" : ""}`
+          : `CPU ${upProg?.cpuCores || 2}x`;
         const concParts = [];
         if (Number(upProg?.activeDownloads || 0) > 0) concParts.push(`${upProg.activeDownloads} tải`);
-        if (Number(upProg?.activeInfer || 0) > 0) concParts.push(`${upProg.activeInfer} dựng 3D`);
+        if (Number(upProg?.activeInfer || 0) > 0) concParts.push(`${upProg.activeInfer} 3D`);
         if (Number(upProg?.activeUploads || 0) > 0) concParts.push(`${upProg.activeUploads} lưu`);
-        const concTxt = concParts.length > 0 ? ` · Đang chạy: ${concParts.join(", ")}` : "";
-        subText = `Đang xử lý tệp ${curIdx}/${totP || 1} bằng ${hwDesc}${concTxt} · Bản gốc giữ nguyên 100%`;
+        const concTxt = concParts.length > 0 ? ` · ${concParts.join(", ")}` : "";
+        subText = `Tệp ${curIdx}/${totP || 1} · ${hwDesc}${concTxt}`;
       }
     }
 
@@ -770,24 +770,24 @@ export class JobCardComponent {
       ? isMeta
         ? `
           <div class="vb-spatial-micro-steps">
-            <span class="vb-sp-mstep ${s1Cls}">1. Tải video</span>
+            <span class="vb-sp-mstep ${s1Cls}">1. Tải</span>
             <span class="vb-sp-marrow">→</span>
-            <span class="vb-sp-mstep ${s2Cls}">2. Quét AI (${spStagePct}%)</span>
+            <span class="vb-sp-mstep ${s2Cls}">2. Quét (${spStagePct}%)</span>
             <span class="vb-sp-marrow">→</span>
-            <span class="vb-sp-mstep ${s3Cls}">3. Gom phân đoạn</span>
+            <span class="vb-sp-mstep ${s3Cls}">3. Gom</span>
             <span class="vb-sp-marrow">→</span>
-            <span class="vb-sp-mstep ${s4Cls}">4. Lưu VAULTDATA</span>
+            <span class="vb-sp-mstep ${s4Cls}">4. Lưu</span>
           </div>
         `
         : `
           <div class="vb-spatial-micro-steps">
-            <span class="vb-sp-mstep ${s1Cls}">1. Tải tệp</span>
+            <span class="vb-sp-mstep ${s1Cls}">1. Tải</span>
             <span class="vb-sp-marrow">→</span>
-            <span class="vb-sp-mstep ${s2Cls}">2. Spatial 3D (${spStagePct}%)</span>
+            <span class="vb-sp-mstep ${s2Cls}">2. 3D (${spStagePct}%)</span>
             <span class="vb-sp-marrow">→</span>
-            <span class="vb-sp-mstep ${s3Cls}">3. Đóng gói</span>
+            <span class="vb-sp-mstep ${s3Cls}">3. Gói</span>
             <span class="vb-sp-marrow">→</span>
-            <span class="vb-sp-mstep ${s4Cls}">4. Lưu VAULTDATA</span>
+            <span class="vb-sp-mstep ${s4Cls}">4. Lưu</span>
           </div>
         `
       : "";
@@ -795,19 +795,19 @@ export class JobCardComponent {
     const jOpts = { ...(job.payload?.options || {}), ...(job.options || {}) };
     const hwTxt = upProg?.hasGpu
       ? `GPU ${upProg.gpuName || "CUDA"}${upProg.vramTotalGb ? ` · ${upProg.vramTotalGb}GB` : ""}`
-      : `CPU ${upProg?.cpuCores || 2} vCPU`;
+      : `CPU ${upProg?.cpuCores || 2}x`;
 
     const chips = isMeta
       ? [
           { k: "Compute", v: hwTxt },
           { k: "Preset", v: `${String(upProg?.preset || jOpts.autotag_preset || "balanced").toUpperCase()} · ★≥${Number(upProg?.minScore || jOpts.autotag_min_score || 7.0).toFixed(1)}` },
-          { k: "Storage", v: "autotag.json (VAULTDATA)" },
-          { k: "Tagged", v: `${doneP} video · ${upProg?.totalSegments || 0} đoạn (${upProg?.totalHighlights || 0} hay)` },
+          { k: "Storage", v: "VAULTDATA" },
+          { k: "Tagged", v: `${doneP} vid · ${upProg?.totalSegments || 0} đoạn (${upProg?.totalHighlights || 0} hay)` },
         ]
       : [
           { k: "Compute", v: hwTxt },
-          { k: "Preset", v: `ML-SHARP · ${String(upProg?.quality || jOpts.spatial_quality || "balanced").toUpperCase()} (.vbsplat)` },
-          { k: "Storage", v: "VAULTDATA ẩn (Gốc 100%)" },
+          { k: "Preset", v: `${String(upProg?.quality || jOpts.spatial_quality || "balanced").toUpperCase()} (.vbsplat)` },
+          { k: "Storage", v: "VAULTDATA (Gốc 100%)" },
           { k: "Created", v: `${doneP} cảnh · ${formatBytes(Number(upProg?.totalVbsplatBytes || 0))}` },
         ];
     const totSplats = Number(upProg?.totalSplats || 0);
@@ -884,15 +884,11 @@ export class JobCardComponent {
     const rem = Math.max(0, files.length - doneCount - skipCount);
     const headerTitle =
       taskMode === "upscale"
-        ? `Danh sách file AI Upscale (${files.length})`
+        ? `AI Upscale (${files.length})`
         : isMeta
-        ? `Tiến độ AI Metadata từng video (${files.length})`
-        : `Tiến độ Spatial 3D từng tệp (${files.length})`;
-    const summaryText = isMeta
-      ? `${doneCount} đã gắn thẻ · ${skipCount} bỏ qua · ${rem} chờ/chạy`
-      : taskMode === "spatial3d"
-      ? `${doneCount} đã tạo 3D · ${skipCount} bỏ qua · ${rem} chờ/chạy`
-      : `${doneCount} hoàn tất · ${skipCount} bỏ qua · ${rem} chờ/chạy`;
+        ? `AI Metadata (${files.length})`
+        : `Spatial 3D (${files.length})`;
+    const summaryText = `${doneCount} xong · ${skipCount} skip · ${rem} chờ`;
 
     const rowsHtml = files
       .map((bf) => {
