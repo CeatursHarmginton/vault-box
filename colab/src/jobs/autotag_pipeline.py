@@ -17,6 +17,8 @@ from ..ai_autotag import (
     cut_highlights_ffmpeg_sync,
     ensure_autotag_installed,
     get_autotag_status,
+    inspect_autotag_completeness,
+    merge_autotag_payloads,
 )
 from ..providers import PROVIDERS
 from ..providers.base import ProviderFailure, download_with_retry, is_skippable_download_failure, safe_name
@@ -39,6 +41,66 @@ def _is_vaultdata_rel(path_str: str) -> bool:
 
 def _is_supported_video(name: str) -> bool:
     return Path(str(name or "")).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def _opt_bool(opts: dict[str, Any], *keys: str, default: bool = False) -> bool:
+    for k in keys:
+        if k in opts and opts[k] is not None:
+            v = opts[k]
+            if isinstance(v, bool):
+                return v
+            if isinstance(v, (int, float)):
+                return bool(v)
+            s = str(v).strip().lower()
+            if s in {"1", "true", "yes", "on"}:
+                return True
+            if s in {"0", "false", "no", "off", ""}:
+                return False
+            return bool(v)
+    return default
+
+
+def _call_analyze_sync(
+    video_path: str,
+    *,
+    preset: str,
+    min_highlight_score: float,
+    progress_cb: Any,
+    include_rating: bool,
+    include_tags: bool,
+    include_preview: bool,
+    include_storyboard: bool,
+) -> dict[str, Any]:
+    import inspect
+
+    fn = analyze_video_autotag_sync
+    extra_kw: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        params = sig.parameters
+        if has_varkw or "include_rating" in params:
+            extra_kw["include_rating"] = include_rating
+        if has_varkw or "include_tags" in params:
+            extra_kw["include_tags"] = include_tags
+        if has_varkw or "include_preview" in params:
+            extra_kw["include_preview"] = include_preview
+        if has_varkw or "include_storyboard" in params:
+            extra_kw["include_storyboard"] = include_storyboard
+    except Exception:
+        extra_kw = {
+            "include_rating": include_rating,
+            "include_tags": include_tags,
+            "include_preview": include_preview,
+            "include_storyboard": include_storyboard,
+        }
+    return fn(
+        video_path,
+        preset=preset,
+        min_highlight_score=min_highlight_score,
+        progress_cb=progress_cb,
+        **extra_kw,
+    )
 
 
 async def run_autotag_batch_job(
@@ -74,9 +136,16 @@ async def run_autotag_batch_job(
     if preset not in {"fast", "balanced", "detail"}:
         preset = "balanced"
     min_score = float(live_opts.get("autotag_min_score") or live_opts.get("autotagMinScore") or 7.0)
-    skip_existing = bool(live_opts.get("autotag_skip_existing", True)) and not bool(live_opts.get("force_reoptimize", False))
-    auto_cut = bool(live_opts.get("autotag_auto_cut") or live_opts.get("autotagAutoCut") or False)
-    cut_fast_copy = bool(live_opts.get("autotag_fast_copy", True))
+    skip_existing = _opt_bool(live_opts, "autotag_skip_existing", "autotagSkipExisting", default=True) and not _opt_bool(live_opts, "force_reoptimize", "forceReoptimize", default=False)
+    include_rating = _opt_bool(live_opts, "autotag_include_rating", "autotagIncludeRating", default=True)
+    include_tags = _opt_bool(live_opts, "autotag_include_tags", "autotagIncludeTags", default=True)
+    include_preview = _opt_bool(live_opts, "autotag_include_preview", "autotagIncludePreview", default=True)
+    include_storyboard = _opt_bool(live_opts, "autotag_include_storyboard", "autotagIncludeStoryboard", default=True)
+    fill_missing = _opt_bool(live_opts, "autotag_fill_missing", "autotagFillMissing", default=False)
+    if not (include_rating or include_tags or include_preview or include_storyboard):
+        raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (AI Rating, Tags, Preview Frame hoặc Storyboard).")
+    auto_cut = _opt_bool(live_opts, "autotag_auto_cut", "autotagAutoCut", default=False)
+    cut_fast_copy = _opt_bool(live_opts, "autotag_fast_copy", "autotagFastCopy", default=True)
 
     t_pipeline_start = time.monotonic()
     work_root = dirs["work"] / "autotag"
@@ -194,11 +263,14 @@ async def run_autotag_batch_job(
 
     _emit_telemetry("installing_autotag", active=True, overall_pct=2.0, sub_step=0, stage_label="Đang cài & nạp model ONNX CPU...")
     job.set(status="running", step="optimizing", current_file="")
-    job.log(f"[AI Metadata CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score})...")
-    await asyncio.to_thread(ensure_autotag_installed, True, preset != "fast")
-    st = get_autotag_status()
-    hw_cores = int(st.get("cpuCores") or 2)
-    job.log(f"[AI Metadata CPU] Sẵn sàng trên {hw_cores} CPU cores.")
+    if include_rating or include_tags:
+        job.log(f"[AI Metadata CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score}, rating={include_rating}, tags={include_tags})...")
+        await asyncio.to_thread(ensure_autotag_installed, True, (preset != "fast") and include_tags)
+        st = get_autotag_status()
+        hw_cores = int(st.get("cpuCores") or 2)
+        job.log(f"[AI Metadata CPU] Sẵn sàng trên {hw_cores} CPU cores.")
+    else:
+        job.log("[AI Metadata CPU] Chế độ Preview/Storyboard nhanh — bỏ qua nạp model ONNX AI.")
 
     # Stage 0: Expand folders and filter video candidates
     _emit_telemetry("scanning_folders", active=True, overall_pct=3.0, sub_step=0, stage_label="Đang quét danh sách video...")
@@ -347,6 +419,10 @@ async def run_autotag_batch_job(
 
                     comp_name = make_scoped_companion_filename(vid_name, AUTOTAG_COMPANION_SLOT, scoped_file_id=scoped_fid)
                     vd_rel_path = f"{rel_sub_dir}/VAULTDATA/{comp_name}".lstrip("/")
+                    sheet_comp_name = make_scoped_companion_filename(vid_name, AUTOTAG_SHEET_SLOT, scoped_file_id=scoped_fid)
+                    vd_sheet_rel_path = f"{rel_sub_dir}/VAULTDATA/{sheet_comp_name}".lstrip("/")
+                    sb_comp_name = make_scoped_companion_filename(vid_name, AUTOTAG_STORYBOARD_SLOT, scoped_file_id=scoped_fid)
+                    vd_sb_rel_path = f"{rel_sub_dir}/VAULTDATA/{sb_comp_name}".lstrip("/")
 
                     cur_skip_opts = _live_options(job, options)
                     vd_pool_skip_cfg = cur_skip_opts.get("_vd_pool") or {}
@@ -354,16 +430,23 @@ async def run_autotag_batch_job(
                         item, source, eff_target, target_folder_obj, vid_name, slot=AUTOTAG_COMPANION_SLOT
                     )
                     existing_pool_keys = set(vd_pool_skip_cfg.get("existing_keys") or [])
-                    pool_hit = (
-                        bool(vd_pool_skip_cfg.get("enabled"))
-                        and (
-                            f"{pool_ident_skip['acct']}|{pool_ident_skip['stable_id']}|{AUTOTAG_COMPANION_SLOT}" in existing_pool_keys
-                            or (
-                                bool(pool_ident_skip["fallback_path"])
-                                and f"{pool_ident_skip['acct']}|path:{pool_ident_skip['fallback_path']}|{AUTOTAG_COMPANION_SLOT}" in existing_pool_keys
-                            )
-                        )
-                    )
+
+                    def _pool_has_slot(slot_name: str) -> bool:
+                        if not bool(vd_pool_skip_cfg.get("enabled")):
+                            return False
+                        if f"{pool_ident_skip['acct']}|{pool_ident_skip['stable_id']}|{slot_name}" in existing_pool_keys:
+                            return True
+                        if pool_ident_skip["fallback_path"] and f"{pool_ident_skip['acct']}|path:{pool_ident_skip['fallback_path']}|{slot_name}" in existing_pool_keys:
+                            return True
+                        return False
+
+                    pool_hit = _pool_has_slot(AUTOTAG_COMPANION_SLOT)
+
+                    need_rating = include_rating
+                    need_tags = include_tags
+                    need_preview = include_preview
+                    need_storyboard = include_storyboard
+                    existing_json_obj: dict[str, Any] | None = None
 
                     if skip_existing:
                         if pool_hit:
@@ -375,16 +458,151 @@ async def run_autotag_batch_job(
                                 exists_already = False
                         if exists_already:
                             skip_where = "Drive Pool" if pool_hit else "VAULTDATA"
-                            job.files_skipped += 1
-                            done_count += 1
-                            bf_entry.update({"status": "skipped", "skipReason": f"Đã có autotag.json trong {skip_where}", "percent": 100.0})
-                            _record_optimized_skip(job, item, f"Skipped (Already in {skip_where})")
-                            _finish_items(job, source, [item])
-                            job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | Đã có autotag.json trong {skip_where}")
-                            cur_primary = _pick_active_entry()
-                            if cur_primary is None or cur_primary.get("activePhase") == "download":
-                                _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=1)
-                            continue
+                            should_skip_now = True
+                            skip_reason_txt = f"Đã có autotag.json trong {skip_where}"
+                            if fill_missing:
+                                should_skip_now = False
+                                has_sheet_file = _pool_has_slot(AUTOTAG_SHEET_SLOT)
+                                if not has_sheet_file:
+                                    try:
+                                        has_sheet_file = await checker.relative_path_exists(vd_sheet_rel_path, live_opts, already_prefixed=True)
+                                    except Exception:
+                                        has_sheet_file = False
+                                has_sb_file = _pool_has_slot(AUTOTAG_STORYBOARD_SLOT)
+                                if not has_sb_file:
+                                    try:
+                                        has_sb_file = await checker.relative_path_exists(vd_sb_rel_path, live_opts, already_prefixed=True)
+                                    except Exception:
+                                        has_sb_file = False
+
+                                # Fast index hint check before downloading small autotag.json
+                                hints_map = (vd_pool_skip_cfg.get("ai_index_hints") or cur_skip_opts.get("_ai_index_hints") or {})
+                                src_prov_l = str(source.get("provider") or "").lower()
+                                src_acct_l = str(source.get("accountId") or source.get("account_id") or "")
+                                hint_entry = (
+                                    hints_map.get(f"{src_prov_l}|{src_acct_l}|{item_fid_clean}")
+                                    or hints_map.get(f"{src_prov_l}|{src_acct_l}|name:{vid_name}")
+                                    or hints_map.get(f"{pool_ident_skip['acct']}|{pool_ident_skip['stable_id']}")
+                                )
+                                hint_complete = False
+                                if isinstance(hint_entry, dict):
+                                    hint_complete = (
+                                        (not include_rating or bool(hint_entry.get("rating")))
+                                        and (not include_tags or bool(hint_entry.get("tags")))
+                                        and (not include_preview or (bool(hint_entry.get("preview")) and has_sheet_file))
+                                        and (not include_storyboard or (bool(hint_entry.get("storyboard")) and has_sb_file))
+                                        and bool(hint_entry.get("duration"))
+                                    )
+                                if hint_complete:
+                                    should_skip_now = True
+                                    skip_reason_txt = f"Đã đủ AI Metadata ({skip_where} + Index)"
+                                else:
+                                    json_dl_dest = item_tmp / "__existing_autotag.json"
+                                    loaded_json: dict[str, Any] | None = None
+                                    if pool_hit:
+                                        id_map = vd_pool_skip_cfg.get("existing_json_file_ids") or {}
+                                        p_entry = (
+                                            id_map.get(f"{pool_ident_skip['acct']}|{pool_ident_skip['stable_id']}")
+                                            or (id_map.get(f"{pool_ident_skip['acct']}|path:{pool_ident_skip['fallback_path']}") if pool_ident_skip["fallback_path"] else None)
+                                        )
+                                        if p_entry:
+                                            p_fid = str(p_entry.get("file_id") or "") if isinstance(p_entry, dict) else str(p_entry)
+                                            p_aid = str(p_entry.get("account_id") or "") if isinstance(p_entry, dict) else ""
+                                            pool_accts = list(vd_pool_skip_cfg.get("pool_accounts") or [])
+                                            acct_creds = None
+                                            for pa in pool_accts:
+                                                if not isinstance(pa, dict):
+                                                    continue
+                                                pa_id = str(pa.get("accountId") or pa.get("account_id") or "")
+                                                if not p_aid or pa_id == p_aid:
+                                                    acct_creds = pa.get("credentials") or {}
+                                                    break
+                                            if acct_creds is None and (
+                                                not p_aid
+                                                or p_aid == str(vd_pool_skip_cfg.get("pool_account_id") or "")
+                                            ):
+                                                acct_creds = vd_pool_skip_cfg.get("credentials")
+                                            drive_prov = PROVIDERS.get("drive")
+                                            if drive_prov and p_fid and acct_creds is not None and hasattr(drive_prov, "download_file"):
+                                                try:
+                                                    dl_res = await drive_prov.download_file(acct_creds, {"id": p_fid, "name": "autotag.json"}, json_dl_dest, job)
+                                                    cand_p = Path(dl_res) if dl_res else json_dl_dest
+                                                    if cand_p.is_dir():
+                                                        cand_p = cand_p / "autotag.json"
+                                                    if cand_p.is_file():
+                                                        loaded_json = json.loads(cand_p.read_text(encoding="utf-8", errors="ignore"))
+                                                except Exception:
+                                                    loaded_json = None
+                                    if loaded_json is None:
+                                        try:
+                                            vd_item = await checker.get_relative_file_item(vd_rel_path, live_opts, already_prefixed=True)
+                                        except Exception:
+                                            vd_item = None
+                                        if vd_item:
+                                            active_dst = PROVIDERS.get(str(eff_target.get("provider") or "").lower(), eff_dst)
+                                            t_creds = eff_target.get("credentials") or {}
+                                            if active_dst and hasattr(active_dst, "download_file"):
+                                                try:
+                                                    dl_res = await active_dst.download_file(t_creds, vd_item, json_dl_dest, job)
+                                                    cand_p = Path(dl_res) if dl_res else json_dl_dest
+                                                    if cand_p.is_dir():
+                                                        cand_p = cand_p / str(vd_item.get("name") or comp_name)
+                                                    if cand_p.is_file():
+                                                        loaded_json = json.loads(cand_p.read_text(encoding="utf-8", errors="ignore"))
+                                                except Exception:
+                                                    loaded_json = None
+                                    if isinstance(loaded_json, dict) and loaded_json:
+                                        existing_json_obj = loaded_json
+                                        comp_state = inspect_autotag_completeness(
+                                            loaded_json,
+                                            has_sheet_file=has_sheet_file,
+                                            has_sb_file=has_sb_file,
+                                        )
+                                        need_rating = bool(include_rating and not comp_state["rating"])
+                                        need_tags = bool(include_tags and not comp_state["tags"])
+                                        need_preview = bool(include_preview and not comp_state["preview"])
+                                        need_storyboard = bool(include_storyboard and not comp_state["storyboard"])
+                                        if not (need_rating or need_tags or need_preview or need_storyboard):
+                                            if not comp_state["duration"]:
+                                                if include_storyboard:
+                                                    need_storyboard = True
+                                                elif include_preview:
+                                                    need_preview = True
+                                                elif include_rating:
+                                                    need_rating = True
+                                                elif include_tags:
+                                                    need_tags = True
+                                            else:
+                                                should_skip_now = True
+                                                skip_reason_txt = f"Đã đủ AI Metadata ({skip_where})"
+                                    else:
+                                        need_rating = include_rating
+                                        need_tags = include_tags
+                                        need_preview = include_preview
+                                        need_storyboard = include_storyboard
+
+                                if not should_skip_now:
+                                    missing_labels = [
+                                        lbl for flag, lbl in (
+                                            (need_rating, "Rating"),
+                                            (need_tags, "Tags"),
+                                            (need_preview, "Preview"),
+                                            (need_storyboard, "Storyboard"),
+                                        ) if flag
+                                    ]
+                                    job.log(f"[{idx}/{total_candidates}] BACKFILL {vid_name} | Bổ sung: {', '.join(missing_labels) or 'Duration'}")
+
+                            if should_skip_now:
+                                job.files_skipped += 1
+                                done_count += 1
+                                bf_entry.update({"status": "skipped", "skipReason": skip_reason_txt, "percent": 100.0})
+                                _record_optimized_skip(job, item, f"Skipped ({skip_reason_txt})")
+                                _finish_items(job, source, [item])
+                                job.log(f"[{idx}/{total_candidates}] SKIP  {vid_name} | {skip_reason_txt}")
+                                cur_primary = _pick_active_entry()
+                                if cur_primary is None or cur_primary.get("activePhase") == "download":
+                                    _emit_telemetry("skipping", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=1)
+                                continue
 
                     bf_entry.update({
                         "status": "active",
@@ -500,6 +718,11 @@ async def run_autotag_batch_job(
                         "vd_rel_path": vd_rel_path,
                         "scoped_fid": scoped_fid,
                         "item_fid_clean": item_fid_clean,
+                        "need_rating": need_rating,
+                        "need_tags": need_tags,
+                        "need_preview": need_preview,
+                        "need_storyboard": need_storyboard,
+                        "existing_json_obj": existing_json_obj,
                     })
                     handed_off = True
                 except JobCancelled as exc:
@@ -554,6 +777,11 @@ async def run_autotag_batch_job(
             vd_rel_path = pkt["vd_rel_path"]
             scoped_fid = str(pkt.get("scoped_fid") or "")
             item_fid_clean = str(pkt.get("item_fid_clean") or "")
+            need_rating = bool(pkt.get("need_rating", include_rating))
+            need_tags = bool(pkt.get("need_tags", include_tags))
+            need_preview = bool(pkt.get("need_preview", include_preview))
+            need_storyboard = bool(pkt.get("need_storyboard", include_storyboard))
+            existing_json_obj = pkt.get("existing_json_obj")
 
             try:
                 job.check_cancelled()
@@ -600,11 +828,15 @@ async def run_autotag_batch_job(
                 t0 = time.monotonic()
                 try:
                     tag_data = await asyncio.to_thread(
-                        analyze_video_autotag_sync,
+                        _call_analyze_sync,
                         str(dl_path),
                         preset=preset,
                         min_highlight_score=min_score,
                         progress_cb=_progress_cb,
+                        include_rating=need_rating,
+                        include_tags=need_tags,
+                        include_preview=need_preview,
+                        include_storyboard=need_storyboard,
                     )
                 except CorruptVideoError as first_corrupt_exc:
                     retry_src = pkt.get("item_src")
@@ -627,21 +859,34 @@ async def run_autotag_batch_job(
                         orig_sz = int(dl_path.stat().st_size)
                     t0 = time.monotonic()
                     tag_data = await asyncio.to_thread(
-                        analyze_video_autotag_sync,
+                        _call_analyze_sync,
                         str(dl_path),
                         preset=preset,
                         min_highlight_score=min_score,
                         progress_cb=_progress_cb,
+                        include_rating=need_rating,
+                        include_tags=need_tags,
+                        include_preview=need_preview,
+                        include_storyboard=need_storyboard,
                     )
                 infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 infer_times_ms.append(infer_ms)
 
+                sheet_b64 = str(tag_data.pop("_sheetBytesBase64", "") or "")
+                storyboard_b64 = str(tag_data.pop("_storyboardBytesBase64", "") or "")
+                if isinstance(existing_json_obj, dict) and existing_json_obj:
+                    tag_data = merge_autotag_payloads(
+                        existing_json_obj,
+                        tag_data,
+                        generated_rating=need_rating,
+                        generated_tags=need_tags,
+                        generated_preview=need_preview,
+                        generated_storyboard=need_storyboard,
+                    )
                 if item_fid_clean:
                     tag_data["sourceFileId"] = item_fid_clean
                 if orig_sz > 0:
                     tag_data["sourceFileSize"] = int(orig_sz)
-                sheet_b64 = str(tag_data.pop("_sheetBytesBase64", "") or "")
-                storyboard_b64 = str(tag_data.pop("_storyboardBytesBase64", "") or "")
                 json_bytes = json.dumps(tag_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 out_json_path = item_tmp / comp_name
                 out_json_path.write_bytes(json_bytes)
@@ -838,11 +1083,17 @@ async def run_autotag_batch_job(
                     opt_entry["pool_record"] = pool_records[0]
                     opt_entry["pool_records"] = pool_records
                 job.optimized_files.append(opt_entry)
+                if not need_rating and isinstance(tag_data.get("features"), dict) and not tag_data["features"].get("rating"):
+                    kf_dict = tag_data.get("keyFrames") if isinstance(tag_data.get("keyFrames"), dict) else {}
+                    kf_count = len(kf_dict.get("frames") or [])
+                    stage_done_txt = f"Preview/Storyboard ({kf_count} frame)"
+                else:
+                    stage_done_txt = f"{seg_count} phân đoạn ({hl_count} hay)"
                 bf_entry.update({
                     "status": "done",
                     "activePhase": "done",
                     "subStage": "completed",
-                    "stage": f"{seg_count} phân đoạn ({hl_count} hay)",
+                    "stage": stage_done_txt,
                     "outputName": out_display,
                     "outputSizeBytes": len(json_bytes),
                     "segments": seg_count,
@@ -856,7 +1107,7 @@ async def run_autotag_batch_job(
                 reused_n = int(st_info.get("reusedFrames") or 0)
                 reuse_note = f" (tái sử dụng {reused_n} frame tĩnh)" if reused_n > 0 else ""
                 job.log(
-                    f"[{done_count}/{total_candidates}] DONE  {vid_name} | {seg_count} phân đoạn ({hl_count} hay >= {min_score}) | "
+                    f"[{done_count}/{total_candidates}] DONE  {vid_name} | {stage_done_txt} | "
                     f"{infer_ms / 1000.0:.1f}s{reuse_note}"
                 )
                 _emit_telemetry("uploading_vaultdata", total_items=total_candidates, current_file=vid_name, file_pct=100.0, sub_step=3)

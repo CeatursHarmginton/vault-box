@@ -1277,18 +1277,413 @@ def _encode_storyboard_sheet(
     }, b64_sb
 
 
+def inspect_autotag_completeness(
+    data: dict[str, Any] | None,
+    *,
+    has_sheet_file: bool = False,
+    has_sb_file: bool = False,
+) -> dict[str, bool]:
+    """Return which AI Metadata components are present in an existing autotag.json + companion bins."""
+    if not isinstance(data, dict):
+        return {"duration": False, "rating": False, "tags": False, "preview": False, "storyboard": False}
+    feats = data.get("features") if isinstance(data.get("features"), dict) else {}
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    segs = data.get("segments") if isinstance(data.get("segments"), list) else []
+    curve = data.get("curve") if isinstance(data.get("curve"), list) else []
+    kf = data.get("keyFrames") if isinstance(data.get("keyFrames"), dict) else {}
+    sb = data.get("storyboard") if isinstance(data.get("storyboard"), dict) else {}
+
+    has_duration = int(data.get("durationMs") or 0) > 0
+    if "rating" in feats:
+        has_rating = bool(feats.get("rating")) and (len(segs) > 0 or len(curve) > 0 or float(summary.get("overallScore") or 0.0) > 0.0)
+    else:
+        has_rating = bool(len(segs) > 0 or len(curve) > 0 or float(summary.get("overallScore") or 0.0) > 0.0)
+
+    if "tags" in feats:
+        has_tags = bool(feats.get("tags"))
+    else:
+        has_tags = bool(
+            (isinstance(summary.get("topTags"), list) and len(summary["topTags"]) > 0)
+            or isinstance(data.get("visualSignature"), dict)
+            or any(isinstance(s, dict) and (s.get("tags") or []) for s in segs)
+        )
+
+    has_preview = bool(has_sheet_file and len(kf.get("frames") or []) > 0)
+    has_storyboard = bool(has_sb_file and int(sb.get("count") or 0) > 1)
+    return {
+        "duration": has_duration,
+        "rating": has_rating,
+        "tags": has_tags,
+        "preview": has_preview,
+        "storyboard": has_storyboard,
+    }
+
+
+def merge_autotag_payloads(
+    existing: dict[str, Any] | None,
+    new_data: dict[str, Any],
+    *,
+    generated_rating: bool = True,
+    generated_tags: bool = True,
+    generated_preview: bool = True,
+    generated_storyboard: bool = True,
+) -> dict[str, Any]:
+    """Merge newly computed AI Metadata components into an existing autotag.json without wiping old fields."""
+    if not isinstance(existing, dict) or not existing:
+        return dict(new_data)
+
+    import copy
+    merged = copy.deepcopy(existing)
+    merged["version"] = int(new_data.get("version") or merged.get("version") or 2)
+    merged["pipeline"] = str(new_data.get("pipeline") or merged.get("pipeline") or AUTOTAG_PIPELINE_VERSION)
+    merged["analyzedAt"] = int(new_data.get("analyzedAt") or int(time.time()))
+
+    new_dur = int(new_data.get("durationMs") or 0)
+    old_dur = int(merged.get("durationMs") or 0)
+    if new_dur > 0:
+        merged["durationMs"] = new_dur
+    elif old_dur > 0:
+        merged["durationMs"] = old_dur
+
+    for passthrough_k in ("sourceFileId", "sourceFileSize"):
+        if new_data.get(passthrough_k) and not merged.get(passthrough_k):
+            merged[passthrough_k] = new_data[passthrough_k]
+
+    old_vm = merged.get("videoMeta") if isinstance(merged.get("videoMeta"), dict) else {}
+    new_vm = new_data.get("videoMeta") if isinstance(new_data.get("videoMeta"), dict) else {}
+    comb_vm = dict(old_vm)
+    for k, v in new_vm.items():
+        if v in (None, "", 0) and comb_vm.get(k) not in (None, "", 0):
+            continue
+        if k in ("sharpnessScore", "sharpnessLabel", "lightingScore", "lightingLabel") and not generated_rating and not generated_preview and old_vm.get(k):
+            continue
+        comb_vm[k] = v
+    if comb_vm:
+        merged["videoMeta"] = comb_vm
+
+    old_sum = merged.get("summary") if isinstance(merged.get("summary"), dict) else {}
+    new_sum = new_data.get("summary") if isinstance(new_data.get("summary"), dict) else {}
+    comb_sum = dict(old_sum)
+
+    if generated_rating:
+        merged["segments"] = list(new_data.get("segments") or [])
+        merged["curve"] = list(new_data.get("curve") or [])
+        merged["highlightCount"] = int(new_data.get("highlightCount") or 0)
+        merged["minHighlightScore"] = float(new_data.get("minHighlightScore") or merged.get("minHighlightScore") or 7.0)
+        new_overall = float(new_sum.get("overallScore") or 0.0)
+        if comb_sum.get("userEditedScore"):
+            comb_sum["aiOriginalScore"] = new_overall
+        else:
+            comb_sum["overallScore"] = new_overall
+        for k in ("highlightRatio", "peakMoment", "avgMotion", "avgAudio"):
+            if k in new_sum:
+                comb_sum[k] = new_sum[k]
+        comb_sum["hasRating"] = True
+        if generated_tags or not comb_sum.get("topTags"):
+            comb_sum["topTags"] = list(new_sum.get("topTags") or [])
+    elif generated_tags:
+        if new_sum.get("topTags"):
+            comb_sum["topTags"] = list(new_sum["topTags"])
+        # Enrich existing segments with any new tags if overlap exists
+        old_segs = merged.get("segments") if isinstance(merged.get("segments"), list) else []
+        new_segs = new_data.get("segments") if isinstance(new_data.get("segments"), list) else []
+        if old_segs and new_segs:
+            for os_item in old_segs:
+                if not isinstance(os_item, dict):
+                    continue
+                s0, e0 = int(os_item.get("startMs") or 0), int(os_item.get("endMs") or 0)
+                cur_tags = list(os_item.get("tags") or [])
+                for ns in new_segs:
+                    if not isinstance(ns, dict):
+                        continue
+                    s1, e1 = int(ns.get("startMs") or 0), int(ns.get("endMs") or 0)
+                    if min(e0, e1) >= max(s0, s1):
+                        for nt in (ns.get("tags") or []):
+                            if nt and nt not in cur_tags:
+                                cur_tags.append(nt)
+                os_item["tags"] = cur_tags[:7]
+
+    if generated_tags:
+        if new_sum.get("topTags"):
+            comb_sum["topTags"] = list(new_sum["topTags"])
+        if new_data.get("visualSignature"):
+            merged["visualSignature"] = new_data["visualSignature"]
+        comb_sum["hasTags"] = True
+
+    if comb_sum:
+        merged["summary"] = comb_sum
+
+    if generated_preview and isinstance(new_data.get("keyFrames"), dict):
+        merged["keyFrames"] = new_data["keyFrames"]
+    if generated_storyboard and isinstance(new_data.get("storyboard"), dict):
+        merged["storyboard"] = new_data["storyboard"]
+
+    if new_data.get("_sheetBytesBase64"):
+        merged["_sheetBytesBase64"] = new_data["_sheetBytesBase64"]
+    if new_data.get("_storyboardBytesBase64"):
+        merged["_storyboardBytesBase64"] = new_data["_storyboardBytesBase64"]
+
+    old_feats = merged.get("features") if isinstance(merged.get("features"), dict) else {}
+    old_comp = inspect_autotag_completeness(
+        merged,
+        has_sheet_file=bool(generated_preview or old_feats.get("preview") or merged.get("keyFrames")),
+        has_sb_file=bool(generated_storyboard or old_feats.get("storyboard") or merged.get("storyboard")),
+    )
+    merged["features"] = {
+        "duration": int(merged.get("durationMs") or 0) > 0,
+        "rating": bool(generated_rating or old_feats.get("rating") or old_comp["rating"]),
+        "tags": bool(generated_tags or old_feats.get("tags") or old_comp["tags"]),
+        "preview": bool(generated_preview or old_feats.get("preview") or isinstance(merged.get("keyFrames"), dict)),
+        "storyboard": bool(generated_storyboard or old_feats.get("storyboard") or isinstance(merged.get("storyboard"), dict)),
+    }
+    return merged
+
+
+def _fast_extract_preview_and_storyboard_only(
+    video_path: str,
+    *,
+    meta: dict[str, Any],
+    duration_ms: int,
+    include_preview: bool,
+    include_storyboard: bool,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Ultra-fast no-ONNX extraction for duration + preview sheet and/or storyboard."""
+    t_start = time.time()
+    src_w = max(16, int(meta.get("width") or 640))
+    src_h = max(16, int(meta.get("height") or 360))
+    dur_s = max(1.0, float(duration_ms) / 1000.0) if duration_ms > 0 else 60.0
+
+    # Collect sparse candidate frames for preview keyframe selection (if needed)
+    preview_cands: list[tuple[int, np.ndarray]] = []
+    sb_samples: list[tuple[int, Image.Image]] = []
+    sb_w, sb_h = _compute_storyboard_dims(src_w, src_h)
+
+    want_preview_ts: list[int] = []
+    if include_preview:
+        n_cands = min(36, max(12, int(math.ceil(dur_s / 18.0))))
+        want_preview_ts = [
+            int(round(((i + 0.5) / n_cands) * dur_s * 1000.0))
+            for i in range(n_cands)
+        ]
+
+    want_sb_ts: list[int] = []
+    if include_storyboard:
+        sb_target = _target_storyboard_count(duration_ms)
+        want_sb_ts = [
+            int(round(((i + 0.5) / sb_target) * dur_s * 1000.0))
+            for i in range(sb_target)
+        ]
+
+    # Single sequential OpenCV seek pass covering sorted unique timestamps
+    all_tasks: list[tuple[int, str]] = (
+        [(t, "pv") for t in want_preview_ts]
+        + [(t, "sb") for t in want_sb_ts]
+    )
+    all_tasks.sort(key=lambda x: x[0])
+    total_seeks = max(1, len(all_tasks))
+    pv_missed: list[int] = []
+    sb_missed: list[int] = []
+
+    try:
+        import cv2  # type: ignore
+        cap = cv2.VideoCapture(video_path)
+        if cap.isOpened():
+            try:
+                last_t = -1
+                last_frame = None
+                for idx_seek, (t_ms, kind) in enumerate(all_tasks):
+                    if last_t == t_ms and last_frame is not None:
+                        ok, frame = True, last_frame
+                    else:
+                        cap.set(cv2.CAP_PROP_POS_MSEC, float(max(0, t_ms)))
+                        ok, frame = cap.read()
+                        if ok and frame is not None and frame.size > 0:
+                            last_t, last_frame = t_ms, frame
+                    if ok and frame is not None and frame.size > 0:
+                        if kind == "pv":
+                            preview_cands.append((t_ms, cv2.resize(frame, _compute_scaled_dims(src_w, src_h, 320), interpolation=cv2.INTER_LINEAR)))
+                        else:
+                            sb_samples.append((t_ms, _letterbox_bgr_to_pil(frame, sb_w, sb_h)))
+                    else:
+                        if kind == "pv":
+                            pv_missed.append(t_ms)
+                        else:
+                            sb_missed.append(t_ms)
+                    if progress_cb and (idx_seek % 10 == 0 or idx_seek + 1 >= total_seeks):
+                        pct = min(88.0, 10.0 + ((idx_seek + 1) / total_seeks) * 76.0)
+                        progress_cb({
+                            "stage": "analyzing",
+                            "percent": round(pct, 1),
+                            "framesDone": idx_seek + 1,
+                            "expectedFrames": total_seeks,
+                            "fps": round((idx_seek + 1) / max(0.1, time.time() - t_start), 1),
+                            "message": f"Đang trích khung hình siêu tốc {idx_seek + 1}/{total_seeks}...",
+                        })
+            finally:
+                cap.release()
+        else:
+            pv_missed = list(want_preview_ts)
+            sb_missed = list(want_sb_ts)
+    except Exception:
+        pv_missed = list(want_preview_ts)
+        sb_missed = list(want_sb_ts)
+
+    # Sparse ffmpeg fallback only if OpenCV missed frames
+    if pv_missed and len(preview_cands) < 6:
+        sample_fps_fb = min(0.5, max(0.05, len(want_preview_ts) / dur_s))
+        sw, sh = _compute_scaled_dims(src_w, src_h, 320)
+        for _i, t_ms, bgr in _iter_ffmpeg_frames(video_path, sw, sh, sample_fps_fb, pix_fmt="bgr24"):
+            preview_cands.append((t_ms, bgr.copy()))
+            if len(preview_cands) >= 36:
+                break
+
+    if sb_missed and len(sb_samples) < max(2, len(want_sb_ts) // 2):
+        sb_samples.clear()
+        sb_fps = max(0.02, min(1.0, len(want_sb_ts) / dur_s))
+        for _i, t_ms, bgr in _iter_ffmpeg_frames(video_path, sb_w, sb_h, sb_fps, pix_fmt="bgr24"):
+            sb_samples.append((t_ms, _letterbox_bgr_to_pil(bgr, sb_w, sb_h)))
+            if len(sb_samples) >= 144:
+                break
+
+    frame_records: list[dict[str, Any]] = []
+    frame_aux: list[dict[str, Any]] = []
+    prev_gray: np.ndarray | None = None
+    for t_ms, bgr in preview_cands:
+        brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
+        prev_gray = small_gray
+        sharp_norm = min(1.0, lap_var / 140.0)
+        luma_ok = 1.0 - min(1.0, abs(brightness - 0.5) * 1.6)
+        fast_sc = round(float(np.clip(3.0 + sharp_norm * 3.5 + motion_score * 2.0 + luma_ok * 1.5, 0.5, 9.5)), 2)
+        frame_records.append({
+            "timeMs": int(t_ms),
+            "score": fast_sc,
+            "category": "tease_soft",
+            "tags": [],
+            "motion": round(motion_score, 3),
+            "audio": 0.0,
+        })
+        frame_aux.append({
+            "lap_var": lap_var,
+            "brightness": brightness,
+            "motion": motion_score,
+            "small_gray": small_gray,
+        })
+
+    if duration_ms <= 0 and (frame_records or sb_samples):
+        last_ms = max([r["timeMs"] for r in frame_records] + [t for t, _ in sb_samples] + [0])
+        duration_ms = int(last_ms + 1000)
+
+    key_frames_meta: dict[str, Any] | None = None
+    sheet_b64 = ""
+    if include_preview and frame_records:
+        try:
+            key_frames_meta, sheet_b64 = _build_representative_sheet(
+                video_path=video_path,
+                meta=meta,
+                frame_records=frame_records,
+                frame_aux=frame_aux,
+                segments=[],
+                duration_ms=duration_ms,
+            )
+        except Exception as exc:
+            logger.debug("[Auto-Tag] Fast preview sheet skipped: %s", exc)
+    for ax in frame_aux:
+        ax.pop("small_gray", None)
+
+    storyboard_meta: dict[str, Any] | None = None
+    storyboard_b64 = ""
+    if include_storyboard and len(sb_samples) >= 2:
+        try:
+            sb_samples.sort(key=lambda x: x[0])
+            storyboard_meta, storyboard_b64 = _encode_storyboard_sheet(sb_samples, sb_w, sb_h, duration_ms)
+        except Exception as exc:
+            logger.debug("[Auto-Tag] Fast storyboard skipped: %s", exc)
+    sb_samples.clear()
+
+    video_meta, _ = _build_video_meta_and_summary(
+        meta=meta,
+        frame_aux=frame_aux,
+        segments=[],
+        duration_ms=duration_ms,
+        min_highlight_score=7.0,
+    )
+    out: dict[str, Any] = {
+        "version": 2,
+        "pipeline": AUTOTAG_PIPELINE_VERSION,
+        "preset": "fast_media",
+        "durationMs": int(duration_ms),
+        "analyzedAt": int(time.time()),
+        "elapsedSec": round(time.time() - t_start, 2),
+        "stats": {"totalFrames": len(frame_records) + len(sb_samples), "analyzedFrames": 0, "reusedFrames": 0},
+        "minHighlightScore": 7.0,
+        "highlightCount": 0,
+        "videoMeta": video_meta,
+        "summary": {
+            "overallScore": 0.0,
+            "highlightRatio": 0.0,
+            "durationMs": int(duration_ms),
+            "topTags": [],
+            "hasRating": False,
+            "hasTags": False,
+        },
+        "curve": [],
+        "segments": [],
+        "features": {
+            "duration": int(duration_ms) > 0,
+            "rating": False,
+            "tags": False,
+            "preview": bool(include_preview and key_frames_meta),
+            "storyboard": bool(include_storyboard and storyboard_meta),
+        },
+    }
+    if key_frames_meta:
+        out["keyFrames"] = key_frames_meta
+    if sheet_b64:
+        out["_sheetBytesBase64"] = sheet_b64
+    if storyboard_meta:
+        out["storyboard"] = storyboard_meta
+    if storyboard_b64:
+        out["_storyboardBytesBase64"] = storyboard_b64
+    return out
+
+
 def analyze_video_autotag_sync(
     video_path: str,
     *,
     preset: str = "balanced",
     min_highlight_score: float = 7.0,
+    include_rating: bool = True,
+    include_tags: bool = True,
+    include_preview: bool = True,
+    include_storyboard: bool = True,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    ensure_autotag_installed(preload_weights=False)
+    if not (include_rating or include_tags or include_preview or include_storyboard):
+        raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (Điểm AI, Tag, Preview Frame hoặc Storyboard).")
+
     p_cfg = AUTOTAG_PRESETS.get(str(preset or "balanced").lower(), AUTOTAG_PRESETS["balanced"])
+    need_ai = bool(include_rating or include_tags)
+    if not need_ai:
+        if progress_cb:
+            progress_cb({"stage": "probing", "percent": 4.0, "message": "Đang đọc thông số video (chế độ siêu tốc không chạy AI)..."})
+        meta = _probe_video_meta(video_path)
+        duration_ms = int(round(float(meta["durationSec"]) * 1000.0))
+        return _fast_extract_preview_and_storyboard_only(
+            video_path,
+            meta=meta,
+            duration_ms=duration_ms,
+            include_preview=bool(include_preview),
+            include_storyboard=bool(include_storyboard),
+            progress_cb=progress_cb,
+        )
+
+    ensure_autotag_installed(preload_weights=False)
     sample_fps = float(p_cfg["sample_fps"])
+    if not include_rating and include_tags:
+        sample_fps = min(sample_fps, 0.5)
     nudenet_model = str(p_cfg["nudenet_model"])
-    use_clip = bool(p_cfg["use_clip"])
+    use_clip = bool(p_cfg["use_clip"]) and bool(include_tags)
     max_edge = int(p_cfg["max_edge"])
     delta_thresh = float(p_cfg.get("delta_thresh") or 1.35)
     max_reuse_ms = int(p_cfg.get("max_reuse_ms") or 3500)
@@ -1296,9 +1691,9 @@ def analyze_video_autotag_sync(
     if progress_cb:
         progress_cb({"stage": "probing", "percent": 3.0, "message": "Đang đọc thông số video & âm thanh..."})
 
-    # Overlap metadata probe, audio RMS extraction, and model warm-up
-    audio_pool = ThreadPoolExecutor(max_workers=1)
-    audio_fut = audio_pool.submit(_extract_audio_rms_curve, video_path, 1.0)
+    # Overlap metadata probe, optional audio RMS extraction, and model warm-up
+    audio_pool = ThreadPoolExecutor(max_workers=1) if include_rating else None
+    audio_fut = audio_pool.submit(_extract_audio_rms_curve, video_path, 1.0) if audio_pool else None
     try:
         meta = _probe_video_meta(video_path)
         duration_sec = float(meta["durationSec"])
@@ -1335,15 +1730,16 @@ def analyze_video_autotag_sync(
         sb_samples: list[tuple[int, Image.Image]] = []
 
         for idx, t_ms, bgr in _iter_ffmpeg_frames(video_path, scaled_w, scaled_h, sample_fps, pix_fmt="bgr24"):
-            if duration_ms > 0:
-                if float(t_ms) >= next_sb_t_ms and len(sb_samples) < 144:
+            if include_storyboard:
+                if duration_ms > 0:
+                    if float(t_ms) >= next_sb_t_ms and len(sb_samples) < 144:
+                        sb_samples.append((t_ms, _resize_letterbox_rgb(bgr, sb_w, sb_h)))
+                        next_sb_t_ms = max(next_sb_t_ms + sb_interval_ms, float(t_ms) + sb_interval_ms * 0.5)
+                elif idx % sb_stride == 0:
                     sb_samples.append((t_ms, _resize_letterbox_rgb(bgr, sb_w, sb_h)))
-                    next_sb_t_ms = max(next_sb_t_ms + sb_interval_ms, float(t_ms) + sb_interval_ms * 0.5)
-            elif idx % sb_stride == 0:
-                sb_samples.append((t_ms, _resize_letterbox_rgb(bgr, sb_w, sb_h)))
-                if len(sb_samples) >= 144:
-                    sb_samples = sb_samples[::2]
-                    sb_stride *= 2
+                    if len(sb_samples) >= 144:
+                        sb_samples = sb_samples[::2]
+                        sb_stride *= 2
             brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
 
             use_cached_dets: list[dict[str, Any]] | None = None
@@ -1406,12 +1802,16 @@ def analyze_video_autotag_sync(
                     "message": f"Đang quét khung hình {len(frame_records)}/{expected_frames} ({fps_proc:.1f} fps)...",
                 })
 
-        try:
-            audio_curve = audio_fut.result(timeout=90)
-        except Exception:
+        if audio_fut is not None:
+            try:
+                audio_curve = audio_fut.result(timeout=90)
+            except Exception:
+                audio_curve = []
+        else:
             audio_curve = []
     finally:
-        audio_pool.shutdown(wait=False)
+        if audio_pool is not None:
+            audio_pool.shutdown(wait=False)
 
     for rec, aux in zip(frame_records, frame_aux):
         sec_idx = int(rec["timeMs"] // 1000)
@@ -1435,9 +1835,9 @@ def analyze_video_autotag_sync(
     for r in frame_records:
         r.pop("rgbRef", None)
 
-    highlight_count = sum(1 for s in segments if float(s.get("score") or 0.0) >= float(min_highlight_score))
+    highlight_count = sum(1 for s in segments if float(s.get("score") or 0.0) >= float(min_highlight_score)) if include_rating else 0
     elapsed_total = round(time.time() - t_start, 2)
-    heatmap_curve = _build_heatmap_curve(frame_records, duration_ms, target_points=120)
+    heatmap_curve = _build_heatmap_curve(frame_records, duration_ms, target_points=120) if include_rating else []
     video_meta, summary_meta = _build_video_meta_and_summary(
         meta=meta,
         frame_aux=frame_aux,
@@ -1445,33 +1845,49 @@ def analyze_video_autotag_sync(
         duration_ms=duration_ms,
         min_highlight_score=float(min_highlight_score),
     )
+    if not include_rating:
+        summary_meta["overallScore"] = 0.0
+        summary_meta["highlightRatio"] = 0.0
+        summary_meta["hasRating"] = False
+        segments = []
+    else:
+        summary_meta["hasRating"] = True
 
-    visual_sig = _build_visual_signature(frame_aux=frame_aux, duration_ms=duration_ms, clip_embs=clip_embs)
+    if not include_tags:
+        summary_meta["topTags"] = []
+        summary_meta["hasTags"] = False
+        for seg in segments:
+            if isinstance(seg, dict):
+                seg["tags"] = []
+    else:
+        summary_meta["hasTags"] = True
+
+    visual_sig = _build_visual_signature(frame_aux=frame_aux, duration_ms=duration_ms, clip_embs=clip_embs) if include_tags else None
     key_frames_meta: dict[str, Any] | None = None
     sheet_b64 = ""
-    try:
-        key_frames_meta, sheet_b64 = _build_representative_sheet(
-            video_path=video_path,
-            meta=meta,
-            frame_records=frame_records,
-            frame_aux=frame_aux,
-            segments=segments,
-            duration_ms=duration_ms,
-        )
-    except Exception as exc:
-        logger.debug("[Auto-Tag] Representative sheet extraction skipped: %s", exc)
-    finally:
-        for ax in frame_aux:
-            ax.pop("small_gray", None)
+    if include_preview:
+        try:
+            key_frames_meta, sheet_b64 = _build_representative_sheet(
+                video_path=video_path,
+                meta=meta,
+                frame_records=frame_records,
+                frame_aux=frame_aux,
+                segments=segments,
+                duration_ms=duration_ms,
+            )
+        except Exception as exc:
+            logger.debug("[Auto-Tag] Representative sheet extraction skipped: %s", exc)
+    for ax in frame_aux:
+        ax.pop("small_gray", None)
 
     storyboard_meta: dict[str, Any] | None = None
     storyboard_b64 = ""
-    try:
-        storyboard_meta, storyboard_b64 = _encode_storyboard_sheet(sb_samples, sb_w, sb_h, duration_ms)
-    except Exception as exc:
-        logger.debug("[Auto-Tag] Storyboard sheet build skipped: %s", exc)
-    finally:
-        sb_samples.clear()
+    if include_storyboard:
+        try:
+            storyboard_meta, storyboard_b64 = _encode_storyboard_sheet(sb_samples, sb_w, sb_h, duration_ms)
+        except Exception as exc:
+            logger.debug("[Auto-Tag] Storyboard sheet build skipped: %s", exc)
+    sb_samples.clear()
 
     out_payload: dict[str, Any] = {
         "version": 2,
@@ -1491,6 +1907,13 @@ def analyze_video_autotag_sync(
         "summary": summary_meta,
         "curve": heatmap_curve,
         "segments": segments,
+        "features": {
+            "duration": int(duration_ms) > 0,
+            "rating": bool(include_rating),
+            "tags": bool(include_tags),
+            "preview": bool(include_preview and key_frames_meta),
+            "storyboard": bool(include_storyboard and storyboard_meta),
+        },
     }
     if visual_sig:
         out_payload["visualSignature"] = visual_sig
@@ -1940,6 +2363,10 @@ class AutoTagAnalyzeRequest(BaseModel):
     filename: str = "video.mp4"
     preset: str = "balanced"
     min_highlight_score: float = 7.0
+    include_rating: bool = True
+    include_tags: bool = True
+    include_preview: bool = True
+    include_storyboard: bool = True
     request_id: str = ""
 
 
@@ -1977,6 +2404,10 @@ async def run_autotag_analyze_json(
             str(vid_path),
             preset=req.preset,
             min_highlight_score=req.min_highlight_score,
+            include_rating=bool(req.include_rating),
+            include_tags=bool(req.include_tags),
+            include_preview=bool(req.include_preview),
+            include_storyboard=bool(req.include_storyboard),
             progress_cb=progress_cb,
         )
     return result

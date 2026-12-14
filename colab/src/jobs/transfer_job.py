@@ -176,6 +176,7 @@ class _TargetFileChecker:
         self.options = options or {}
         self.job = job
         self._dir_cache: dict[str, tuple[dict[str, list[int | None]], dict[str, list[str]]]] = {}
+        self._dir_file_items: dict[str, dict[str, dict[str, Any]]] = {}
         self._dir_locks: dict[str, asyncio.Lock] = {}
         self._uploaded_rel_sizes: dict[str, list[int | None]] = {}
 
@@ -220,6 +221,7 @@ class _TargetFileChecker:
             active_dst = PROVIDERS.get(str(live_t.get("provider") or self.target.get("provider") or "").lower(), self.dst)
             case_sensitive = self._case_sensitive_files()
             files_map: dict[str, list[int | None]] = {}
+            dir_items_map: dict[str, dict[str, Any]] = {}
             subfolders_map: dict[str, list[str]] = {}
             list_succeeded = True
             if hasattr(active_dst, "list_files"):
@@ -263,10 +265,16 @@ class _TargetFileChecker:
                             if base_name.lower().endswith(("__backup_resume", "__upscale_resume")) or base_name.lower().startswith("_resume_manifest"):
                                 continue
                             item_size = _parse_optional_size(it.get("size"))
-                            self._add_file_size(files_map, _norm_check_file_name(base_name, case_sensitive=case_sensitive), item_size)
-                            self._add_file_size(files_map, _norm_check_file_name(safe_name(base_name), case_sensitive=case_sensitive), item_size)
+                            n_base = _norm_check_file_name(base_name, case_sensitive=case_sensitive)
+                            n_safe = _norm_check_file_name(safe_name(base_name), case_sensitive=case_sensitive)
+                            self._add_file_size(files_map, n_base, item_size)
+                            self._add_file_size(files_map, n_safe, item_size)
+                            it_copy = dict(it)
+                            dir_items_map.setdefault(n_base, it_copy)
+                            dir_items_map.setdefault(n_safe, it_copy)
             if list_succeeded:
                 self._dir_cache[norm_id] = (files_map, subfolders_map)
+                self._dir_file_items[norm_id] = dir_items_map
             return files_map, subfolders_map
 
     async def _exists_in_dir_path(
@@ -384,6 +392,64 @@ class _TargetFileChecker:
             expected_size=norm_expected,
             transforms_size=False,
         )
+
+    async def get_relative_file_item(
+        self,
+        rel_path: str,
+        options: dict[str, Any] | None = None,
+        *,
+        already_prefixed: bool = False,
+    ) -> dict[str, Any] | None:
+        opts = options if options is not None else self.options
+        clean_rel = str(rel_path or "").replace("\\", "/").strip("/")
+        if not already_prefixed:
+            prefix = str(opts.get("upload_prefix") or "").replace("\\", "/").strip("/")
+            if prefix:
+                clean_rel = f"{prefix}/{clean_rel}".strip("/")
+        parts = [p for p in clean_rel.split("/") if p and p not in (".", "..")]
+        if not parts:
+            return None
+        dir_parts, file_name = parts[:-1], parts[-1]
+        live_t = self._live_target()
+        target_folder_obj = live_t.get("folder") or {}
+        root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip() or "/"
+        case_sensitive = self._case_sensitive_files()
+        cand_names = [
+            _norm_check_file_name(file_name, case_sensitive=case_sensitive),
+            _norm_check_file_name(safe_name(file_name), case_sensitive=case_sensitive),
+        ]
+        cand_names = [c for c in cand_names if c]
+        if not cand_names:
+            return None
+
+        async def _walk_item(curr_id: str, depth: int) -> dict[str, Any] | None:
+            if depth >= len(dir_parts):
+                await self._list_dir(curr_id)
+                items_map = self._dir_file_items.get(str(curr_id).removeprefix("id:").strip() or "/") or {}
+                for cand in cand_names:
+                    found = items_map.get(cand)
+                    if found:
+                        return dict(found)
+                return None
+            part = dir_parts[depth]
+            _, subfolders = await self._list_dir(curr_id)
+            matched_ids: list[str] = []
+            for k in (
+                _norm_check_name(part),
+                _norm_check_name(safe_name(part, is_dir=True)),
+                _norm_check_name(safe_name(part)),
+            ):
+                if k and k in subfolders:
+                    for sub_id in subfolders[k]:
+                        if sub_id not in matched_ids:
+                            matched_ids.append(sub_id)
+            for sub_id in matched_ids:
+                res = await _walk_item(sub_id, depth + 1)
+                if res:
+                    return res
+            return None
+
+        return await _walk_item(root_id, 0)
 
     async def item_exists(
         self,
