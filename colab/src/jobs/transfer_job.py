@@ -3427,6 +3427,208 @@ async def _recover_upload(
             gate.resume.set()
     return True
 
+def _is_clipped_video_transform(options: dict[str, Any] | None) -> bool:
+    opts = options or {}
+    try:
+        preview_sec = float(opts.get("preview_seconds") or opts.get("previewSeconds") or 0)
+    except Exception:
+        preview_sec = 0.0
+    if preview_sec > 0:
+        return True
+    start_t = str(opts.get("start_time") or opts.get("startTime") or "").strip()
+    if start_t and start_t not in {"0", "0:0", "0:00", "00:00", "0:00:00", "00:00:00", "00:00:00.000", "0:00:00.000"}:
+        return True
+    return False
+
+
+def _extract_uploaded_dst_ref(
+    eff_target: dict[str, Any],
+    target_ref: dict[str, Any],
+    upload_res: Any,
+    local_path: Path,
+    *,
+    fallback_parent: str = "",
+) -> dict[str, Any]:
+    dst_prov = str(eff_target.get("provider") or "").strip().lower()
+    dst_acct = str(eff_target.get("accountId") or eff_target.get("account_id") or "").strip()
+    folder_obj = eff_target.get("folder") if isinstance(eff_target.get("folder"), dict) else {}
+    raw_parent = str(
+        target_ref.get("id")
+        or target_ref.get("path")
+        or folder_obj.get("path")
+        or folder_obj.get("id")
+        or fallback_parent
+        or ""
+    ).strip()
+
+    res = upload_res if isinstance(upload_res, dict) else {}
+    inner_file = res.get("file") if isinstance(res.get("file"), dict) else {}
+    task_obj = res.get("task") if isinstance(res.get("task"), dict) else {}
+
+    dst_name = str(
+        inner_file.get("name")
+        or res.get("new_name")
+        or res.get("name")
+        or local_path.name
+    ).strip() or local_path.name
+
+    dst_fid = ""
+    dst_fs_id = str(inner_file.get("fs_id") or res.get("fs_id") or "").strip()
+    dst_parent = raw_parent
+
+    if dst_prov == "pikpak":
+        dst_fid = str(
+            res.get("final_id")
+            or inner_file.get("id")
+            or task_obj.get("file_id")
+            or res.get("id")
+            or ""
+        ).strip()
+        dst_parent = str(inner_file.get("parent_id") or raw_parent or "").strip()
+    elif dst_prov == "terabox":
+        rel = str(target_ref.get("relative_path") or dst_name).replace("\\", "/").strip("/")
+        if res.get("old_path") and res.get("new_name"):
+            old_p = str(res["old_path"]).replace("\\", "/")
+            p_dir = str(PurePosixPath(old_p).parent)
+            p_dir = "/" if p_dir in {"", "."} else p_dir
+            dst_fid = f"{p_dir.rstrip('/')}/{res['new_name']}" if p_dir != "/" else f"/{res['new_name']}"
+            dst_parent = p_dir
+        else:
+            cand_path = str(inner_file.get("path") or res.get("path") or "").strip()
+            if cand_path:
+                dst_fid = cand_path
+                p_dir = str(PurePosixPath(cand_path).parent)
+                dst_parent = "/" if p_dir in {"", "."} else p_dir
+            else:
+                base_p = "/" if raw_parent in {"", "/"} else raw_parent.rstrip("/")
+                dst_fid = f"{base_p}/{rel}" if base_p != "/" else f"/{rel}"
+                p_dir = str(PurePosixPath(dst_fid).parent)
+                dst_parent = "/" if p_dir in {"", "."} else p_dir
+    else:
+        dst_fid = str(inner_file.get("id") or res.get("id") or res.get("path") or "").strip()
+        if dst_fid.startswith("id:"):
+            dst_fid = dst_fid[3:].strip()
+        parents = inner_file.get("parents") or res.get("parents")
+        if isinstance(parents, list) and parents:
+            p0 = parents[0]
+            dst_parent = str(p0.get("id") if isinstance(p0, dict) else p0 or raw_parent).strip()
+        elif dst_prov == "local" and dst_fid:
+            dst_parent = str(Path(dst_fid).parent)
+        if dst_parent.startswith("id:"):
+            dst_parent = dst_parent[3:].strip()
+
+    try:
+        dst_size = int(inner_file.get("size") or res.get("size") or (local_path.stat().st_size if local_path.exists() else 0) or 0)
+    except Exception:
+        dst_size = 0
+
+    return {
+        "provider": dst_prov,
+        "account_id": dst_acct,
+        "parent_id": dst_parent,
+        "file_id": dst_fid,
+        "fs_id": dst_fs_id,
+        "name": dst_name,
+        "size": dst_size,
+    }
+
+
+async def _record_video_metadata_carryover(
+    job: JobState,
+    source: dict[str, Any],
+    eff_target: dict[str, Any],
+    target_ref: dict[str, Any],
+    upload_res: Any,
+    local_path: Path,
+    src_item: dict[str, Any] | None,
+    options: dict[str, Any],
+) -> None:
+    if not isinstance(src_item, dict):
+        return
+    if local_path.suffix.lower() not in VIDEO_EXTENSIONS and not _is_video_item(src_item):
+        return
+    if _is_clipped_video_transform(options):
+        return
+    is_replace_mode = bool((options or {}).get("replace"))
+    live_opts = _live_options(job, options)
+    is_transform = bool(
+        live_opts.get("upscale")
+        or live_opts.get("optimize_image")
+        or getattr(job, "converted_files", None)
+    )
+    if not is_transform or _is_clipped_video_transform(live_opts):
+        return
+    is_replace_mode = is_replace_mode or bool(live_opts.get("replace"))
+
+    src_prov, src_acct = _logical_item_scope(source, src_item)
+    relay = src_item.get("relay") if isinstance(src_item.get("relay"), dict) else {}
+    src_fid = str(
+        relay.get("sourcePath")
+        or relay.get("sourceId")
+        or src_item.get("real_file_id")
+        or src_item.get("path")
+        or src_item.get("id")
+        or ""
+    ).strip()
+    if src_fid.startswith("id:"):
+        src_fid = src_fid[3:].strip()
+    src_name = str(src_item.get("name") or PurePosixPath(src_fid.replace("\\", "/")).name or "").strip()
+    if not (src_fid or src_name):
+        return
+    src_parent = _extract_known_item_parent(src_item)
+    src_fs_id = str(src_item.get("fs_id") or "").strip()
+    try:
+        src_size = int(src_item.get("size") or src_item.get("bytes") or 0)
+    except Exception:
+        src_size = 0
+
+    dst_ref = _extract_uploaded_dst_ref(
+        eff_target,
+        target_ref,
+        upload_res,
+        local_path,
+        fallback_parent=src_parent,
+    )
+    if not dst_ref.get("file_id") and live_opts.get("replace") and src_prov == dst_ref.get("provider"):
+        dst_ref["file_id"] = src_fid
+
+    try:
+        from ..utils.video_meta_probe import probe_output_video_meta
+
+        new_video_meta = await asyncio.to_thread(probe_output_video_meta, local_path)
+    except Exception:
+        new_video_meta = {}
+
+    if not isinstance(new_video_meta, dict):
+        new_video_meta = {}
+    if not new_video_meta.get("fileSize") and dst_ref.get("size"):
+        new_video_meta["fileSize"] = int(dst_ref["size"])
+
+    mode = "replace" if is_replace_mode else "upload_new"
+    transform = "upscale" if live_opts.get("upscale") else ("convert" if getattr(job, "converted_files", None) else "downscale")
+    entry_id = f"{src_prov}:{src_acct}:{src_fid or src_name}->{dst_ref.get('file_id') or dst_ref.get('name')}:{mode}"
+    if any(isinstance(x, dict) and x.get("id") == entry_id for x in job.metadata_carryovers):
+        return
+
+    job.metadata_carryovers.append({
+        "id": entry_id,
+        "transform": transform,
+        "mode": mode,
+        "src": {
+            "provider": src_prov,
+            "account_id": src_acct,
+            "parent_id": src_parent,
+            "file_id": src_fid,
+            "fs_id": src_fs_id,
+            "name": src_name,
+            "size": src_size,
+        },
+        "dst": dst_ref,
+        "videoMeta": new_video_meta,
+    })
+    job.save_state()
+
+
 async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options: dict[str, Any], dst: Any, path: Path, rel: str, item: dict[str, Any], gate: _UploadGate | None = None) -> None:
     live_opts = _live_options(job, options)
     file_sz = path.stat().st_size if path.exists() else None
@@ -3477,12 +3679,24 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
         try:
             source_ref = _replacement_source_ref(item, path, rel) if options.get("replace") and hasattr(active_dst, "replace_file") else None
             if source_ref:
-                await active_dst.replace_file(eff_target.get("credentials") or {}, path, source_ref, job)
+                upload_res = await active_dst.replace_file(eff_target.get("credentials") or {}, path, source_ref, job)
             else:
-                await active_dst.upload_file(eff_target.get("credentials") or {}, path, target_ref, job)
+                upload_res = await active_dst.upload_file(eff_target.get("credentials") or {}, path, target_ref, job)
                 cur_checker = getattr(job, "_target_checker", None)
                 if isinstance(cur_checker, _TargetFileChecker):
                     cur_checker.record_uploaded(rel, options, size=file_sz)
+            orig_src_for_meta = (
+                per_file_ref
+                if isinstance(per_file_ref, dict)
+                else (
+                    eff_item
+                    if isinstance(eff_item, dict) and (_item_type(eff_item) != "folder")
+                    else ((job_source.get("items") or [None])[0] if len(job_source.get("items") or []) == 1 else None)
+                )
+            )
+            await _record_video_metadata_carryover(
+                job, job_source, eff_target, target_ref, upload_res, path, orig_src_for_meta, options
+            )
             job.files_uploaded += 1
             if not getattr(job, "_waiting_for_account", False):
                 job.error = None
@@ -3557,13 +3771,20 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
             attempt_gen = await wait_for_retry_gate(job)
             try:
                 active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
-                source = (job.payload.get("source") or {}).get("items") or []
+                job_source = job.payload.get("source") or {}
+                source = job_source.get("items") or []
                 source_ref = {**source[0], "name": path.name} if source and options.get("replace") and hasattr(active_dst, "replace_file") else None
-                result = await (active_dst.replace_file(target.get("credentials") or {}, path, source_ref, job) if source_ref else active_dst.upload_file(target.get("credentials") or {}, path, _upload_target(target.get("folder") or {}, path.name, options), job))
+                one_target_ref = _upload_target(target.get("folder") or {}, path.name, options)
+                result = await (active_dst.replace_file(target.get("credentials") or {}, path, source_ref, job) if source_ref else active_dst.upload_file(target.get("credentials") or {}, path, one_target_ref, job))
                 if not source_ref:
                     cur_checker = getattr(job, "_target_checker", None)
                     if isinstance(cur_checker, _TargetFileChecker):
                         cur_checker.record_uploaded(path.name, options, size=file_sz if path.exists() else None)
+                src_ref_item = getattr(job, "_source_refs", {}).get(str(path.resolve()))
+                orig_src_for_meta = src_ref_item or (source[0] if len(source) == 1 and isinstance(source[0], dict) else None)
+                await _record_video_metadata_carryover(
+                    job, job_source, target, one_target_ref, result, path, orig_src_for_meta, options
+                )
                 job.files_uploaded = 1
                 job.uploaded_files.add(path.name)
                 job.save_state()
@@ -3572,9 +3793,8 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
                 job.finish_file(path.name, phase="upload", size=file_sz)
                 job.finish_item(path.name, status="done", name=path.name)
                 if not options.get("extract"):
-                    src_ref_item = getattr(job, "_source_refs", {}).get(str(path.resolve()))
                     if src_ref_item and not src_ref_item.get("_parent_folder"):
-                        _finish_items(job, (job.payload or {}).get("source") or {}, [src_ref_item])
+                        _finish_items(job, job_source, [src_ref_item])
                 job.log(f"[1/1] Uploaded: {path.name}")
                 return result
             except _ItemSkippedFailure as exc:

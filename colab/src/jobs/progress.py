@@ -62,6 +62,7 @@ class JobState:
     _preview_approved_all: bool = field(default=False, compare=False, hash=False)
     optimized_files: list[dict[str, Any]] = field(default_factory=list)
     converted_files: list[dict[str, Any]] = field(default_factory=list)
+    metadata_carryovers: list[dict[str, Any]] = field(default_factory=list)
     completed_items: list[dict[str, Any]] = field(default_factory=list)
     failed_items: list[dict[str, Any]] = field(default_factory=list)
     failed_files: list[dict[str, Any]] = field(default_factory=list)
@@ -535,6 +536,7 @@ class JobState:
             "filesToUpload": self.files_to_upload,
             "optimizedFiles": list(self.optimized_files),
             "convertedFiles": list(self.converted_files),
+            "metadataCarryovers": list(self.metadata_carryovers),
             "completedItems": list(self.completed_items),
             "failedItems": list(self.failed_items),
             "failedFiles": list(self.failed_files[-50:]),
@@ -586,6 +588,7 @@ class JobState:
                 "files_skipped": self.files_skipped,
                 "files_failed": self.files_failed,
                 "converted_files": self.converted_files,
+                "metadata_carryovers": self.metadata_carryovers,
                 "completed_items": self.completed_items,
                 "failed_items": self.failed_items,
                 "item_timings": self.item_timings,
@@ -633,6 +636,7 @@ class JobState:
             job.downloaded_files = set(data.get("downloaded_files") or [])
             job.uploaded_files = set(data.get("uploaded_files") or [])
             job.converted_files = data.get("converted_files") or []
+            job.metadata_carryovers = data.get("metadata_carryovers") or []
             job.completed_items = data.get("completed_items") or []
             job.failed_items = data.get("failed_items") or []
             job.item_timings = data.get("item_timings") or {}
