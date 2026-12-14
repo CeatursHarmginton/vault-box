@@ -189,6 +189,10 @@ def _create_onnx_session(model_path: str) -> Any:
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.enable_mem_pattern = True
     opts.enable_cpu_mem_arena = True
+    try:
+        opts.add_session_config_entry("session.set_denormal_as_zero", "1")
+    except Exception:
+        pass
     return ort.InferenceSession(model_path, sess_options=opts, providers=providers)
 
 
@@ -321,7 +325,11 @@ def _analyze_clip_context_and_boost(
     txt_emb = clip["txt_emb"]
     tag_names: list[str] = clip["tag_names"]
 
-    embs = []
+    vis_in_meta = vis_sess.get_inputs()[0]
+    vis_batch_dim = vis_in_meta.shape[0] if getattr(vis_in_meta, "shape", None) else 1
+    supports_batch = not isinstance(vis_batch_dim, int) or vis_batch_dim <= 0
+
+    prep_tensors = []
     for rgb in rgb_frames[:3]:
         pil = Image.fromarray(rgb)
         w, h = pil.size
@@ -330,10 +338,23 @@ def _analyze_clip_context_and_boost(
         nw, nh = pil.size
         left, top = (nw - img_size) // 2, (nh - img_size) // 2
         pil = pil.crop((left, top, left + img_size, top + img_size))
-        arr = (np.asarray(pil, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, :, :, :]
-        emb = vis_sess.run(None, {vis_in: arr})[0]
-        emb = emb / np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
-        embs.append(emb[0])
+        prep_tensors.append((np.asarray(pil, dtype=np.float32) / 255.0).transpose(2, 0, 1))
+
+    embs = []
+    if supports_batch and len(prep_tensors) > 1:
+        try:
+            batch_arr = np.stack(prep_tensors, axis=0)
+            batch_emb = vis_sess.run(None, {vis_in: batch_arr})[0]
+            batch_emb = batch_emb / np.maximum(np.linalg.norm(batch_emb, axis=-1, keepdims=True), 1e-8)
+            embs = [batch_emb[i] for i in range(len(prep_tensors))]
+        except Exception:
+            embs = []
+
+    if not embs:
+        for t in prep_tensors:
+            emb = vis_sess.run(None, {vis_in: t[None, :, :, :]})[0]
+            emb = emb / np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8)
+            embs.append(emb[0])
 
     mean_emb = np.mean(np.stack(embs, axis=0), axis=0)
     mean_emb = mean_emb / np.maximum(np.linalg.norm(mean_emb), 1e-8)
@@ -1056,7 +1077,8 @@ def _merge_frames_to_segments(
 
         seg_cat = grp["category"]
         # Active MobileCLIP semantic calibration + context tagging (even catches occluded action or clothed false positives)
-        if use_clip and seg_cat != "static_outro" and (avg_score >= 1.5 or peak_score >= 3.2):
+        seg_dur_ms = end_ms - start_ms
+        if use_clip and seg_cat != "static_outro" and (avg_score >= 1.5 or peak_score >= 3.2) and (seg_dur_ms >= 3500 or peak_score >= 3.5):
             rep_rgbs = []
             mid_item = items[len(items) // 2]
             peak_item = items[peak_rel_idx]
@@ -1218,20 +1240,7 @@ def _target_storyboard_count(duration_ms: int) -> int:
 
 
 def _resize_letterbox_rgb(bgr: np.ndarray, target_w: int, target_h: int) -> Image.Image:
-    rgb = bgr[:, :, ::-1]
-    im = Image.fromarray(rgb.astype(np.uint8))
-    src_w, src_h = im.size
-    if src_w <= 0 or src_h <= 0:
-        return Image.new("RGB", (target_w, target_h), (11, 15, 25))
-    scale = min(target_w / src_w, target_h / src_h)
-    new_w = max(1, int(round(src_w * scale)))
-    new_h = max(1, int(round(src_h * scale)))
-    resized = im.resize((new_w, new_h), Image.Resampling.BILINEAR)
-    if new_w == target_w and new_h == target_h:
-        return resized
-    canvas = Image.new("RGB", (target_w, target_h), (11, 15, 25))
-    canvas.paste(resized, ((target_w - new_w) // 2, (target_h - new_h) // 2))
-    return canvas
+    return _letterbox_bgr_to_pil(bgr, target_w, target_h)
 
 
 def _encode_storyboard_sheet(
@@ -1252,7 +1261,7 @@ def _encode_storyboard_sheet(
     for i, (_t_ms, im) in enumerate(sb_samples):
         sheet.paste(im, ((i % cols) * frame_w, (i // cols) * frame_h))
     buf = io.BytesIO()
-    sheet.save(buf, format="WEBP", quality=62, method=4)
+    sheet.save(buf, format="WEBP", quality=62, method=1)
     masked_bytes = encode_vbsheet_bytes(buf.getvalue())
     b64_sb = base64.b64encode(masked_bytes).decode("ascii")
     dur_s = max(0.5, float(duration_ms or 0) / 1000.0)
@@ -1311,12 +1320,13 @@ def analyze_video_autotag_sync(
         last_infer_gray: np.ndarray | None = None
         last_infer_time_ms = -10_000
         last_detections: list[dict[str, Any]] | None = None
+        last_infer_explicit = False
         analyzed_frames = 0
         reused_frames = 0
 
         frame_records: list[dict[str, Any]] = []
         frame_aux: list[dict[str, Any]] = []
-        clip_step = max(1, int(round(sample_fps * 2)))
+        clip_step = max(2, int(round(sample_fps * 3)))
         sb_w, sb_h = _compute_storyboard_dims(meta["width"], meta["height"])
         sb_target = _target_storyboard_count(duration_ms)
         sb_interval_ms = (float(duration_ms) / float(max(1, sb_target))) if duration_ms > 0 else 0.0
@@ -1336,15 +1346,21 @@ def analyze_video_autotag_sync(
                     sb_stride *= 2
             brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
 
-            can_reuse = (
-                last_infer_gray is not None
-                and last_detections is not None
-                and (t_ms - last_infer_time_ms) <= max_reuse_ms
-            )
             use_cached_dets: list[dict[str, Any]] | None = None
-            if can_reuse:
+            if last_infer_gray is not None and last_detections is not None:
+                dt_infer = t_ms - last_infer_time_ms
                 delta_mean = float(np.mean(np.abs(small_gray.astype(np.int16) - last_infer_gray.astype(np.int16))))
-                if delta_mean < delta_thresh:
+                # Tier 1: static-scene delta reuse (existing)
+                if dt_infer <= max_reuse_ms and delta_mean < delta_thresh:
+                    use_cached_dets = last_detections
+                # Tier 2: calm-region adaptive cooldown on multi-minute videos (0.5fps in low-motion non-explicit scenes, 1.0fps immediately when active)
+                elif (
+                    expected_frames >= 20
+                    and not last_infer_explicit
+                    and motion_score < 0.30
+                    and delta_mean < 4.5
+                    and dt_infer < 2200
+                ):
                     use_cached_dets = last_detections
 
             if use_cached_dets is not None:
@@ -1355,6 +1371,11 @@ def analyze_video_autotag_sync(
                 last_infer_gray = small_gray
                 last_infer_time_ms = t_ms
                 last_detections = dets
+                last_infer_explicit = any(
+                    float(d.get("score") or 0.0) >= 0.30
+                    and (str(d.get("class") or "") in _EXPLICIT_HIGH_LABELS or str(d.get("class") or "") in _EXPLICIT_MID_LABELS)
+                    for d in dets
+                )
                 analyzed_frames += 1
 
             rec, prev_gray, aux = _compute_frame_visual_record(
@@ -1675,6 +1696,85 @@ def _select_diverse_keyframe_candidates(
     return picked
 
 
+def _letterbox_bgr_to_pil(bgr: np.ndarray, cell_w: int, cell_h: int) -> Image.Image:
+    try:
+        import cv2  # type: ignore
+
+        h, w = bgr.shape[:2]
+        scale = min(cell_w / max(1, w), cell_h / max(1, h))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nw != w or nh != h) else bgr
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        if nw == cell_w and nh == cell_h:
+            return Image.fromarray(rgb)
+        top = (cell_h - nh) // 2
+        bottom = cell_h - nh - top
+        left = (cell_w - nw) // 2
+        right = cell_w - nw - left
+        padded = cv2.copyMakeBorder(rgb, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(11, 15, 25))
+        return Image.fromarray(padded)
+    except Exception:
+        im = Image.fromarray(bgr[:, :, ::-1]).convert("RGB")
+        im.thumbnail((cell_w, cell_h), Image.Resampling.BILINEAR)
+        canvas = Image.new("RGB", (cell_w, cell_h), (11, 15, 25))
+        canvas.paste(im, ((cell_w - im.width) // 2, (cell_h - im.height) // 2))
+        return canvas
+
+
+def _extract_sheet_cells_fast(
+    video_path: str,
+    picked: list[dict[str, Any]],
+    cell_w: int,
+    cell_h: int,
+    ffmpeg_bin: str,
+) -> list[tuple[dict[str, Any], Image.Image]]:
+    cells_by_idx: dict[int, tuple[dict[str, Any], Image.Image]] = {}
+    try:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(video_path)
+        if cap.isOpened():
+            try:
+                for i, item in enumerate(picked):
+                    t_ms = max(0.0, float(item["timeMs"]))
+                    cap.set(cv2.CAP_PROP_POS_MSEC, t_ms)
+                    ok, frame = cap.read()
+                    if ok and frame is not None and frame.size > 0:
+                        cells_by_idx[i] = (item, _letterbox_bgr_to_pil(frame, cell_w, cell_h))
+            finally:
+                cap.release()
+    except Exception:
+        pass
+
+    # Fallback via single-frame ffmpeg only for timestamps OpenCV seek could not read
+    for i, item in enumerate(picked):
+        if i in cells_by_idx:
+            continue
+        t_sec = max(0.0, float(item["timeMs"]) / 1000.0)
+        cmd = [
+            ffmpeg_bin, "-v", "error", "-nostdin",
+            "-err_detect", "ignore_err",
+            "-ss", f"{t_sec:.3f}",
+            "-i", video_path,
+            "-frames:v", "1",
+            "-vf", f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:color=#0b0f19",
+            "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+        ]
+        try:
+            png_bytes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=12)
+            if not png_bytes:
+                continue
+            im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+            if im.size != (cell_w, cell_h):
+                im = im.resize((cell_w, cell_h), Image.Resampling.BILINEAR)
+            cells_by_idx[i] = (item, im)
+        except Exception:
+            continue
+
+    return [cells_by_idx[i] for i in range(len(picked)) if i in cells_by_idx]
+
+
 def _build_representative_sheet(
     *,
     video_path: str,
@@ -1708,28 +1808,7 @@ def _build_representative_sheet(
     cell_w -= cell_w % 2
     cell_h -= cell_h % 2
 
-    extracted_cells: list[tuple[dict[str, Any], Image.Image]] = []
-    for item in picked:
-        t_sec = max(0.0, float(item["timeMs"]) / 1000.0)
-        cmd = [
-            ffmpeg, "-v", "error", "-nostdin",
-            "-err_detect", "ignore_err",
-            "-ss", f"{t_sec:.3f}",
-            "-i", video_path,
-            "-frames:v", "1",
-            "-vf", f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:color=#0b0f19",
-            "-f", "image2pipe", "-vcodec", "png", "pipe:1",
-        ]
-        try:
-            png_bytes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=12)
-            if not png_bytes:
-                continue
-            im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-            if im.size != (cell_w, cell_h):
-                im = im.resize((cell_w, cell_h), Image.Resampling.BILINEAR)
-            extracted_cells.append((item, im))
-        except Exception:
-            continue
+    extracted_cells = _extract_sheet_cells_fast(video_path, picked, cell_w, cell_h, ffmpeg)
 
     if not extracted_cells:
         return None, ""
@@ -1754,7 +1833,7 @@ def _build_representative_sheet(
         })
 
     buf = io.BytesIO()
-    sheet.save(buf, format="WEBP", quality=88, method=4)
+    sheet.save(buf, format="WEBP", quality=85, method=1)
     masked_bytes = encode_vbsheet_bytes(buf.getvalue())
     b64_sheet = base64.b64encode(masked_bytes).decode("ascii")
     best_frame_idx = 0
