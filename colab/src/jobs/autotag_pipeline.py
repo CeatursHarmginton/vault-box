@@ -1082,6 +1082,45 @@ async def run_autotag_batch_job(
                     opt_entry["storage_location"] = "pool"
                     opt_entry["pool_record"] = pool_records[0]
                     opt_entry["pool_records"] = pool_records
+                if isinstance(tag_data, dict):
+                    kf_raw = tag_data.get("keyFrames") if isinstance(tag_data.get("keyFrames"), dict) else {}
+                    sb_raw = tag_data.get("storyboard") if isinstance(tag_data.get("storyboard"), dict) else {}
+                    opt_entry["autotag_index_summary"] = {
+                        "overallScore": tag_data.get("overallScore"),
+                        "userEditedScore": tag_data.get("userEditedScore"),
+                        "highlightCount": tag_data.get("highlightCount"),
+                        "minHighlightScore": tag_data.get("minHighlightScore"),
+                        "durationMs": tag_data.get("durationMs"),
+                        "analyzedAt": tag_data.get("analyzedAt"),
+                        "sourceFileId": tag_data.get("sourceFileId"),
+                        "sourceFileSize": tag_data.get("sourceFileSize"),
+                        "features": tag_data.get("features"),
+                        "summary": tag_data.get("summary"),
+                        "videoMeta": tag_data.get("videoMeta"),
+                        "visualSignature": tag_data.get("visualSignature"),
+                        "storyboard": {"count": int(sb_raw.get("count") or 0)} if sb_raw else {},
+                        "keyFrames": {
+                            "cols": kf_raw.get("cols"),
+                            "rows": kf_raw.get("rows"),
+                            "cellWidth": kf_raw.get("cellWidth"),
+                            "cellHeight": kf_raw.get("cellHeight"),
+                            "count": kf_raw.get("count"),
+                            "bestFrameIdx": kf_raw.get("bestFrameIdx"),
+                            "frames": [
+                                {
+                                    "idx": f.get("idx", f_i),
+                                    "col": f.get("col", 0),
+                                    "row": f.get("row", 0),
+                                    "timeMs": f.get("timeMs", 0),
+                                    "score": f.get("score", 0.0),
+                                }
+                                for f_i, f in enumerate(kf_raw.get("frames") or [])
+                                if isinstance(f, dict)
+                            ],
+                        }
+                        if kf_raw
+                        else {},
+                    }
                 job.optimized_files.append(opt_entry)
                 if not need_rating and isinstance(tag_data.get("features"), dict) and not tag_data["features"].get("rating"):
                     kf_dict = tag_data.get("keyFrames") if isinstance(tag_data.get("keyFrames"), dict) else {}
