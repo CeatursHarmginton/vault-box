@@ -69,6 +69,9 @@ class JobState:
     item_timings: dict[str, dict[str, Any]] = field(default_factory=dict)
     upscale_progress: dict[str, Any] = field(default_factory=dict)
     auth_refresh_request: dict[str, Any] | None = None
+    session_refresh_request: dict[str, Any] | None = None
+    session_refresh_event: threading.Event = field(default_factory=threading.Event, compare=False, hash=False)
+    shared_domain_cookies: dict[str, dict[str, Any]] = field(default_factory=dict, compare=False, hash=False)
     _last_item_end_time: float | None = field(default=None, compare=False, hash=False)
 
     def __post_init__(self) -> None:
@@ -79,6 +82,13 @@ class JobState:
             pre_opt = self.payload.get("pre_optimized_files")
             if isinstance(pre_opt, list) and pre_opt and not self.optimized_files:
                 self.optimized_files = [dict(x) for x in pre_opt if isinstance(x, dict)]
+            src_obj = self.payload.get("source")
+            if isinstance(src_obj, dict) and isinstance(src_obj.get("shared_domain_cookies"), dict) and not self.shared_domain_cookies:
+                self.shared_domain_cookies = {
+                    str(dk): dict(dv)
+                    for dk, dv in src_obj["shared_domain_cookies"].items()
+                    if isinstance(dv, dict)
+                }
 
     def set_upscale_progress(self, data: dict[str, Any] | None = None, *, merge: bool = True) -> None:
         if data is None:
@@ -546,6 +556,7 @@ class JobState:
             },
             "upscaleProgress": dict(self.upscale_progress) if isinstance(self.upscale_progress, dict) else {},
             "authRefreshRequest": dict(self.auth_refresh_request) if isinstance(self.auth_refresh_request, dict) else None,
+            "sessionRefreshRequest": dict(self.session_refresh_request) if isinstance(self.session_refresh_request, dict) else None,
             "confirmAction": self.confirm_action,
             # Source item list, so the app can rebuild the per-item queue view after a
             # restart or when it reconnects to a job it did not start itself.
@@ -565,7 +576,7 @@ class JobState:
             if isinstance(self.payload, dict):
                 for k, v in self.payload.items():
                     if k in ("source", "target") and isinstance(v, dict):
-                        safe_payload[k] = {sk: sv for sk, sv in v.items() if sk != "credentials"}
+                        safe_payload[k] = {sk: sv for sk, sv in v.items() if sk not in ("credentials", "shared_domain_cookies")}
                     else:
                         safe_payload[k] = v
 

@@ -279,6 +279,26 @@ async def _handle_colab_control_message(
                 sync_body = payload_obj if payload_obj else msg
                 apply_live_credentials_sync(job, sync_body)
                 return
+            if act_str == "refresh_session_cookie":
+                from .jobs.session_refresh import apply_session_cookie_refresh, record_session_refresh_error
+                sync_body = payload_obj if payload_obj else msg
+                try:
+                    apply_session_cookie_refresh(job, sync_body if isinstance(sync_body, dict) else {})
+                    is_task_active = job_id in manager.tasks and not manager.tasks[job_id].done()
+                    if str(job.status or "").lower() in {"failed", "error", "completed", "interrupted", "cancelled"} and not is_task_active:
+                        job = manager.resume(job_id)
+                        await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job, relay_state=relay_state)
+                        return
+                except ValueError as exc:
+                    record_session_refresh_error(job, str(exc))
+                if relay_state is not None:
+                    await relay_state.send_event({
+                        "type": "progress",
+                        "jobId": job.job_id,
+                        "job": job.view(),
+                        "environment": ENV_NAME,
+                    })
+                return
             if act_str == "retry_upload":
                 inc_target = (
                     msg.get("target")
@@ -292,6 +312,8 @@ async def _handle_colab_control_message(
             if act_str == "cancel":
                 job.preview_action = "cancel"
                 job.preview_event.set()
+                job.session_refresh_request = None
+                job.session_refresh_event.set()
             job.confirm_action = act_str
             job.confirm_event.set()
     elif typ == "ai_request":
@@ -456,6 +478,7 @@ class _JobProgressDelta:
         "targetAccountId",
         "upscaleProgress",
         "authRefreshRequest",
+        "sessionRefreshRequest",
     )
 
     def __init__(self) -> None:
@@ -574,6 +597,8 @@ async def _monitor(
             initial_view.get("step"),
             initial_view.get("confirmAction"),
             bool(initial_view.get("error")),
+            (initial_view.get("sessionRefreshRequest") or {}).get("nonce") if isinstance(initial_view.get("sessionRefreshRequest"), dict) else None,
+            (initial_view.get("sessionRefreshRequest") or {}).get("errorAt") if isinstance(initial_view.get("sessionRefreshRequest"), dict) else None,
         )
         if initial_view is not None
         else None
@@ -599,11 +624,14 @@ async def _monitor(
                 else:
                     await ws.send(json.dumps(done_ev))
                 return
+            sess_req = getattr(job, "session_refresh_request", None)
             lifecycle = (
                 getattr(job, "status", None),
                 getattr(job, "step", None),
                 getattr(job, "confirm_action", None),
                 bool(getattr(job, "error", None)),
+                sess_req.get("nonce") if isinstance(sess_req, dict) else None,
+                sess_req.get("errorAt") if isinstance(sess_req, dict) else None,
             )
             now = time.monotonic()
             min_interval = relay_state.current_send_interval() if relay_state is not None else PROGRESS_MIN_SEND_INTERVAL

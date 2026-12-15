@@ -1268,6 +1268,8 @@ async def _run_resumable_backup_pipeline_core(
                     job.log(f"[Backup-Resume] Đã tự động giải quyết URL luồng mới, cookie và IP mới thành công!")
                     return True
             except Exception as resolve_exc:
+                if resolve_exc.__class__.__name__ == "JobCancelled":
+                    raise
                 job.log(f"[Backup-Resume] Lưu ý tự động giải quyết URL qua LinksProvider: {resolve_exc}")
             return False
 

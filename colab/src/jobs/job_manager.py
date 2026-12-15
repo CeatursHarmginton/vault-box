@@ -105,8 +105,15 @@ class JobManager:
         job.confirm_event.clear()
         job.preview_action = None
         job.preview_event.clear()
+        job.session_refresh_request = None
+        job.session_refresh_event.clear()
         job.failed_items = []
         job.files_failed = 0
+        if isinstance(job.item_timings, dict):
+            for tk in list(job.item_timings.keys()):
+                tv = job.item_timings.get(tk)
+                if isinstance(tv, dict) and tv.get("status") in ("failed", "skipped"):
+                    job.item_timings.pop(tk, None)
         job.updated_at = time.time()
         job.log(f"[Resume] Transfer resumed by user. Continuing transfer...")
         job.save_state()
@@ -139,7 +146,9 @@ class JobManager:
         job.status = "cancelled"
         job.step = "cancelled"
         job.save_state()
-        # Wake up any thread waiting on confirmation or preview approval so it can check the cancel flag
+        # Wake up any thread waiting on confirmation, preview approval, or session cookie refresh
+        job.session_refresh_request = None
+        job.session_refresh_event.set()
         job.confirm_event.set()
         job.preview_event.set()
         return True

@@ -341,6 +341,20 @@ async def transfer_confirm(job_id: str, payload: dict[str, Any]) -> dict[str, An
         sync_body = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
         synced = apply_live_credentials_sync(job, sync_body)
         return {"ok": True, "jobId": job_id, "action": action, "synced": synced}
+    if action == "refresh_session_cookie":
+        from .jobs.session_refresh import apply_session_cookie_refresh, record_session_refresh_error
+        sync_body = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
+        try:
+            refreshed = apply_session_cookie_refresh(job, sync_body if isinstance(sync_body, dict) else {})
+        except ValueError as exc:
+            record_session_refresh_error(job, str(exc))
+            raise HTTPException(status_code=400, detail={"code": "INVALID_SESSION_COOKIE", "message": str(exc)})
+        resumed = False
+        is_task_active = job_id in manager.tasks and not manager.tasks[job_id].done()
+        if str(job.status or "").lower() in {"failed", "error", "completed", "interrupted", "cancelled"} and not is_task_active:
+            job = manager.resume(job_id)
+            resumed = True
+        return {"ok": True, "jobId": job_id, "action": action, "refreshed": refreshed, "resumed": resumed, "job": job.view()}
     if action in PREVIEW_CONFIRM_ACTIONS:
         inc_opts = payload.get("options") if isinstance(payload.get("options"), dict) else None
         if isinstance(inc_opts, dict) and inc_opts:
@@ -359,6 +373,8 @@ async def transfer_confirm(job_id: str, payload: dict[str, Any]) -> dict[str, An
     if action == "cancel":
         job.preview_action = "cancel"
         job.preview_event.set()
+        job.session_refresh_request = None
+        job.session_refresh_event.set()
     job.confirm_action = action
     job.confirm_event.set()
     return {"ok": True, "jobId": job_id, "action": action}

@@ -788,8 +788,19 @@ async def run_transfer(job: JobState) -> None:
                         job.log(f"[Folder] Đã nhận diện liên kết thư mục: '{new_name or item_url[:60]}'")
         if meta_changed:
             job.save_state()
-        has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in items)
-        has_mixed_source_scope = len({_item_scope(source, item) for item in items}) > 1
+        from .session_refresh import pop_failed_items_for_refreshed_domains
+        pending_items = list(items)
+        if job.completed_items and items:
+            pending_items = [it for it in items if not _is_item_already_completed(job, source, it)]
+            skipped_done = len(items) - len(pending_items)
+            if skipped_done > 0:
+                job.log(f"[Resume] Giữ nguyên {skipped_done} mục đã hoàn tất trước đó; tiếp tục xử lý {len(pending_items)} mục còn lại.")
+            if not pending_items:
+                job.log("[Resume] Tất cả các mục đều đã hoàn tất trước đó.")
+                job.set(status="completed", step="completed")
+                return
+        has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in pending_items)
+        has_mixed_source_scope = len({_item_scope(source, item) for item in pending_items}) > 1
         if str(options.get("optimize_mode") or "").strip().lower() == "autotag" or bool(options.get("autotag")):
             from .autotag_pipeline import run_autotag_batch_job
             await run_autotag_batch_job(job, dirs, source, target, options, src, dst)
@@ -822,7 +833,7 @@ async def run_transfer(job: JobState) -> None:
                 )
             job.set(status="completed", step="completed")
             return
-        if options.get("optimize_image") and (len(items) > 1 or options.get("upscale")):
+        if options.get("optimize_image") and (len(pending_items) > 1 or options.get("upscale")):
             await _run_optimized_batches(job, dirs, source, target, options, src, dst)
             job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
             _log_skip_summary(job)
@@ -831,424 +842,422 @@ async def run_transfer(job: JobState) -> None:
             job.set(status="completed", step="completed")
             return
 
-        # Count individual files in the source list beforehand to prevent incorrect [index/index] counts
-        file_items = [item for item in (source.get("items") or []) if not (item.get("type") == "folder" or item.get("is_folder"))]
-        if is_file_filter_enabled(options) and file_items:
-            file_items = _filter_file_items_for_download(job, source, file_items, options, mark_completed=True)
-            if not file_items and not has_folder_batch:
-                job.log(f"[File-Filter] All {job.files_skipped} source file(s) skipped by download filter. Completed!")
-                _mark_remaining_items_completed(job, source)
-                _log_skip_summary(job)
-                job.set(status="completed", step="completed")
-                return
-        if options.get("optimize_image"):
-            live_opts = _live_options(job, options)
-            is_upscale_mode = bool(live_opts.get("upscale"))
-            force_reopt = bool(live_opts.get("force_reoptimize"))
-            auto_convert_on = is_auto_convert_enabled(live_opts)
-            has_explicit_ff = isinstance(live_opts.get("file_filter") or live_opts.get("fileFilter"), dict)
-            filtered_file_items: list[dict[str, Any]] = []
-            for item in file_items:
-                item_label = item.get("name") or item.get("id") or "file"
-                if _is_video_item(item):
-                    already_upscaled = is_upscaled_filename(_item_name(item))
-                    if is_upscale_mode:
-                        if already_upscaled and not force_reopt:
-                            job.files_skipped += 1
-                            _record_optimized_skip(job, item, "Skipped (Already upscaled)")
-                            job.log(f"[SKIP] Video already has -upscaled suffix: {item_label}")
-                            continue
-                    else:
-                        if already_upscaled:
-                            job.files_skipped += 1
-                            _record_optimized_skip(job, item, "Skipped (Upscaled video)")
-                            job.log(f"[SKIP] Upscaled video ignored in downscale mode: {item_label}")
-                            continue
-                        if not has_explicit_ff and not (auto_convert_on and resolve_conversion_decision(item, live_opts)[1]):
-                            job.files_skipped += 1
-                            _record_optimized_skip(job, item, "Skipped")
-                            job.log(f"[SKIP] Video ignored by image optimizer: {item_label}")
-                            continue
-                if not has_explicit_ff and not live_opts.get("extract") and _is_archive_item(item):
-                    job.files_skipped += 1
-                    _record_optimized_skip(job, item, "Skipped")
-                    job.log(f"[SKIP] Archive ignored by image optimizer: {item_label}")
-                    continue
-                filtered_file_items.append(item)
-            file_items = filtered_file_items
-        job.files_to_download = len(file_items)
-
-        strategy = str(options.get("transfer_strategy") or options.get("transferStrategy") or "").lower()
-        has_backup_folder = any(
-            str(it.get("name") or it.get("path") or it.get("id") or "").endswith("__backup_resume")
-            for it in items
-        )
-        if options.get("resume_from_backup") or has_backup_folder:
-            strategy = "backup_resume"
-
-        if strategy:
-            job.log(f"Transfer strategy: {strategy}")
-
-        if not options.get("optimize_image"):
-            if strategy in ("backup_resume", "backup", "resume"):
-                await _run_backup_resume_batches(job, dirs, source, target, options, src, dst, items)
-                job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
-                _log_skip_summary(job)
-                if job.failed_items and not job.completed_items:
-                    raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries", {"failedItems": job.failed_items[:5]})
-                job.set(status="completed", step="completed")
-                return
-
-            if strategy in ("file_by_file", "file", "streaming", "pipeline"):
-                await _run_file_pipeline_batches(job, dirs, source, target, options, src, dst, items)
-                job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
-                _log_skip_summary(job)
-                if job.failed_items and not job.completed_items:
-                    raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries", {"failedItems": job.failed_items[:5]})
-                job.set(status="completed", step="completed")
-                return
-
-            if strategy in ("smart_folder", "folder"):
-                await _run_smart_folder_batches(job, dirs, source, target, options, src, dst, items)
-                job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
-                _log_skip_summary(job)
-                if job.failed_items and not job.completed_items:
-                    raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries", {"failedItems": job.failed_items[:5]})
-                job.set(status="completed", step="completed")
-                return
-
-        if not options.get("optimize_image") and not has_folder_batch and len(file_items) > 1 and _needs_download_batches(file_items, dirs["input"], options):
-            await _run_plain_file_batches(job, dirs, source, target, options, src, dst, file_items)
-            job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
-            _log_skip_summary(job)
-            if job.failed_items and not job.completed_items:
-                raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries", {"failedItems": job.failed_items[:5]})
-            job.set(status="completed", step="completed")
-            return
-
-        downloaded: list[Path] = []
-        has_folder_source = False
-        is_links_provider = (
-            str(source.get("provider") or "").lower() == "links"
-            or any(str(i.get("provider") or (i.get("meta") or {}).get("provider") or source.get("provider") or "").lower() == "links" for i in file_items)
-        )
-        default_concurrency = 1 if is_links_provider else FOLDER_DOWNLOAD_CONCURRENCY
-        concurrency = _live_dl_concurrency(job, default_concurrency, options)
-        sem = _DynamicSemaphore(lambda: _live_dl_concurrency(job, default_concurrency, options), job=job)
-
-        async def download_one(item: dict[str, Any]) -> list[Path]:
-            async with sem:
-                job.check_cancelled()
+        async def _execute_transfer_round(round_items: list[dict[str, Any]]) -> bool:
+            """Run one transfer round over round_items. Return True if the round already finalized early."""
+            nonlocal has_folder_batch
+            has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in round_items)
+            file_items = [item for item in round_items if not (item.get("type") == "folder" or item.get("is_folder"))]
+            if is_file_filter_enabled(options) and file_items:
+                file_items = _filter_file_items_for_download(job, source, file_items, options, mark_completed=True)
+                if not file_items and not has_folder_batch:
+                    job.log(f"[File-Filter] All {job.files_skipped} source file(s) skipped by download filter. Completed!")
+                    _mark_remaining_items_completed(job, source)
+                    _log_skip_summary(job)
+                    return True
+            if options.get("optimize_image"):
                 live_opts = _live_options(job, options)
-                item_name = _item_name(item)
-                item_size = _item_size(item)
-                item_k = _queue_item_key(source, item)
-
-                if not should_download_file_item(item, live_opts):
-                    job.files_skipped += 1
-                    job.log(f"[File-Filter] Skipped file excluded by filter: {item_name}")
-                    _finish_items(job, source, [item])
-                    return []
-
-                if _is_auto_skip_enabled(live_opts):
-                    checker = _get_target_checker(job, dst, target, live_opts)
-                    if await checker.item_exists(item, live_opts):
+                is_upscale_mode = bool(live_opts.get("upscale"))
+                force_reopt = bool(live_opts.get("force_reoptimize"))
+                auto_convert_on = is_auto_convert_enabled(live_opts)
+                has_explicit_ff = isinstance(live_opts.get("file_filter") or live_opts.get("fileFilter"), dict)
+                filtered_file_items: list[dict[str, Any]] = []
+                for item in file_items:
+                    item_label = item.get("name") or item.get("id") or "file"
+                    if _is_video_item(item):
+                        already_upscaled = is_upscaled_filename(_item_name(item))
+                        if is_upscale_mode:
+                            if already_upscaled and not force_reopt:
+                                job.files_skipped += 1
+                                _record_optimized_skip(job, item, "Skipped (Already upscaled)")
+                                job.log(f"[SKIP] Video already has -upscaled suffix: {item_label}")
+                                continue
+                        else:
+                            if already_upscaled:
+                                job.files_skipped += 1
+                                _record_optimized_skip(job, item, "Skipped (Upscaled video)")
+                                job.log(f"[SKIP] Upscaled video ignored in downscale mode: {item_label}")
+                                continue
+                            if not has_explicit_ff and not (auto_convert_on and resolve_conversion_decision(item, live_opts)[1]):
+                                job.files_skipped += 1
+                                _record_optimized_skip(job, item, "Skipped")
+                                job.log(f"[SKIP] Video ignored by image optimizer: {item_label}")
+                                continue
+                    if not has_explicit_ff and not live_opts.get("extract") and _is_archive_item(item):
                         job.files_skipped += 1
-                        job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua tải: {item_name}")
+                        _record_optimized_skip(job, item, "Skipped")
+                        job.log(f"[SKIP] Archive ignored by image optimizer: {item_label}")
+                        continue
+                    filtered_file_items.append(item)
+                file_items = filtered_file_items
+            job.files_to_download = max(job.files_to_download, len(file_items))
+
+            strategy = str(options.get("transfer_strategy") or options.get("transferStrategy") or "").lower()
+            has_backup_folder = any(
+                str(it.get("name") or it.get("path") or it.get("id") or "").endswith("__backup_resume")
+                for it in round_items
+            )
+            if options.get("resume_from_backup") or has_backup_folder:
+                strategy = "backup_resume"
+
+            if strategy:
+                job.log(f"Transfer strategy: {strategy}")
+
+            if not options.get("optimize_image"):
+                if strategy in ("backup_resume", "backup", "resume"):
+                    await _run_backup_resume_batches(job, dirs, source, target, options, src, dst, round_items)
+                    return False
+
+                if strategy in ("file_by_file", "file", "streaming", "pipeline"):
+                    await _run_file_pipeline_batches(job, dirs, source, target, options, src, dst, round_items)
+                    return False
+
+                if strategy in ("smart_folder", "folder"):
+                    await _run_smart_folder_batches(job, dirs, source, target, options, src, dst, round_items)
+                    return False
+
+            if not options.get("optimize_image") and not has_folder_batch and len(file_items) > 1 and _needs_download_batches(file_items, dirs["input"], options):
+                await _run_plain_file_batches(job, dirs, source, target, options, src, dst, file_items)
+                return False
+
+            downloaded: list[Path] = []
+            has_folder_source = False
+            is_links_provider = (
+                str(source.get("provider") or "").lower() == "links"
+                or any(str(i.get("provider") or (i.get("meta") or {}).get("provider") or source.get("provider") or "").lower() == "links" for i in file_items)
+            )
+            default_concurrency = 1 if is_links_provider else FOLDER_DOWNLOAD_CONCURRENCY
+            concurrency = _live_dl_concurrency(job, default_concurrency, options)
+            sem = _DynamicSemaphore(lambda: _live_dl_concurrency(job, default_concurrency, options), job=job)
+
+            async def download_one(item: dict[str, Any]) -> list[Path]:
+                async with sem:
+                    job.check_cancelled()
+                    live_opts = _live_options(job, options)
+                    item_name = _item_name(item)
+                    item_size = _item_size(item)
+                    item_k = _queue_item_key(source, item)
+
+                    if not should_download_file_item(item, live_opts):
+                        job.files_skipped += 1
+                        job.log(f"[File-Filter] Skipped file excluded by filter: {item_name}")
                         _finish_items(job, source, [item])
                         return []
 
-                rel_parts = _item_rel_dir_parts(item, live_opts)
-                dl_dir = dirs["input"].joinpath(*rel_parts) if rel_parts else dirs["input"]
-                dl_dir.mkdir(parents=True, exist_ok=True)
+                    if _is_auto_skip_enabled(live_opts):
+                        checker = _get_target_checker(job, dst, target, live_opts)
+                        if await checker.item_exists(item, live_opts):
+                            job.files_skipped += 1
+                            job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua tải: {item_name}")
+                            _finish_items(job, source, [item])
+                            return []
 
-                if item_name:
-                    safe_cand = safe_name(item_name)
-                    cand_paths = [dl_dir / safe_cand]
-                    if not safe_cand.lower().endswith((".mp4", ".mkv", ".webm", ".ts")):
-                        cand_paths.append(dl_dir / f"{safe_cand}.mp4")
-                    for existing in cand_paths:
-                        if existing.is_file() and existing.stat().st_size > 0:
-                            prev_ref = (getattr(job, "_source_refs", None) or {}).get(str(existing.resolve()))
-                            if prev_ref and _queue_item_key(source, prev_ref) != item_k:
-                                continue
-                            part_files = list(dl_dir.glob(f"{existing.name}*.part*")) + list(dl_dir.glob(f".tmp_ytdlp_*{existing.stem[:8]}*"))
-                            if not part_files:
-                                job.log(f"[Cache-Hit] File already downloaded in workspace: {existing.name} ({existing.stat().st_size} bytes). Skipping re-download.")
-                                job.start_file(item_name, phase="download", size=existing.stat().st_size, key=item_k)
-                                job.finish_file(item_name, phase="download", size=existing.stat().st_size, key=item_k)
-                                if item_k != item_name:
-                                    job.file_sizes[item_k] = existing.stat().st_size
-                                job.files_downloaded += 1
-                                _remember_source_ref(job, existing, item)
-                                return [existing]
+                    rel_parts = _item_rel_dir_parts(item, live_opts)
+                    dl_dir = dirs["input"].joinpath(*rel_parts) if rel_parts else dirs["input"]
+                    dl_dir.mkdir(parents=True, exist_ok=True)
 
-                job.start_file(item_name, phase="download", size=item_size, key=item_k)
-                job.start_item(item_k, name=item_name)
-                item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider") or "").lower()
-                item_src = PROVIDERS.get(item_prov, src)
-                item_creds = item.get("credentials") or source.get("credentials") or {}
-                try:
-                    path = await download_with_retry(
-                        lambda: item_src.download_file(item_creds, item, dl_dir, job),
-                        progress=job, label=item_name,
-                    )
-                    actual_size = path.stat().st_size if (path and path.exists()) else item_size
-                    job.finish_file(item_name, phase="download", size=actual_size, key=item_k)
-                    if item_k != item_name:
-                        job.file_sizes[item_k] = actual_size
-                    job.files_downloaded += 1
-                    job.downloaded_files.add(item_name)
-                    job.save_state()
-                    job.log(f"[{job.files_downloaded}/{job.files_to_download or len(file_items)}] Downloaded: {item_name}")
-                    _remember_source_ref(job, path, item)
-                    return [path]
-                except ProviderFailure as exc:
-                    job.finish_file(item_name, phase="download", key=item_k)
-                    if not is_skippable_download_failure(exc):
+                    if item_name:
+                        safe_cand = safe_name(item_name)
+                        cand_paths = [dl_dir / safe_cand]
+                        if not safe_cand.lower().endswith((".mp4", ".mkv", ".webm", ".ts")):
+                            cand_paths.append(dl_dir / f"{safe_cand}.mp4")
+                        for existing in cand_paths:
+                            if existing.is_file() and existing.stat().st_size > 0:
+                                prev_ref = (getattr(job, "_source_refs", None) or {}).get(str(existing.resolve()))
+                                if prev_ref and _queue_item_key(source, prev_ref) != item_k:
+                                    continue
+                                part_files = list(dl_dir.glob(f"{existing.name}*.part*")) + list(dl_dir.glob(f".tmp_ytdlp_*{existing.stem[:8]}*"))
+                                if not part_files:
+                                    job.log(f"[Cache-Hit] File already downloaded in workspace: {existing.name} ({existing.stat().st_size} bytes). Skipping re-download.")
+                                    job.start_file(item_name, phase="download", size=existing.stat().st_size, key=item_k)
+                                    job.finish_file(item_name, phase="download", size=existing.stat().st_size, key=item_k)
+                                    if item_k != item_name:
+                                        job.file_sizes[item_k] = existing.stat().st_size
+                                    job.files_downloaded += 1
+                                    _remember_source_ref(job, existing, item)
+                                    return [existing]
+
+                    job.start_file(item_name, phase="download", size=item_size, key=item_k)
+                    job.start_item(item_k, name=item_name)
+                    item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider") or "").lower()
+                    item_src = PROVIDERS.get(item_prov, src)
+                    item_creds = item.get("credentials") or source.get("credentials") or {}
+                    try:
+                        path = await download_with_retry(
+                            lambda: item_src.download_file(item_creds, item, dl_dir, job),
+                            progress=job, label=item_name,
+                        )
+                        actual_size = path.stat().st_size if (path and path.exists()) else item_size
+                        job.finish_file(item_name, phase="download", size=actual_size, key=item_k)
+                        if item_k != item_name:
+                            job.file_sizes[item_k] = actual_size
+                        job.files_downloaded += 1
+                        job.downloaded_files.add(item_name)
+                        job.save_state()
+                        job.log(f"[{job.files_downloaded}/{job.files_to_download or len(file_items)}] Downloaded: {item_name}")
+                        _remember_source_ref(job, path, item)
+                        return [path]
+                    except ProviderFailure as exc:
+                        job.finish_file(item_name, phase="download", key=item_k)
+                        if not is_skippable_download_failure(exc):
+                            raise
+                        _mark_item_skipped(job, source, item, exc.message)
+                        return []
+                    except Exception:
+                        job.finish_file(item_name, phase="download", key=item_k)
                         raise
-                    _mark_item_skipped(job, source, item, exc.message)
-                    return []
-                except Exception:
-                    job.finish_file(item_name, phase="download", key=item_k)
-                    raise
 
-        for item in source.get("items") or []:
-            job.check_cancelled()
-            item_type = item.get("type") or ("folder" if item.get("is_folder") else "file")
-            if item_type == "folder":
-                has_folder_source = True
-                raw_name = str(item.get("name") or item.get("path") or item.get("id") or "folder").replace("\\", "/")
-                pfx_parts = [
-                    safe_name(p, is_dir=True)
-                    for p in str(item.get("_parent_prefix") or "").replace("\\", "/").strip("/").split("/")
-                    if p and p not in (".", "..")
-                ] if options.get("preserveFolderStructure") is not False else []
-                folder_dir = dirs["input"].joinpath(*pfx_parts, safe_name(PurePosixPath(raw_name).name or raw_name))
-                folder_dir.mkdir(parents=True, exist_ok=True)
-                failed_before = job.files_failed
-                item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider") or "").lower()
-                item_src = PROVIDERS.get(item_prov, src)
-                item_creds = item.get("credentials") or source.get("credentials") or {}
-                try:
-                    downloaded.extend(await item_src.download_folder(item_creds, item, folder_dir, job))
-                except ProviderFailure as exc:
-                    if not is_skippable_download_failure(exc):
-                        raise
-                    _mark_item_skipped(job, source, item, exc.message)
-                    continue
-                if job.files_failed > failed_before:
-                    _mark_item_skipped(job, source, item, f"{job.files_failed - failed_before} file(s) unavailable after retries")
-            else:
-                continue
-        if file_items and _is_auto_skip_enabled(options):
-            checker = _get_target_checker(job, dst, target, options)
-            missing_file_items: list[dict[str, Any]] = []
-            for it in file_items:
-                if await checker.item_exists(it, options):
-                    it_name = _item_name(it)
-                    job.files_skipped += 1
-                    job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua tải: {it_name}")
-                    _finish_items(job, source, [it])
+            for item in round_items:
+                job.check_cancelled()
+                item_type = item.get("type") or ("folder" if item.get("is_folder") else "file")
+                if item_type == "folder":
+                    has_folder_source = True
+                    raw_name = str(item.get("name") or item.get("path") or item.get("id") or "folder").replace("\\", "/")
+                    pfx_parts = [
+                        safe_name(p, is_dir=True)
+                        for p in str(item.get("_parent_prefix") or "").replace("\\", "/").strip("/").split("/")
+                        if p and p not in (".", "..")
+                    ] if options.get("preserveFolderStructure") is not False else []
+                    folder_dir = dirs["input"].joinpath(*pfx_parts, safe_name(PurePosixPath(raw_name).name or raw_name))
+                    folder_dir.mkdir(parents=True, exist_ok=True)
+                    failed_before = job.files_failed
+                    item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or source.get("provider") or "").lower()
+                    item_src = PROVIDERS.get(item_prov, src)
+                    item_creds = item.get("credentials") or source.get("credentials") or {}
+                    try:
+                        downloaded.extend(await item_src.download_folder(item_creds, item, folder_dir, job))
+                    except ProviderFailure as exc:
+                        if not is_skippable_download_failure(exc):
+                            raise
+                        _mark_item_skipped(job, source, item, exc.message)
+                        continue
+                    if job.files_failed > failed_before:
+                        _mark_item_skipped(job, source, item, f"{job.files_failed - failed_before} file(s) unavailable after retries")
                 else:
-                    missing_file_items.append(it)
-            file_items = missing_file_items
-            job.files_to_download = len(file_items)
-        if file_items:
-            from ..providers.pikpak import register_pikpak_relay_candidates
-            register_pikpak_relay_candidates(job, file_items)
-            effective_concurrency = max(1, min(concurrency, len(file_items)))
-            job.log(f"Downloading {len(file_items)} file(s), up to {effective_concurrency} in parallel")
-            if str(source.get("provider") or "").lower() == "links":
-                for batch in await asyncio.gather(*(download_one(item) for item in file_items)):
-                    downloaded.extend(batch)
-                downloaded = [
-                    p for p in sorted(dirs["input"].rglob("*")) 
-                    if p.is_file() 
-                    and not p.name.endswith((".aria2", ".ytdl", ".part", ".tmp"))
-                    and not (p.name.lower() in ("cookies.txt", "cookie.txt", "cookies.json") or p.name.lower().startswith("cookie"))
-                    and ".part-Frag" not in p.name
-                    and not p.name.startswith(".tmp")
-                    and not p.name.startswith(".")
-                    and p.stat().st_size > 0
-                ]
-            else:
-                for batch in await asyncio.gather(*(download_one(item) for item in file_items)):
-                    downloaded.extend(batch)
-        if not downloaded and options.get("optimize_image") and job.files_skipped:
-            job.log("No image files found for optimization.")
-            _mark_remaining_items_completed(job, source)
-            _log_skip_summary(job)
-            job.set(status="completed", step="completed")
-            return
-        if not downloaded and _is_auto_skip_enabled(options) and job.files_skipped and not job.failed_items:
-            job.log(f"[Auto-Skip] Toàn bộ {job.files_skipped} file đã tồn tại ở đích. Hoàn tất!")
-            _mark_remaining_items_completed(job, source)
-            _log_skip_summary(job)
-            job.set(status="completed", step="completed")
-            return
-        if not downloaded and is_file_filter_enabled(options) and job.files_skipped and not job.failed_items:
-            job.log(f"[File-Filter] Không có file nào cần tải (đã lọc bỏ {job.files_skipped} file). Hoàn tất!")
-            _mark_remaining_items_completed(job, source)
-            _log_skip_summary(job)
-            job.set(status="completed", step="completed")
-            return
-        if not downloaded:
-            if job.failed_items:
-                raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries; nothing downloaded", {"failedItems": job.failed_items[:5]})
-            raise ProviderFailure("SOURCE_FILE_NOT_FOUND", "No source files downloaded")
-        stray = [p for p in downloaded if not p.is_relative_to(dirs["input"])]
-        if stray:
-            raise ProviderFailure("DOWNLOAD_FAILED", "Downloaded files landed outside the job directory", {"paths": [str(p) for p in stray[:5]]})
-        missing = [p for p in downloaded if not p.is_file()]
-        if missing:
-            raise ProviderFailure("DOWNLOAD_FAILED", "Downloaded files missing on disk", {"paths": [str(p) for p in missing[:5]]})
-        job.log(f"Downloaded files: {len(downloaded)}")
-
-        out_root = dirs["input"]
-        outputs = downloaded
-        if options.get("extract"):
-            job.log("Extract enabled: scanning downloaded files for archives...")
-            # Extract into its own subdir: the optimizer writes to a sibling ("optimized"), and
-            # having its output nested inside its input would make it re-scan its own results.
-            extract_root = dirs["output"] / "extracted"
-            extract_root.mkdir(parents=True, exist_ok=True)
-            outputs = await extract_archives(dirs["input"], extract_root, job, _archive_passwords(options), bool(options.get("deleteArchiveAfterExtract")))
-            out_root = extract_root
-            job.log(f"Extract stage output files: {len(outputs)}")
-
-        if is_file_filter_enabled(options) and out_root.exists():
-            ff_cfg = parse_file_filter(options)
-            if not (options.get("extract") and ff_cfg.categories == ["archive"] and not ff_cfg.formats):
-                for p in list(out_root.rglob("*")):
-                    if p.is_file() and not should_download_file_item(p.name, options):
-                        p.unlink(missing_ok=True)
-                outputs = [p for p in out_root.rglob("*") if p.is_file()]
-
-        if is_auto_convert_enabled(_live_options(job, options)):
-            out_root, outputs = await _run_auto_convert_stage(
-                job, out_root, dirs["output"], outputs, options, source, fallback_items=items,
-            )
-            if not outputs:
-                if job.failed_items:
-                    raise ProviderFailure("CONVERT_FAILED", f"All {len(job.failed_items)} item(s) failed conversion/validation", {"failedItems": job.failed_items[:5]})
-                raise ProviderFailure("CONVERT_FAILED", "No valid files produced after conversion")
-
-        if options.get("optimize_image"):
-            job.set(step="optimizing")
-            job.log("Starting AI upscale..." if options.get("upscale") else "Starting image optimization...")
-            from ..utils.image_optimizer import optimize_directory
-            opt_input = out_root
-            opt_dest = dirs["output"] / "optimized"
-            opt_dest.mkdir(parents=True, exist_ok=True)
-            job.optimized_files = await asyncio.to_thread(
-                optimize_directory, opt_input, opt_dest, options, job,
-                cancel_check=job.check_cancelled,
-            )
-            out_root = opt_dest
-            outputs = [p for p in out_root.rglob("*") if p.is_file()]
-            skipped_in_opt = sum(
-                1
-                for f in (job.optimized_files or [])
-                if str(f.get("status") or "").lower().startswith("skip")
-                and not (out_root / str(f.get("name") or "")).is_file()
-            )
-            if skipped_in_opt:
-                job.files_skipped += skipped_in_opt
-            if not outputs:
-                job.log("All candidate files already meet optimization/upscale criteria; skipping upload.")
+                    continue
+            if file_items and _is_auto_skip_enabled(options):
+                checker = _get_target_checker(job, dst, target, options)
+                missing_file_items: list[dict[str, Any]] = []
+                for it in file_items:
+                    if await checker.item_exists(it, options):
+                        it_name = _item_name(it)
+                        job.files_skipped += 1
+                        job.log(f"[Auto-Skip] File đã tồn tại ở đích, bỏ qua tải: {it_name}")
+                        _finish_items(job, source, [it])
+                    else:
+                        missing_file_items.append(it)
+                file_items = missing_file_items
+                job.files_to_download = len(file_items)
+            if file_items:
+                from ..providers.pikpak import register_pikpak_relay_candidates
+                register_pikpak_relay_candidates(job, file_items)
+                effective_concurrency = max(1, min(concurrency, len(file_items)))
+                job.log(f"Downloading {len(file_items)} file(s), up to {effective_concurrency} in parallel")
+                if str(source.get("provider") or "").lower() == "links":
+                    for batch in await asyncio.gather(*(download_one(item) for item in file_items)):
+                        downloaded.extend(batch)
+                    downloaded = [
+                        p for p in sorted(dirs["input"].rglob("*")) 
+                        if p.is_file() 
+                        and not p.name.endswith((".aria2", ".ytdl", ".part", ".tmp"))
+                        and not (p.name.lower() in ("cookies.txt", "cookie.txt", "cookies.json") or p.name.lower().startswith("cookie"))
+                        and ".part-Frag" not in p.name
+                        and not p.name.startswith(".tmp")
+                        and not p.name.startswith(".")
+                        and p.stat().st_size > 0
+                    ]
+                else:
+                    for batch in await asyncio.gather(*(download_one(item) for item in file_items)):
+                        downloaded.extend(batch)
+            if not downloaded and options.get("optimize_image") and job.files_skipped:
+                job.log("No image files found for optimization.")
                 _mark_remaining_items_completed(job, source)
                 _log_skip_summary(job)
-                job.set(status="completed", step="completed")
-                return
-            
-            # Only ask for confirmation if there are actual optimized/upscaled results or converted files
-            has_converted = bool(getattr(job, "converted_files", None))
-            actual_compressed = [
-                f for f in (job.optimized_files or [])
-                if not str(f.get("status") or "").lower().startswith("skip")
-            ]
-            if actual_compressed or has_converted:
-                is_opt_page = bool(options.get("is_optimize_page") or payload.get("is_optimize_page") or payload.get("mode") == "optimize" or payload.get("job_type") == "optimize")
-                conf_mode = options.get("confirm_action") or options.get("confirmation_mode")
-                if conf_mode == "replace":
-                    action = "replace"
-                    job.log("Confirmation strategy: replace original files directly.")
-                elif conf_mode in ("upload_new", "auto") or options.get("_auto_confirm_upload_new") or options.get("is_optimize_page") is False:
-                    action = "upload_new"
-                    options["_auto_confirm_upload_new"] = True
-                    job.log("Confirmation strategy: auto upload as new (fallback to replace if failed).")
-                else:
-                    action = _wait_for_confirmation(job, len(actual_compressed) or len(getattr(job, "converted_files", [])))
+                return True
+            if not downloaded and _is_auto_skip_enabled(options) and job.files_skipped and not job.failed_items:
+                job.log(f"[Auto-Skip] Toàn bộ {job.files_skipped} file đã tồn tại ở đích. Hoàn tất!")
+                _mark_remaining_items_completed(job, source)
+                _log_skip_summary(job)
+                return True
+            if not downloaded and is_file_filter_enabled(options) and job.files_skipped and not job.failed_items:
+                job.log(f"[File-Filter] Không có file nào cần tải (đã lọc bỏ {job.files_skipped} file). Hoàn tất!")
+                _mark_remaining_items_completed(job, source)
+                _log_skip_summary(job)
+                return True
+            if not downloaded:
+                if job.failed_items:
+                    raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries; nothing downloaded", {"failedItems": job.failed_items[:5]})
+                raise ProviderFailure("SOURCE_FILE_NOT_FOUND", "No source files downloaded")
+            stray = [p for p in downloaded if not p.is_relative_to(dirs["input"])]
+            if stray:
+                raise ProviderFailure("DOWNLOAD_FAILED", "Downloaded files landed outside the job directory", {"paths": [str(p) for p in stray[:5]]})
+            missing = [p for p in downloaded if not p.is_file()]
+            if missing:
+                raise ProviderFailure("DOWNLOAD_FAILED", "Downloaded files missing on disk", {"paths": [str(p) for p in missing[:5]]})
+            job.log(f"Downloaded files: {len(downloaded)}")
 
-                if action == "replace":
-                    options["replace"] = True
-                elif action == "upload_new":
-                    options["replace"] = False
-                    options["upload_prefix"] = "results"
-                    if has_folder_source:
-                        options["upload_prefix"] = f"results/{_selected_folder_name(source)} (optimized)"
-            else:
-                job.log("No files were compressed or converted, skipping confirmation.")
-                
-            job.set(status="running", step="uploading")
-        if _should_process_video_thumbnails(options, payload):
-            try:
-                from ..utils.video_thumbnail import process_video_thumbnails
-                outputs = await asyncio.to_thread(
-                    process_video_thumbnails,
-                    outputs,
-                    options,
-                    job,
+            out_root = dirs["input"]
+            outputs = downloaded
+            if options.get("extract"):
+                job.log("Extract enabled: scanning downloaded files for archives...")
+                extract_root = dirs["output"] / "extracted"
+                extract_root.mkdir(parents=True, exist_ok=True)
+                outputs = await extract_archives(dirs["input"], extract_root, job, _archive_passwords(options), bool(options.get("deleteArchiveAfterExtract")))
+                out_root = extract_root
+                job.log(f"Extract stage output files: {len(outputs)}")
+
+            if is_file_filter_enabled(options) and out_root.exists():
+                ff_cfg = parse_file_filter(options)
+                if not (options.get("extract") and ff_cfg.categories == ["archive"] and not ff_cfg.formats):
+                    for p in list(out_root.rglob("*")):
+                        if p.is_file() and not should_download_file_item(p.name, options):
+                            p.unlink(missing_ok=True)
+                    outputs = [p for p in out_root.rglob("*") if p.is_file()]
+
+            if is_auto_convert_enabled(_live_options(job, options)):
+                out_root, outputs = await _run_auto_convert_stage(
+                    job, out_root, dirs["output"], outputs, options, source, fallback_items=round_items,
                 )
-            except Exception as exc:
-                job.log(f"[Thumbnail] Warning during video thumbnailing: {exc}")
-        job.set(step="uploading")
-        eff_target = target
-        eff_dst = dst
-        if options.get("optimize_image") and items and isinstance(items[0], dict):
-            await _ensure_item_parent_resolved(job, source, target, _live_options(job, options), src, items[0])
-            eff_target, eff_dst = _item_upload_target(source, target, dst, items[0], _live_options(job, options))
-        has_subpath_outputs = any(p.is_file() and p.parent != out_root for p in outputs)
-        preserve_tree = bool(options.get("preserveFolderStructure") or has_folder_source or has_subpath_outputs)
-        if len(outputs) == 1 and outputs[0].is_file() and not preserve_tree:
-            job.files_to_upload = 1
-            result = await _upload_one_with_retry(job, eff_target, options, eff_dst, outputs[0])
-        else:
-            upload_root = out_root
-            if options.get("optimize_image") and has_folder_source:
-                folder_root = _only_child_dir(out_root)
-                if folder_root:
-                    upload_root = folder_root
-            if out_root == dirs["input"] and len(outputs) == 1 and not preserve_tree:
+                if not outputs:
+                    if job.failed_items:
+                        raise ProviderFailure("CONVERT_FAILED", f"All {len(job.failed_items)} item(s) failed conversion/validation", {"failedItems": job.failed_items[:5]})
+                    raise ProviderFailure("CONVERT_FAILED", "No valid files produced after conversion")
+
+            if options.get("optimize_image"):
+                job.set(step="optimizing")
+                job.log("Starting AI upscale..." if options.get("upscale") else "Starting image optimization...")
+                from ..utils.image_optimizer import optimize_directory
+                opt_input = out_root
+                opt_dest = dirs["output"] / "optimized"
+                opt_dest.mkdir(parents=True, exist_ok=True)
+                job.optimized_files = await asyncio.to_thread(
+                    optimize_directory, opt_input, opt_dest, options, job,
+                    cancel_check=job.check_cancelled,
+                )
+                out_root = opt_dest
+                outputs = [p for p in out_root.rglob("*") if p.is_file()]
+                skipped_in_opt = sum(
+                    1
+                    for f in (job.optimized_files or [])
+                    if str(f.get("status") or "").lower().startswith("skip")
+                    and not (out_root / str(f.get("name") or "")).is_file()
+                )
+                if skipped_in_opt:
+                    job.files_skipped += skipped_in_opt
+                if not outputs:
+                    job.log("All candidate files already meet optimization/upscale criteria; skipping upload.")
+                    _mark_remaining_items_completed(job, source)
+                    _log_skip_summary(job)
+                    return True
+
+                has_converted = bool(getattr(job, "converted_files", None))
+                actual_compressed = [
+                    f for f in (job.optimized_files or [])
+                    if not str(f.get("status") or "").lower().startswith("skip")
+                ]
+                if actual_compressed or has_converted:
+                    conf_mode = options.get("confirm_action") or options.get("confirmation_mode")
+                    if conf_mode == "replace":
+                        action = "replace"
+                        job.log("Confirmation strategy: replace original files directly.")
+                    elif conf_mode in ("upload_new", "auto") or options.get("_auto_confirm_upload_new") or options.get("is_optimize_page") is False:
+                        action = "upload_new"
+                        options["_auto_confirm_upload_new"] = True
+                        job.log("Confirmation strategy: auto upload as new (fallback to replace if failed).")
+                    else:
+                        action = _wait_for_confirmation(job, len(actual_compressed) or len(getattr(job, "converted_files", [])))
+
+                    if action == "replace":
+                        options["replace"] = True
+                    elif action == "upload_new":
+                        options["replace"] = False
+                        options["upload_prefix"] = "results"
+                        if has_folder_source:
+                            options["upload_prefix"] = f"results/{_selected_folder_name(source)} (optimized)"
+                else:
+                    job.log("No files were compressed or converted, skipping confirmation.")
+
+                job.set(status="running", step="uploading")
+            if _should_process_video_thumbnails(options, payload):
+                try:
+                    from ..utils.video_thumbnail import process_video_thumbnails
+                    outputs = await asyncio.to_thread(
+                        process_video_thumbnails,
+                        outputs,
+                        options,
+                        job,
+                    )
+                except Exception as exc:
+                    job.log(f"[Thumbnail] Warning during video thumbnailing: {exc}")
+            job.set(step="uploading")
+            eff_target = target
+            eff_dst = dst
+            if options.get("optimize_image") and round_items and isinstance(round_items[0], dict):
+                await _ensure_item_parent_resolved(job, source, target, _live_options(job, options), src, round_items[0])
+                eff_target, eff_dst = _item_upload_target(source, target, dst, round_items[0], _live_options(job, options))
+            has_subpath_outputs = any(p.is_file() and p.parent != out_root for p in outputs)
+            preserve_tree = bool(options.get("preserveFolderStructure") or has_folder_source or has_subpath_outputs)
+            if len(outputs) == 1 and outputs[0].is_file() and not preserve_tree:
                 job.files_to_upload = 1
                 result = await _upload_one_with_retry(job, eff_target, options, eff_dst, outputs[0])
             else:
-                if not any(p.is_file() for p in upload_root.rglob("*")):
-                    raise ProviderFailure("UPLOAD_FAILED", "No files staged for upload", {"root": str(upload_root)})
-                if options.get("optimize_image"):
-                    first_src_dict = items[0] if (items and isinstance(items[0], dict)) else {}
-                    upload_item = {**first_src_dict, "_replace_refs": _optimized_replace_refs(job, job.optimized_files, out_root, upload_root, opt_input)}
-                    result = await _upload_outputs_with_retry(job, eff_target, options, eff_dst, upload_root, upload_item)
+                upload_root = out_root
+                if options.get("optimize_image") and has_folder_source:
+                    folder_root = _only_child_dir(out_root)
+                    if folder_root:
+                        upload_root = folder_root
+                if out_root == dirs["input"] and len(outputs) == 1 and not preserve_tree:
+                    job.files_to_upload = 1
+                    result = await _upload_one_with_retry(job, eff_target, options, eff_dst, outputs[0])
                 else:
-                    while True:
-                        attempt_gen = await wait_for_retry_gate(job)
-                        try:
-                            active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
-                            result = await active_dst.upload_folder(target.get("credentials") or {}, upload_root, _upload_target(target.get("folder") or {}, "", options), job)
-                            if not getattr(job, "_waiting_for_account", False):
-                                job.error = None
-                            break
-                        except ProviderFailure as exc:
-                            if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}:
-                                raise
-                            if _fallback_auto_upload_new_to_replace(job, options, exc):
+                    if not any(p.is_file() for p in upload_root.rglob("*")):
+                        raise ProviderFailure("UPLOAD_FAILED", "No files staged for upload", {"root": str(upload_root)})
+                    if options.get("optimize_image"):
+                        first_src_dict = round_items[0] if (round_items and isinstance(round_items[0], dict)) else {}
+                        upload_item = {**first_src_dict, "_replace_refs": _optimized_replace_refs(job, job.optimized_files, out_root, upload_root, opt_input)}
+                        result = await _upload_outputs_with_retry(job, eff_target, options, eff_dst, upload_root, upload_item)
+                    else:
+                        while True:
+                            attempt_gen = await wait_for_retry_gate(job)
+                            try:
+                                active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
+                                result = await active_dst.upload_folder(target.get("credentials") or {}, upload_root, _upload_target(target.get("folder") or {}, "", options), job)
+                                if not getattr(job, "_waiting_for_account", False):
+                                    job.error = None
+                                break
+                            except ProviderFailure as exc:
+                                if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}:
+                                    raise
+                                if _fallback_auto_upload_new_to_replace(job, options, exc):
+                                    continue
+                                await _invoke_wait_for_retry_account(job, target, exc, attempt_gen=attempt_gen)
                                 continue
-                            await _invoke_wait_for_retry_account(job, target, exc, attempt_gen=attempt_gen)
-                            continue
-        _mark_remaining_items_completed(job, source)
+            _mark_remaining_items_completed(job, source)
+            return False
+
+        round_items = list(pending_items)
+        for recovery_round in range(4):
+            round_failed_exc: ProviderFailure | None = None
+            try:
+                await _execute_transfer_round(round_items)
+            except ProviderFailure as exc:
+                if exc.code == "DOWNLOAD_FAILED" and job.failed_items:
+                    round_failed_exc = exc
+                else:
+                    raise
+            retry_items = pop_failed_items_for_refreshed_domains(job, source)
+            if retry_items:
+                job.error = None
+                job.log(f"[Bunny-Shield] Phát hiện {len(retry_items)} file bị lỗi trước khi cập nhật cookie mới — tự động tải lại (lượt {recovery_round + 1})...")
+                round_items = retry_items
+                continue
+            if round_failed_exc is not None:
+                raise round_failed_exc
+            break
+
         job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
         _log_skip_summary(job)
+        if job.failed_items and not job.completed_items:
+            raise ProviderFailure("DOWNLOAD_FAILED", f"All {len(job.failed_items)} item(s) skipped after retries", {"failedItems": job.failed_items[:5]})
         job.set(status="completed", step="completed")
     except JobCancelled:
         job.error = {"code": "JOB_CANCELLED", "message": "Job cancelled", "details": {}}

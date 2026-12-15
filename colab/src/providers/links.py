@@ -682,13 +682,18 @@ class LinksProvider(BaseProvider):
 
         # 1. Try direct fetch with browser TLS first (fastest and often bypasses WAF if datacenter IP is not hard-banned)
         try:
+            from ..jobs.session_refresh import is_bunny_shield_challenge
             code, body, final_url = await asyncio.to_thread(_do_fetch, proxy, True)
             if not self._is_ip_or_captcha_blocked(body, code) and body.strip():
+                return code, body, final_url, proxy
+            if is_bunny_shield_challenge(body, code):
                 return code, body, final_url, proxy
             # If fetch with stale cookies was rejected (401/403), retry direct with clean session
             if session_cookies and code in (401, 403):
                 c_code, c_body, c_url = await asyncio.to_thread(_do_fetch, proxy, False)
                 if not self._is_ip_or_captcha_blocked(c_body, c_code) and c_body.strip():
+                    return c_code, c_body, c_url, proxy
+                if is_bunny_shield_challenge(c_body, c_code):
                     return c_code, c_body, c_url, proxy
         except Exception as exc:
             if not auto_proxy:
@@ -1810,6 +1815,8 @@ class LinksProvider(BaseProvider):
                             await asyncio.sleep(1.0)
                             continue
                     except Exception as ref_err:
+                        if ref_err.__class__.__name__ == "JobCancelled":
+                            raise
                         progress.log(f"[Stream-Resume] Auto-refresh notice: {ref_err}")
                 else:
                     await asyncio.sleep(2.0)
@@ -5385,6 +5392,16 @@ class LinksProvider(BaseProvider):
         proxy: str | None = None,
     ) -> tuple[str, str | None, dict[str, str]]:
         """Universal webpage/embed resolver for any video or file hosting website when direct CDN links are IP-blocked."""
+        from ..jobs.session_refresh import (
+            apply_shared_domain_session_to_item,
+            format_cookie_string,
+            get_shared_domain_session,
+            is_bunny_shield_challenge,
+            normalize_cookie_domain,
+            parse_cookie_string,
+            wait_for_fresh_domain_session,
+        )
+
         headers = dict(file_ref.get("headers") or (file_ref.get("meta") or {}).get("headers") or {})
         cookies = str(file_ref.get("cookies") or (file_ref.get("meta") or {}).get("cookies") or "").strip()
         page_url = str(file_ref.get("page_url") or (file_ref.get("meta") or {}).get("page_url") or "").strip()
@@ -5402,32 +5419,74 @@ class LinksProvider(BaseProvider):
         if not target_page:
             raise ProviderFailure("DOWNLOAD_FAILED", "No canonical page_url or embed Referer available for universal page resolution")
 
+        target_host_norm = normalize_cookie_domain(target_page)
+        item_captured_at = file_ref.get("captured_at") or (file_ref.get("meta") or {}).get("captured_at")
+
         req_headers = {
-            "User-Agent": str(headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"),
+            "User-Agent": str(headers.get("User-Agent") or headers.get("user-agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"),
             "Accept-Language": "en-US,en;q=0.9",
         }
-        if cookies:
-            req_headers["Cookie"] = cookies
+        session_cookies: dict[str, str] = parse_cookie_string(cookies)
+        if session_cookies:
+            req_headers["Cookie"] = format_cookie_string(session_cookies)
 
-        session_cookies: dict[str, str] = {}
-        if cookies:
-            for item in str(cookies).split(";"):
-                if "=" in item:
-                    ck, cv = item.strip().split("=", 1)
-                    if ck.strip():
-                        session_cookies[ck.strip()] = cv.strip()
+        def _sync_shared_session_into_req(force: bool = False) -> None:
+            shared = get_shared_domain_session(
+                progress,
+                target_host_norm,
+                item_captured_at=None if force else item_captured_at,
+            )
+            if not shared:
+                return
+            apply_shared_domain_session_to_item(file_ref, shared)
+            if shared.get("cookies"):
+                session_cookies.update(parse_cookie_string(shared.get("cookies")))
+            elif shared.get("cookie_str"):
+                session_cookies.update(parse_cookie_string(shared.get("cookie_str")))
+            if session_cookies:
+                req_headers["Cookie"] = format_cookie_string(session_cookies)
+            if shared.get("user_agent"):
+                req_headers["User-Agent"] = str(shared["user_agent"])
+
+        _sync_shared_session_into_req(force=False)
 
         async def _do_web_fetch(fetch_url: str, fetch_hdrs: dict[str, str], fetch_px: str | None, fetch_ap: bool, post_data: bytes | str | None = None) -> tuple[int, str, str, str | None]:
             try:
                 return await self._fetch_webpage(fetch_url, fetch_hdrs, progress, proxy=fetch_px, auto_proxy=fetch_ap, session_cookies=session_cookies, post_data=post_data)
             except TypeError:
                 return await self._fetch_webpage(fetch_url, fetch_hdrs, progress, proxy=fetch_px, auto_proxy=fetch_ap)
-        progress.log(f"[IP-Guard] Resolving fresh stream/file token from page: {target_page[:80]}...")
-        _, page_html, final_page_url, active_proxy = await _do_web_fetch(
-            target_page, req_headers, proxy, True,
-        )
-        if not page_html or not page_html.strip():
-            raise ProviderFailure("DOWNLOAD_FAILED", f"Could not load webpage content from {target_page}")
+
+        page_html = ""
+        final_page_url = target_page
+        active_proxy = proxy
+        for refresh_round in range(6):
+            if refresh_round > 0:
+                _sync_shared_session_into_req(force=True)
+            progress.log(f"[IP-Guard] Resolving fresh stream/file token from page: {target_page[:80]}...")
+            page_code, page_html, final_page_url, active_proxy = await _do_web_fetch(
+                target_page, req_headers, proxy, True,
+            )
+            need_bunny_refresh = is_bunny_shield_challenge(page_html, page_code) or (
+                page_code in (401, 403) and "striptube" in target_host_norm
+            )
+            if need_bunny_refresh:
+                if refresh_round >= 5:
+                    raise ProviderFailure("DOWNLOAD_FAILED", f"Bunny Shield blocked {target_page} after repeated refresh attempts (HTTP {page_code})")
+                await wait_for_fresh_domain_session(
+                    progress,
+                    target_page,
+                    target_host_norm,
+                    file_ref,
+                    error_note=(
+                        f"Cookie Bunny Shield của {target_host_norm} vẫn bị từ chối (HTTP {page_code}). Vui lòng mở 1 video mới trên trình duyệt và dán file JSON mới hơn."
+                        if refresh_round > 0
+                        else ""
+                    ),
+                )
+                continue
+            if not page_html or not page_html.strip():
+                raise ProviderFailure("DOWNLOAD_FAILED", f"Could not load webpage content from {target_page}")
+            break
 
         # Follow player iframe if the canonical page embeds an external video host
         active_html = page_html
@@ -5546,13 +5605,21 @@ class LinksProvider(BaseProvider):
         unpacked = self._unpack_dean_edwards(active_html)
         combined_text = f"{unpacked}\n{page_html}\n{active_html}" if unpacked else f"{page_html}\n{active_html}"
 
+        resolved_out_name = file_ref.get("name")
+        if not resolved_out_name or str(resolved_out_name).strip().lower() in ("play", "play.mp4", "video", "video.mp4"):
+            m_title = re.search(r'<title[^>]*>([^<]+)</title>', page_html, re.I)
+            if m_title:
+                cleaned_title = safe_name(html.unescape(m_title.group(1)).strip())
+                if cleaned_title and len(cleaned_title) >= 3:
+                    resolved_out_name = cleaned_title if cleaned_title.lower().endswith((".mp4", ".mkv", ".webm", ".ts")) else f"{cleaned_title}.mp4"
+
         dl_headers: dict[str, str] = {
             "User-Agent": req_headers["User-Agent"],
             "Referer": f"{active_domain}/",
             "Origin": active_domain,
         }
         if session_cookies:
-            dl_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in session_cookies.items())
+            dl_headers["Cookie"] = format_cookie_string(session_cookies)
         if active_proxy:
             dl_headers["_active_proxy"] = active_proxy
 
@@ -5621,8 +5688,8 @@ class LinksProvider(BaseProvider):
             best_cand = found_cands[0]
             progress.log(f"[IP-Guard] Extracted fresh media URL from page: {best_cand[:80]}...")
             if session_cookies:
-                dl_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in session_cookies.items())
-            return best_cand, file_ref.get("name"), dl_headers
+                dl_headers["Cookie"] = format_cookie_string(session_cookies)
+            return best_cand, resolved_out_name, dl_headers
 
         # 4. Check data-video-id and data-token / API pattern (e.g. StripTube and similar video CMS)
         m_vid = (
@@ -5654,69 +5721,81 @@ class LinksProvider(BaseProvider):
             api_base = target_domain if ("striptube" in target_domain or "/api/video" in page_html) else active_domain
             test_tokens = tokens_found if tokens_found else [""]
 
-            for tok_attempt in test_tokens:
-                api_url = f"{api_base}/api/video/{vid_id}" + (f"?token={tok_attempt}" if tok_attempt else "")
-                api_headers = dict(req_headers)
-                api_headers["Referer"] = target_page
-                api_headers["Origin"] = api_base
-                api_headers["X-Requested-With"] = "XMLHttpRequest"
-                api_headers["Accept"] = "*/*"
-                if session_cookies:
-                    api_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in session_cookies.items())
-                tok_hint = f"?token={tok_attempt[:16]}..." if tok_attempt else ""
-                progress.log(f"[IP-Guard] Fetching fresh stream token from API: /api/video/{vid_id}{tok_hint}...")
-                try:
-                    _, api_body, _, active_proxy = await _do_web_fetch(
-                        api_url, api_headers, active_proxy, False,
-                    )
-                    clean_api_body = html.unescape(api_body.replace(r"\/", "/"))
-                    api_cands: list[str] = []
-
-                    # Attempt A: Parse JSON and inspect all string values
+            for api_round in range(2):
+                hit_api_bunny = False
+                for tok_attempt in test_tokens:
+                    api_url = f"{api_base}/api/video/{vid_id}" + (f"?token={tok_attempt}" if tok_attempt else "")
+                    api_headers = dict(req_headers)
+                    api_headers["Referer"] = target_page
+                    api_headers["Origin"] = api_base
+                    api_headers["X-Requested-With"] = "XMLHttpRequest"
+                    api_headers["Accept"] = "*/*"
+                    if session_cookies:
+                        api_headers["Cookie"] = format_cookie_string(session_cookies)
+                    tok_hint = f"?token={tok_attempt[:16]}..." if tok_attempt else ""
+                    progress.log(f"[IP-Guard] Fetching fresh stream token from API: /api/video/{vid_id}{tok_hint}...")
                     try:
-                        import json
-                        api_json = json.loads(api_body)
-                        def _collect_json_urls(val: Any) -> None:
-                            if isinstance(val, str):
-                                s = html.unescape(val.replace("\\/", "/").replace(r"\/", "/")).strip()
-                                if s.startswith("http") and any(ext in s.lower() for ext in (".m3u8", ".mpd", ".mp4", ".mkv", "/hl/")):
-                                    if "preview" not in s.lower() and s not in api_cands:
-                                        api_cands.append(s)
-                            elif isinstance(val, dict):
-                                for v in val.values():
-                                    _collect_json_urls(v)
-                            elif isinstance(val, list):
-                                for item in val:
-                                    _collect_json_urls(item)
-                        _collect_json_urls(api_json)
-                    except Exception:
-                        pass
+                        api_code, api_body, _, active_proxy = await _do_web_fetch(
+                            api_url, api_headers, active_proxy, False,
+                        )
+                        if (is_bunny_shield_challenge(api_body, api_code) or (api_code in (401, 403) and "striptube" in target_host_norm)) and api_round == 0:
+                            await wait_for_fresh_domain_session(progress, target_page, target_host_norm, file_ref)
+                            _sync_shared_session_into_req(force=True)
+                            hit_api_bunny = True
+                            break
+                        clean_api_body = html.unescape(api_body.replace(r"\/", "/"))
+                        api_cands: list[str] = []
 
-                    # Attempt B: Regex on unescaped API body
-                    for m_media in re.finditer(r'https?://[^\x22\x27\s<>]+\.(?:m3u8|mpd|mp4|mkv|webm)[^\x22\x27\s<>]*', clean_api_body):
-                        cand = html.unescape(m_media.group(0).replace("\\/", "/")).strip()
-                        if "preview" not in cand.lower() and cand not in api_cands:
-                            api_cands.append(cand)
+                        # Attempt A: Parse JSON and inspect all string values
+                        try:
+                            import json
+                            api_json = json.loads(api_body)
+                            def _collect_json_urls(val: Any) -> None:
+                                if isinstance(val, str):
+                                    s = html.unescape(val.replace("\\/", "/").replace(r"\/", "/")).strip()
+                                    if s.startswith("http") and any(ext in s.lower() for ext in (".m3u8", ".mpd", ".mp4", ".mkv", "/hl/")):
+                                        if "preview" not in s.lower() and s not in api_cands:
+                                            api_cands.append(s)
+                                elif isinstance(val, dict):
+                                    for v in val.values():
+                                        _collect_json_urls(v)
+                                elif isinstance(val, list):
+                                    for item in val:
+                                        _collect_json_urls(item)
+                            _collect_json_urls(api_json)
+                        except Exception:
+                            pass
 
-                    # Attempt C: URLs containing mediastrmx or /hl/ or index.m3u8
-                    for m_media in re.finditer(r'https?://[^\x22\x27\s<>]+', clean_api_body):
-                        cand = html.unescape(m_media.group(0).replace("\\/", "/")).strip()
-                        if any(frag in cand.lower() for frag in ("/hl/", "index.m3u8", "master.m3u8")) and cand not in api_cands:
-                            api_cands.append(cand)
+                        # Attempt B: Regex on unescaped API body
+                        for m_media in re.finditer(r'https?://[^\x22\x27\s<>]+\.(?:m3u8|mpd|mp4|mkv|webm)[^\x22\x27\s<>]*', clean_api_body):
+                            cand = html.unescape(m_media.group(0).replace("\\/", "/")).strip()
+                            if "preview" not in cand.lower() and cand not in api_cands:
+                                api_cands.append(cand)
 
-                    if api_cands:
-                        api_cands.sort(key=_score_stream_candidate)
-                        best_cand = html.unescape(api_cands[0].replace("\\/", "/"))
-                        progress.log(f"[IP-Guard] Extracted fresh stream URL from video API: {best_cand[:80]}...")
-                        if active_proxy:
-                            dl_headers["_active_proxy"] = active_proxy
-                        if session_cookies:
-                            dl_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in session_cookies.items())
-                        return best_cand, file_ref.get("name"), dl_headers
-                    else:
-                        progress.log(f"[IP-Guard] Video API response returned no media stream: {api_body[:200]}")
-                except Exception as api_err:
-                    progress.log(f"[IP-Guard] Video API fetch notice: {api_err}")
+                        # Attempt C: URLs containing mediastrmx or /hl/ or index.m3u8
+                        for m_media in re.finditer(r'https?://[^\x22\x27\s<>]+', clean_api_body):
+                            cand = html.unescape(m_media.group(0).replace("\\/", "/")).strip()
+                            if any(frag in cand.lower() for frag in ("/hl/", "index.m3u8", "master.m3u8")) and cand not in api_cands:
+                                api_cands.append(cand)
+
+                        if api_cands:
+                            api_cands.sort(key=_score_stream_candidate)
+                            best_cand = html.unescape(api_cands[0].replace("\\/", "/"))
+                            progress.log(f"[IP-Guard] Extracted fresh stream URL from video API: {best_cand[:80]}...")
+                            if active_proxy:
+                                dl_headers["_active_proxy"] = active_proxy
+                            if session_cookies:
+                                dl_headers["Cookie"] = format_cookie_string(session_cookies)
+                            dl_headers["User-Agent"] = req_headers["User-Agent"]
+                            return best_cand, resolved_out_name, dl_headers
+                        else:
+                            progress.log(f"[IP-Guard] Video API response returned no media stream: {api_body[:200]}")
+                    except Exception as api_err:
+                        if api_err.__class__.__name__ == "JobCancelled":
+                            raise
+                        progress.log(f"[IP-Guard] Video API fetch notice: {api_err}")
+                if not hit_api_bunny:
+                    break
 
         raise ProviderFailure("DOWNLOAD_FAILED", f"Could not extract fresh media stream from {active_url}")
 
@@ -5732,8 +5811,8 @@ class LinksProvider(BaseProvider):
         res = await self._resolve_universal_page(url, file_ref, progress, proxy=proxy)
         resolved_url, resolved_name, dl_headers = res[0], res[1], dict(res[2] or {})
         active_proxy = dl_headers.pop("_active_proxy", None) or proxy
-        final_name = name or resolved_name
-        cookies = str(file_ref.get("cookies") or (file_ref.get("meta") or {}).get("cookies") or "").strip()
+        final_name = resolved_name if (not name or str(name).strip().lower() in ("play", "play.mp4", "video", "video.mp4")) and resolved_name else (name or resolved_name)
+        cookies = str(dl_headers.get("Cookie") or file_ref.get("cookies") or (file_ref.get("meta") or {}).get("cookies") or "").strip()
         if ".m3u8" in resolved_url.lower() or ".mpd" in resolved_url.lower():
             target_p = str(file_ref.get("page_url") or (file_ref.get("meta") or {}).get("page_url") or url).strip()
             downloaded = await self._download_stream_nm3u8dl(
@@ -7140,6 +7219,8 @@ class LinksProvider(BaseProvider):
             )
         if link_type == "torrent":
             return await self._download_torrent(url, dest_dir, progress)
+        elif link_type == "universal_page":
+            return await self._download_universal_page(url, dest_dir, name, progress, file_ref, proxy=proxy)
         elif link_type == "mxdrop":
             return await self._download_mxdrop(url, dest_dir, name, progress, file_ref, proxy=proxy)
         elif link_type == "doodstream":
@@ -7479,11 +7560,26 @@ class LinksProvider(BaseProvider):
             check_sources = f"{page_url} {headers.get('Referer', '')} {headers.get('referer', '')}".lower()
             if any(d in check_sources for d in ("archivebate.com", "playmogo.com", "doods.pro", "dooood.com", "doodstream", "cloudatacdn.com", "myvidplay.com", "livecamsrip.com", "ds2play", "dsvplay", "dood.")):
                 link_type = "doodstream"
+            elif "striptube.cc" in urlparse(str(url)).netloc.lower() and not any(ext in str(url).lower() for ext in (".m3u8", ".mpd", ".mp4", ".mkv", ".webm", "/hl/")):
+                link_type = "universal_page"
+                page_url = page_url or str(url)
 
         progress.log(f"[links] {link_type}: {url[:120]}")
 
         dest_dir = local_path if is_existing_dir else (local_path.parent if local_path.suffix else local_path)
         dest_dir.mkdir(parents=True, exist_ok=True)
+
+        headers = dict(headers)
+        from ..jobs.session_refresh import apply_shared_domain_session_to_item, get_shared_domain_session
+        shared_sess = get_shared_domain_session(
+            progress,
+            page_url or str(url),
+            item_captured_at=file_ref.get("captured_at") or meta_dict.get("captured_at"),
+        )
+        if shared_sess:
+            apply_shared_domain_session_to_item(file_ref, shared_sess)
+            if shared_sess.get("user_agent"):
+                headers["User-Agent"] = str(shared_sess["user_agent"])
 
         cookies = file_ref.get("cookies") or (file_ref.get("meta") or {}).get("cookies") or ""
         dec_key = file_ref.get("decryption_key") or (file_ref.get("meta") or {}).get("decryption_key")
@@ -7537,8 +7633,11 @@ class LinksProvider(BaseProvider):
                                     headers.update(fresh_hdrs)
                                     if "Cookie" in fresh_hdrs:
                                         cookies = fresh_hdrs["Cookie"]
+                                        file_ref["cookies"] = cookies
                                 progress.log(f"[Auto-Resolve] Successfully acquired fresh stream URL and cookies before download!")
                         except Exception as pre_err:
+                            if pre_err.__class__.__name__ == "JobCancelled":
+                                raise
                             progress.log(f"[Auto-Resolve] Preemptive token resolution notice: {pre_err}")
                     elif exp_ts < now_ts:
                         diff_m = max(1, (now_ts - exp_ts) // 60)
@@ -7593,9 +7692,16 @@ class LinksProvider(BaseProvider):
             is_token_ip_bound = self._is_ip_bound_token_error(msg)
 
             # Check FIRST if failure was caused by an expired token (HTTP 410 Gone / expired token)
+            is_striptube_ctx = "striptube" in f"{url} {page_url}".lower()
             is_expired_token = (
-                exp_val and str(exp_val).isdigit() and int(exp_val) < int(time.time())
-                and any(k in msg for k in ("410", "gone", "expired", "403", "forbidden"))
+                (
+                    exp_val and str(exp_val).isdigit() and int(exp_val) < int(time.time())
+                    and any(k in msg for k in ("410", "gone", "expired", "403", "forbidden"))
+                )
+                or (
+                    is_striptube_ctx
+                    and any(k in msg for k in ("403", "404", "410", "gone", "expired", "forbidden", "unable to download", "http error"))
+                )
             )
             if not downloaded and is_expired_token:
                 # If we have a canonical page_url, auto-resolve fresh token directly from the page
@@ -7606,6 +7712,8 @@ class LinksProvider(BaseProvider):
                             url, dest_dir, name, progress, file_ref,
                         )
                     except Exception as refresh_exc:
+                        if refresh_exc.__class__.__name__ == "JobCancelled":
+                            raise
                         progress.log(f"[Token-Refresh] Auto-refresh from page failed: {refresh_exc}")
                         downloaded = None
 
@@ -7648,6 +7756,8 @@ class LinksProvider(BaseProvider):
                         url, dest_dir, name, progress, file_ref,
                     )
                 except Exception as univ_exc:
+                    if univ_exc.__class__.__name__ == "JobCancelled":
+                        raise
                     progress.log(f"[IP-Guard] Universal page resolver notice: {univ_exc}")
                     downloaded = None
 
