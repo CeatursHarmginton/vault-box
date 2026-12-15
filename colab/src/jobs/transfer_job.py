@@ -788,7 +788,8 @@ async def run_transfer(job: JobState) -> None:
                         job.log(f"[Folder] Đã nhận diện liên kết thư mục: '{new_name or item_url[:60]}'")
         if meta_changed:
             job.save_state()
-        from .session_refresh import pop_failed_items_for_refreshed_domains
+        from .session_refresh import pop_failed_items_for_refreshed_domains, seed_shared_domain_sessions_from_items
+        seed_shared_domain_sessions_from_items(job, items)
         pending_items = list(items)
         if job.completed_items and items:
             pending_items = [it for it in items if not _is_item_already_completed(job, source, it)]

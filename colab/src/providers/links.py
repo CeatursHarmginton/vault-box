@@ -5606,7 +5606,7 @@ class LinksProvider(BaseProvider):
         combined_text = f"{unpacked}\n{page_html}\n{active_html}" if unpacked else f"{page_html}\n{active_html}"
 
         resolved_out_name = file_ref.get("name")
-        if not resolved_out_name or str(resolved_out_name).strip().lower() in ("play", "play.mp4", "video", "video.mp4"):
+        if not resolved_out_name or str(resolved_out_name).strip().lower() in ("play", "play.mp4", "video", "video.mp4") or re.match(r'^striptube_\d+\.mp4$', str(resolved_out_name).strip(), re.I):
             m_title = re.search(r'<title[^>]*>([^<]+)</title>', page_html, re.I)
             if m_title:
                 cleaned_title = safe_name(html.unescape(m_title.group(1)).strip())
@@ -5811,7 +5811,7 @@ class LinksProvider(BaseProvider):
         res = await self._resolve_universal_page(url, file_ref, progress, proxy=proxy)
         resolved_url, resolved_name, dl_headers = res[0], res[1], dict(res[2] or {})
         active_proxy = dl_headers.pop("_active_proxy", None) or proxy
-        final_name = resolved_name if (not name or str(name).strip().lower() in ("play", "play.mp4", "video", "video.mp4")) and resolved_name else (name or resolved_name)
+        final_name = resolved_name if (not name or str(name).strip().lower() in ("play", "play.mp4", "video", "video.mp4") or re.match(r'^striptube_\d+\.mp4$', str(name).strip(), re.I)) and resolved_name else (name or resolved_name)
         cookies = str(dl_headers.get("Cookie") or file_ref.get("cookies") or (file_ref.get("meta") or {}).get("cookies") or "").strip()
         if ".m3u8" in resolved_url.lower() or ".mpd" in resolved_url.lower():
             target_p = str(file_ref.get("page_url") or (file_ref.get("meta") or {}).get("page_url") or url).strip()

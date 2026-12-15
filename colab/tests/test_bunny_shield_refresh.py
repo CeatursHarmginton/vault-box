@@ -347,3 +347,87 @@ def test_pop_failed_items_retries_mid_job_and_run_transfer_redownloads_failed(tm
     assert downloaded_calls == ["v2.mp4"]
     assert uploaded_calls == ["v2.mp4"]
 
+
+def test_seed_shared_domain_sessions_shares_one_json_cookie_with_plain_striptube_links(tmp_path, monkeypatch):
+    from src.jobs import transfer_job as tj
+    from src.jobs.session_refresh import seed_shared_domain_sessions_from_items
+
+    future_ts = int(time.time()) + 3600
+    json_item = {
+        "id": "https://cb.mediastrmx.com/hl/sample/index.m3u8?expires=1999999999",
+        "path": "https://cb.mediastrmx.com/hl/sample/index.m3u8?expires=1999999999",
+        "name": "sample.mp4",
+        "page_url": "https://striptube.cc/video/111/play",
+        "headers": {"User-Agent": "FreshUA/160"},
+        "cookies": f"Confirmed18=true; bunny_shield=h1#h2#{future_ts}#1381#sig",
+        "provider": "links",
+        "meta": {"captured_at": int(time.time() * 1000)},
+    }
+    plain1 = {
+        "id": "https://striptube.cc/video/222/play",
+        "path": "https://striptube.cc/video/222/play",
+        "name": "striptube_222.mp4",
+        "page_url": "https://striptube.cc/video/222/play",
+        "cookies": "",
+        "headers": {},
+        "provider": "links",
+    }
+    plain2 = {
+        "id": "https://striptube.cc/video/333/play",
+        "path": "https://striptube.cc/video/333/play",
+        "name": "striptube_333.mp4",
+        "page_url": "https://striptube.cc/video/333/play",
+        "cookies": "",
+        "headers": {},
+        "provider": "links",
+    }
+
+    job = JobState(
+        "job-seed-1",
+        {
+            "jobId": "job-seed-1",
+            "source": {"provider": "links", "items": [json_item, plain1, plain2]},
+            "target": {"provider": "drive", "credentials": {}, "folder": {"id": "root"}},
+            "options": {},
+        },
+    )
+    cnt = seed_shared_domain_sessions_from_items(job, job.payload["source"]["items"])
+    assert cnt == 2
+    assert "striptube.cc" in job.shared_domain_cookies
+    assert f"#{future_ts}#" in plain1["cookies"]
+    assert f"#{future_ts}#" in plain2["cookies"]
+    assert plain1["headers"]["User-Agent"] == "FreshUA/160"
+
+    seen_cookies: list[str] = []
+
+    class FakeLinks:
+        def is_folder_link(self, url):
+            return False
+
+        async def download_file(self, creds, ref, dest_dir, progress):
+            seen_cookies.append(str(ref.get("cookies") or ""))
+            out = Path(dest_dir) / ref["name"]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"ok")
+            return out
+
+    class FakeTarget:
+        async def upload_folder(self, creds, local_root, target_ref, progress):
+            return {"ok": True}
+
+    monkeypatch.setitem(tj.PROVIDERS, "links", FakeLinks())
+    monkeypatch.setitem(tj.PROVIDERS, "drive", FakeTarget())
+    monkeypatch.setattr(tj, "job_dirs", lambda jid: {
+        "input": tmp_path / jid / "in",
+        "output": tmp_path / jid / "out",
+        "extracted": tmp_path / jid / "ext",
+        "optimized": tmp_path / jid / "opt",
+    })
+    monkeypatch.setattr(tj, "_needs_download_batches", lambda *a, **kw: False)
+
+    asyncio.run(tj.run_transfer(job))
+    assert job.status == "completed"
+    assert len(seen_cookies) == 3
+    assert all(f"#{future_ts}#" in ck for ck in seen_cookies)
+
+

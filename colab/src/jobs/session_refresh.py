@@ -465,6 +465,87 @@ def pop_failed_items_for_refreshed_domains(
     return items_to_retry
 
 
+def seed_shared_domain_sessions_from_items(job: JobState, items: list[dict[str, Any]]) -> int:
+    """Pre-seed job.shared_domain_cookies from any item carrying valid cookies and propagate to cookie-less items on the same domain."""
+    if not isinstance(items, list) or not items:
+        return 0
+    if not isinstance(getattr(job, "shared_domain_cookies", None), dict):
+        job.shared_domain_cookies = {}
+
+    now = time.time()
+    best_by_domain: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+        hdrs = it.get("headers") if isinstance(it.get("headers"), dict) else {}
+        meta_hdrs = meta.get("headers") if isinstance(meta.get("headers"), dict) else {}
+        raw_ck = it.get("cookies") or meta.get("cookies") or hdrs.get("Cookie") or hdrs.get("cookie") or ""
+        ck_map = parse_cookie_string(raw_ck)
+        if not ck_map:
+            continue
+        dom = ""
+        for cand in (it.get("page_url"), meta.get("page_url"), hdrs.get("Referer"), hdrs.get("Origin"), it.get("url"), it.get("id")):
+            norm = normalize_cookie_domain(str(cand or ""))
+            if norm and "mediastrmx" not in norm:
+                dom = norm
+                break
+        if not dom:
+            continue
+        bunny_exp = extract_bunny_shield_expiry(ck_map)
+        if bunny_exp is not None and bunny_exp <= int(now):
+            continue
+        cap_raw = it.get("captured_at") or meta.get("captured_at") or 0
+        try:
+            cap_ts = float(cap_raw)
+            if cap_ts > 1e12:
+                cap_ts /= 1000.0
+        except (TypeError, ValueError):
+            cap_ts = 0.0
+        score = float(bunny_exp or 0) + cap_ts + (1_000_000_000.0 if "bunny_shield" in ck_map else 0.0)
+        ua = str(
+            hdrs.get("User-Agent") or hdrs.get("user-agent")
+            or meta_hdrs.get("User-Agent") or meta_hdrs.get("user-agent") or ""
+        ).strip()
+        prev = best_by_domain.get(dom)
+        if prev is None or score > prev[0]:
+            best_by_domain[dom] = (
+                score,
+                {
+                    "domain": dom,
+                    "cookies": ck_map,
+                    "cookie_str": format_cookie_string(ck_map),
+                    "user_agent": ua,
+                    "bunny_expires": bunny_exp,
+                    "updated_at": cap_ts or now,
+                    "generation": 0,
+                },
+            )
+
+    propagated = 0
+    for dom, (_, entry) in best_by_domain.items():
+        existing = job.shared_domain_cookies.get(dom)
+        if not isinstance(existing, dict) or not existing.get("cookie_str"):
+            job.shared_domain_cookies[dom] = entry
+        active_entry = job.shared_domain_cookies[dom]
+        for it in items:
+            if not isinstance(it, dict) or not _item_belongs_to_domain(it, dom):
+                continue
+            cur_ck = parse_cookie_string(it.get("cookies") or (it.get("meta") or {}).get("cookies"))
+            if "bunny_shield" in (active_entry.get("cookies") or {}) and "bunny_shield" not in cur_ck:
+                apply_shared_domain_session_to_item(it, active_entry)
+                propagated += 1
+            elif not cur_ck:
+                apply_shared_domain_session_to_item(it, active_entry)
+                propagated += 1
+
+    if propagated:
+        doms = ", ".join(sorted(best_by_domain.keys()))
+        job.log(f"[Bunny-Shield] Tự động chia sẻ cookie từ JSON mẫu cho {propagated} link ({doms}).")
+    return propagated
+
+
 def record_session_refresh_error(job: JobState, message: str) -> None:
     """Attach a validation error onto the active session_refresh_request so the UI displays it."""
     req = getattr(job, "session_refresh_request", None)
