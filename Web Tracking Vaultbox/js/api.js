@@ -60,13 +60,16 @@ export class RelayApiClient {
 
     try {
       if (this.onRegistryStateCallback) this.onRegistryStateCallback("connecting");
-      this.registryWs = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      this.registryWs = ws;
 
-      this.registryWs.onopen = () => {
+      ws.onopen = () => {
+        if (this.registryWs !== ws) return;
         if (this.onRegistryStateCallback) this.onRegistryStateCallback("connected");
       };
 
-      this.registryWs.onmessage = (event) => {
+      ws.onmessage = (event) => {
+        if (this.registryWs !== ws) return;
         try {
           const data = JSON.parse(event.data);
           if (data.type === "servers_update" && this.onRegistryUpdateCallback) {
@@ -77,12 +80,14 @@ export class RelayApiClient {
         }
       };
 
-      this.registryWs.onclose = () => {
+      ws.onclose = () => {
+        if (this.registryWs !== ws) return;
         if (this.onRegistryStateCallback) this.onRegistryStateCallback("disconnected");
         this.scheduleRegistryReconnect();
       };
 
-      this.registryWs.onerror = () => {
+      ws.onerror = () => {
+        if (this.registryWs !== ws) return;
         if (this.onRegistryStateCallback) this.onRegistryStateCallback("error");
       };
     } catch {
@@ -106,14 +111,25 @@ export class RelayApiClient {
       this.registryReconnectTimer = null;
     }
     if (this.registryWs) {
-      try { this.registryWs.close(); } catch {}
+      const ws = this.registryWs;
       this.registryWs = null;
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      try { ws.close(1000, "client_disconnect"); } catch {}
     }
   }
 
   // ==========================================
   // ROOM WEBSOCKET (ZERO-POLLING JOB & LOG STREAMING)
   // ==========================================
+  isRoomActive(roomId) {
+    return (
+      Boolean(roomId) &&
+      this.activeRoomId === roomId &&
+      Boolean(this.roomWs) &&
+      (this.roomWs.readyState === WebSocket.OPEN || this.roomWs.readyState === WebSocket.CONNECTING)
+    );
+  }
+
   connectRoomWebSocket(roomId, onMessage, onStateChange) {
     this.disconnectRoomWebSocket();
     if (!roomId) return;
@@ -126,13 +142,16 @@ export class RelayApiClient {
 
     try {
       if (this.onRoomStateCallback) this.onRoomStateCallback("connecting");
-      this.roomWs = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      this.roomWs = ws;
 
-      this.roomWs.onopen = () => {
+      ws.onopen = () => {
+        if (this.roomWs !== ws || this.activeRoomId !== roomId) return;
         if (this.onRoomStateCallback) this.onRoomStateCallback("connected");
       };
 
-      this.roomWs.onmessage = (event) => {
+      ws.onmessage = (event) => {
+        if (this.roomWs !== ws || this.activeRoomId !== roomId) return;
         try {
           const data = JSON.parse(event.data);
           if (this.onRoomMessageCallback) {
@@ -143,7 +162,8 @@ export class RelayApiClient {
         }
       };
 
-      this.roomWs.onclose = (event) => {
+      ws.onclose = (event) => {
+        if (this.roomWs !== ws || this.activeRoomId !== roomId) return;
         if (this.onRoomStateCallback) this.onRoomStateCallback("disconnected");
         if (event && (event.reason === "purged" || event.code === 1000)) {
           return;
@@ -151,7 +171,8 @@ export class RelayApiClient {
         this.scheduleRoomReconnect(roomId);
       };
 
-      this.roomWs.onerror = () => {
+      ws.onerror = () => {
+        if (this.roomWs !== ws || this.activeRoomId !== roomId) return;
         if (this.onRoomStateCallback) this.onRoomStateCallback("error");
       };
     } catch {
@@ -176,8 +197,10 @@ export class RelayApiClient {
       this.roomReconnectTimer = null;
     }
     if (this.roomWs) {
-      try { this.roomWs.close(); } catch {}
+      const ws = this.roomWs;
       this.roomWs = null;
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      try { ws.close(1000, "room_switch"); } catch {}
     }
     this.activeRoomId = null;
   }

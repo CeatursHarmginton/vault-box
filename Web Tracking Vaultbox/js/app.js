@@ -13,6 +13,8 @@ class App {
     this.jobsMap = new Map(); // jobId -> job object
     this.selectedJobId = null;
     this.activeMobileTab = "servers";
+    this._selectSeq = 0;
+    this._copiedRoomTimer = null;
 
     // DOM Elements
     this.totalServersEl = document.getElementById("totalServersStat");
@@ -284,41 +286,87 @@ class App {
 
   async selectServer(roomId) {
     if (!roomId) return;
-    if (this.selectedRoomId === roomId && this.jobsMap.size > 0) {
+    if (this.selectedRoomId === roomId) {
       this.serverList.setActiveRoom(roomId);
-      return;
+      if (!api.isRoomActive(roomId)) {
+        this.connectRoomStream(roomId);
+      }
+      if (window.innerWidth <= 768) {
+        const jobTabBtn = document.getElementById("mobTabJob");
+        if (jobTabBtn) jobTabBtn.click();
+      }
+      if (this.jobsMap.size > 0 && this.selectedServer) {
+        return;
+      }
     }
+
+    const selectSeq = ++this._selectSeq;
     this.selectedRoomId = roomId;
     this.serverList.setActiveRoom(roomId);
     this.jobsMap.clear();
     this.selectedJobId = null;
 
-    await this.loadSelectedServerDetail();
+    // Give immediate visual feedback on click and connect WS right away
+    const summaryServer = this.servers.find((s) => s.roomId === roomId) || { roomId };
+    this.selectedServer = summaryServer;
+    this.renderServerBanner(summaryServer);
+    this.jobCard.setJobsData([]);
+    this.terminal.setLogs([]);
+
     this.connectRoomStream(roomId);
 
-    // On mobile, if a server is tapped, switch view to active job
+    // On mobile, if a server is tapped, switch view to active job immediately
     if (window.innerWidth <= 768) {
       const jobTabBtn = document.getElementById("mobTabJob");
       if (jobTabBtn) jobTabBtn.click();
     }
+
+    await this.loadSelectedServerDetail(roomId, selectSeq);
   }
 
-  async loadSelectedServerDetail() {
-    if (!this.selectedRoomId) return;
+  async loadSelectedServerDetail(targetRoomId = this.selectedRoomId, expectedSeq = this._selectSeq) {
+    if (!targetRoomId) return;
     try {
-      const data = await api.fetchServerDetail(this.selectedRoomId);
+      const data = await api.fetchServerDetail(targetRoomId);
+      if (this.selectedRoomId !== targetRoomId || expectedSeq !== this._selectSeq) {
+        return;
+      }
       this.selectedServer = data;
       this.renderServerBanner(data);
 
       const jobs = data.jobs || [];
       for (const j of jobs) {
         const jid = getJobId(j);
-        if (jid) this.jobsMap.set(jid, { ...j, jobId: jid });
+        if (jid) {
+          const existing = this.jobsMap.get(jid);
+          if (existing) {
+            this.jobsMap.set(jid, {
+              ...j,
+              ...existing,
+              logs: Array.isArray(existing.logs) && existing.logs.length > 0 ? existing.logs : (j.logs || []),
+              jobId: jid,
+            });
+          } else {
+            this.jobsMap.set(jid, { ...j, jobId: jid });
+          }
+        }
       }
       if (data.snapshot?.job) {
         const snap = data.snapshot.job;
         const jid = getJobId(snap) || String(data.snapshot.jobId || "");
-        if (jid) this.jobsMap.set(jid, { ...snap, jobId: jid });
+        if (jid) {
+          const existing = this.jobsMap.get(jid);
+          if (existing) {
+            this.jobsMap.set(jid, {
+              ...snap,
+              ...existing,
+              logs: Array.isArray(existing.logs) && existing.logs.length > 0 ? existing.logs : (snap.logs || []),
+              jobId: jid,
+            });
+          } else {
+            this.jobsMap.set(jid, { ...snap, jobId: jid });
+          }
+        }
       }
 
       const jobsList = Array.from(this.jobsMap.values());
@@ -337,7 +385,9 @@ class App {
       const logs = activeJob?.logs || data.logs || data.snapshot?.logs || [];
       this.terminal.setLogs(logs);
     } catch (err) {
-      console.warn("[Tracking] Error loading server detail:", err);
+      if (this.selectedRoomId === targetRoomId) {
+        console.warn("[Tracking] Error loading server detail:", err);
+      }
     }
   }
 
@@ -482,31 +532,88 @@ class App {
 
   renderServerBanner(server) {
     if (!this.serverBannerEl || !server) return;
+    const roomId = String(server.roomId || "");
     const isOnline = Boolean(server.online || server.colabReady);
-    const env = (server.environment || "Colab").toLowerCase();
+    const envLabel = server.environment || "Colab";
+    const env = envLabel.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    const serverDisplayName = server.serverName || server.name || roomId;
     const lastActiveText = formatRelativeTime(server.lastActive);
     const expiresInText = !isOnline && server.expiresInMs ? formatExpiresIn(server.expiresInMs) : "";
+    const socketsCount = server.sockets || 1;
+
+    // Update banner in-place when rendering the same server so buttons/text don't flicker
+    if (this.serverBannerEl.dataset.roomId === roomId && this.serverBannerEl.querySelector(".server-hero-banner")) {
+      const iconWrap = this.serverBannerEl.querySelector("#bannerStatusIconWrap");
+      if (iconWrap) {
+        const nextCls = `hero-status-icon-wrapper ${isOnline ? "online" : "offline"}`;
+        if (iconWrap.className !== nextCls) {
+          iconWrap.className = nextCls;
+          iconWrap.innerHTML = isOnline ? icons.server("icon-md") : icons.wifiOff("icon-md");
+        }
+      }
+      const nameEl = this.serverBannerEl.querySelector("#bannerServerName");
+      if (nameEl && nameEl.textContent !== serverDisplayName) nameEl.textContent = serverDisplayName;
+
+      const envEl = this.serverBannerEl.querySelector("#bannerEnvTag");
+      if (envEl) {
+        const nextEnvCls = `env-tag ${env}`;
+        if (envEl.className !== nextEnvCls) envEl.className = nextEnvCls;
+        if (envEl.textContent !== envLabel) envEl.textContent = envLabel;
+      }
+
+      const statusChip = this.serverBannerEl.querySelector("#bannerStatusChip");
+      if (statusChip) {
+        statusChip.style.color = isOnline ? "var(--ok)" : "var(--muted)";
+        statusChip.style.borderColor = isOnline ? "rgba(16,185,129,0.35)" : "";
+        const dotEl = statusChip.querySelector(".pulse-dot");
+        const txtEl = statusChip.querySelector("#bannerStatusText");
+        if (dotEl) dotEl.className = `pulse-dot ${isOnline ? "online" : "offline"}`;
+        if (txtEl && txtEl.textContent !== (isOnline ? "ONLINE" : "OFFLINE")) {
+          txtEl.textContent = isOnline ? "ONLINE" : "OFFLINE";
+        }
+      }
+
+      const lastActEl = this.serverBannerEl.querySelector("#bannerLastActive");
+      if (lastActEl && lastActEl.textContent !== lastActiveText) lastActEl.textContent = lastActiveText;
+
+      const expEl = this.serverBannerEl.querySelector("#bannerExpiryText");
+      if (expEl) {
+        expEl.style.display = expiresInText ? "" : "none";
+        const nextExp = expiresInText ? `(${expiresInText})` : "";
+        if (expEl.textContent !== nextExp) expEl.textContent = nextExp;
+      }
+
+      const sockEl = this.serverBannerEl.querySelector("#bannerSocketsCount");
+      if (sockEl && sockEl.textContent !== String(socketsCount)) sockEl.textContent = String(socketsCount);
+      return;
+    }
+
+    this.serverBannerEl.dataset.roomId = roomId;
+    if (this._copiedRoomTimer) {
+      clearTimeout(this._copiedRoomTimer);
+      this._copiedRoomTimer = null;
+    }
 
     this.serverBannerEl.innerHTML = `
       <div class="server-hero-banner">
         <div class="hero-left">
-          <div class="hero-status-icon-wrapper ${isOnline ? "online" : "offline"}">
+          <div id="bannerStatusIconWrap" class="hero-status-icon-wrapper ${isOnline ? "online" : "offline"}">
             ${isOnline ? icons.server("icon-md") : icons.wifiOff("icon-md")}
           </div>
           <div class="hero-title-area">
             <div class="hero-title-row">
-              <span class="hero-server-name">${escapeHtml(server.serverName || server.name || server.roomId)}</span>
-              <span class="env-tag ${escapeHtml(env)}">${escapeHtml(server.environment || "Colab")}</span>
-              <span class="stat-chip" style="font-size: 10.5px; padding: 2px 8px; ${isOnline ? "color:var(--ok); border-color:rgba(16,185,129,0.35);" : "color:var(--muted);"}">
+              <span id="bannerServerName" class="hero-server-name">${escapeHtml(serverDisplayName)}</span>
+              <span id="bannerEnvTag" class="env-tag ${escapeHtml(env)}">${escapeHtml(envLabel)}</span>
+              <span id="bannerStatusChip" class="stat-chip" style="font-size: 10.5px; padding: 2px 8px; ${isOnline ? "color:var(--ok); border-color:rgba(16,185,129,0.35);" : "color:var(--muted);"}">
                 <span class="pulse-dot ${isOnline ? "online" : "offline"}"></span>
-                ${isOnline ? "ONLINE" : "OFFLINE"}
+                <span id="bannerStatusText">${isOnline ? "ONLINE" : "OFFLINE"}</span>
               </span>
             </div>
             <div class="hero-details-row">
-              <span>Room: <code class="badge-code">${escapeHtml(server.roomId || "-")}</code></span>
-              <span>Last Active: <b style="color:var(--text);">${lastActiveText}</b></span>
-              ${expiresInText ? `<span style="color:var(--warning); font-weight:600;">(${escapeHtml(expiresInText)})</span>` : ""}
-              <span>Active Sockets: <b>${server.sockets || 1}</b></span>
+              <span>Room: <code class="badge-code">${escapeHtml(roomId || "-")}</code></span>
+              <span>Last Active: <b id="bannerLastActive" style="color:var(--text);">${lastActiveText}</b></span>
+              <span id="bannerExpiryText" style="color:var(--warning); font-weight:600; ${expiresInText ? "" : "display:none;"}">${expiresInText ? `(${escapeHtml(expiresInText)})` : ""}</span>
+              <span>Active Sockets: <b id="bannerSocketsCount">${socketsCount}</b></span>
             </div>
           </div>
         </div>
@@ -527,10 +634,13 @@ class App {
     const copyRoomBtn = this.serverBannerEl.querySelector("#copyRoomBtn");
     if (copyRoomBtn) {
       copyRoomBtn.addEventListener("click", () => {
-        navigator.clipboard.writeText(server.roomId || "");
+        navigator.clipboard.writeText(roomId);
         copyRoomBtn.innerHTML = `${icons.checkCircle("icon-sm")} <span>Copied ✓</span>`;
-        setTimeout(() => {
-          copyRoomBtn.innerHTML = `${icons.copy("icon-sm")} <span>Copy Room ID</span>`;
+        if (this._copiedRoomTimer) clearTimeout(this._copiedRoomTimer);
+        this._copiedRoomTimer = setTimeout(() => {
+          if (this.serverBannerEl.dataset.roomId === roomId) {
+            copyRoomBtn.innerHTML = `${icons.copy("icon-sm")} <span>Copy Room ID</span>`;
+          }
         }, 2000);
       });
     }
@@ -538,13 +648,14 @@ class App {
     const deleteServerBtn = this.serverBannerEl.querySelector("#deleteServerBtn");
     if (deleteServerBtn) {
       deleteServerBtn.addEventListener("click", () => {
-        this.handleDeleteServer(server);
+        this.handleDeleteServer(this.selectedServer || server);
       });
     }
   }
 
   renderEmptyServerState() {
     if (this.serverBannerEl) {
+      delete this.serverBannerEl.dataset.roomId;
       this.serverBannerEl.innerHTML = `
         <div class="server-hero-banner" style="justify-content: center; text-align: center; padding: 30px 20px;">
           <div style="display: flex; flex-direction: column; align-items: center; gap: 8px;">
