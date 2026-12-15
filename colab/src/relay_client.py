@@ -62,6 +62,11 @@ class _RelayRuntimeState:
         self.batch_interval: float = NO_VIEWER_BATCH_INTERVAL_SECONDS
         self.ingest_supported: bool = bool(_ingest_url())
         self.viewer_wake_event: asyncio.Event = asyncio.Event()
+        self.command_grace_until: float = 0.0
+
+    def bump_command_grace(self, seconds: float = 10.0) -> None:
+        self.command_grace_until = max(self.command_grace_until, time.monotonic() + max(0.0, seconds))
+        self.viewer_wake_event.set()
 
     def set_viewer_active(self, active: bool, *, recommended_ms: Any = None) -> None:
         prev = self.viewer_active
@@ -79,6 +84,8 @@ class _RelayRuntimeState:
             self.viewer_wake_event.set()
 
     def current_send_interval(self) -> float:
+        if not self.viewer_active and time.monotonic() < self.command_grace_until:
+            return VIEWER_BATCH_INTERVAL_SECONDS
         return self.batch_interval
 
     def current_log_threshold(self) -> int:
@@ -221,10 +228,14 @@ async def _handle_colab_control_message(
         return
     job_id = str(msg.get("jobId") or "")
     if typ == "start_transfer":
+        relay_state.bump_command_grace(10.0)
         payload = dict(msg.get("payload") or {})
         payload["jobId"] = job_id or payload.get("jobId")
         job = manager.start(payload)
-        await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job, relay_state=relay_state)
+        jid_str = str(job.job_id)
+        claiming_jobs.add(jid_str)
+        # Never block the WebSocket control reader waiting on HTTP /ingest while multiple jobs arrive.
+        asyncio.create_task(_snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job, relay_state=relay_state))
     elif typ == "cancel":
         manager.cancel(job_id)
     elif typ == "update_options":
@@ -334,9 +345,9 @@ async def _relay_loop(manager: JobManager) -> None:
             try:
                 async with websockets.connect(
                     _ws_url(),
-                    ping_interval=45,
-                    ping_timeout=20,
-                    close_timeout=5,
+                    ping_interval=20,
+                    ping_timeout=10,
+                    close_timeout=2,
                     max_size=4 * 1024 * 1024,
                     open_timeout=10,
                 ) as ws:
