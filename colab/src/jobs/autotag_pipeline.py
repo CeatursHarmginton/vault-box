@@ -159,6 +159,7 @@ async def run_autotag_batch_job(
     total_highlights_sum = 0
     total_json_bytes = 0
     hw_cores = 2
+    hw_has_gpu = False
 
     def _snapshot_files() -> list[dict[str, Any]]:
         if len(batch_files_state) <= 160:
@@ -249,7 +250,7 @@ async def run_autotag_batch_job(
                 "fileEtaSeconds": eff_file_eta,
                 "etaSeconds": eff_file_eta if eff_file_eta > 0 else batch_eta,
                 "avgInferMs": avg_ms,
-                "hasGpu": bool(st.get("accelerator") == "gpu") if "st" in locals() else False,
+                "hasGpu": hw_has_gpu,
                 "cpuCores": hw_cores,
                 "preset": preset,
                 "minScore": min_score,
@@ -261,16 +262,18 @@ async def run_autotag_batch_job(
             merge=True,
         )
 
-    _emit_telemetry("installing_autotag", active=True, overall_pct=2.0, sub_step=0, stage_label="Đang cài & nạp model ONNX CPU...")
+    _emit_telemetry("installing_autotag", active=True, overall_pct=2.0, sub_step=0, stage_label="Đang kiểm tra & nạp model ONNX...")
     job.set(status="running", step="optimizing", current_file="")
     if include_rating or include_tags:
-        job.log(f"[AI Metadata CPU] Đang kiểm tra & nạp model ONNX CPU (preset={preset}, minScore={min_score}, rating={include_rating}, tags={include_tags})...")
+        job.log(f"[AI Metadata] Đang kiểm tra & nạp model ONNX (preset={preset}, minScore={min_score}, rating={include_rating}, tags={include_tags})...")
         await asyncio.to_thread(ensure_autotag_installed, True, (preset != "fast") and include_tags)
         st = get_autotag_status()
         hw_cores = int(st.get("cpuCores") or 2)
-        job.log(f"[AI Metadata CPU] Sẵn sàng trên {hw_cores} CPU cores.")
+        hw_has_gpu = bool(st.get("accelerator") == "gpu")
+        accel_desc = f"GPU CUDA (batch={st.get('gpuBatchSize', 8)}, {hw_cores} CPU cores)" if hw_has_gpu else f"{hw_cores} CPU cores"
+        job.log(f"[AI Metadata] Sẵn sàng trên {accel_desc}.")
     else:
-        job.log("[AI Metadata CPU] Chế độ Preview/Storyboard nhanh — bỏ qua nạp model ONNX AI.")
+        job.log("[AI Metadata] Chế độ Preview/Storyboard nhanh — bỏ qua nạp model ONNX AI.")
 
     # Stage 0: Expand folders and filter video candidates
     _emit_telemetry("scanning_folders", active=True, overall_pct=3.0, sub_step=0, stage_label="Đang quét danh sách video...")
@@ -787,8 +790,8 @@ async def run_autotag_batch_job(
                 job.check_cancelled()
                 bf_entry.update({
                     "activePhase": "autotag",
-                    "stage": f"Đang quét AI trên CPU ({preset})...",
-                    "subStage": "analyzing_cpu",
+                    "stage": f"Đang quét AI trên {'GPU' if hw_has_gpu else 'CPU'} ({preset})...",
+                    "subStage": "analyzing_gpu" if hw_has_gpu else "analyzing_cpu",
                     "percent": 18.0,
                 })
                 job.set(status="running", step="optimizing", current_file=vid_name)
@@ -1186,4 +1189,4 @@ async def run_autotag_batch_job(
     if expanded_folders:
         _finish_items(job, source, expanded_folders)
     _emit_telemetry("completed", active=False, total_items=total_candidates, overall_pct=100.0, sub_step=4)
-    job.log(f"[AI Metadata CPU] Hoàn tất batch: {job.files_uploaded} video đã xuất metadata (tổng {time.monotonic() - t_pipeline_start:.1f}s).")
+    job.log(f"[AI Metadata {'GPU' if hw_has_gpu else 'CPU'}] Hoàn tất batch: {job.files_uploaded} video đã xuất metadata (tổng {time.monotonic() - t_pipeline_start:.1f}s).")

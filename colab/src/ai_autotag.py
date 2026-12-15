@@ -109,6 +109,59 @@ def _find_ffmpeg_bin(tool: str = "ffmpeg") -> str:
     return tool
 
 
+def _has_nvidia_gpu() -> bool:
+    """Return True if an NVIDIA CUDA GPU is accessible via nvidia-smi."""
+    if not shutil.which("nvidia-smi"):
+        return False
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        ).strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
+def _ensure_cuda_lib_paths() -> None:
+    """Expose pip-installed NVIDIA libs and Colab driver libs before loading ORT/FFmpeg CUDA."""
+    if os.name == "nt":
+        return
+    import importlib.util
+
+    extra_dirs: list[str] = []
+    for mod_name in (
+        "nvidia.cublas.lib",
+        "nvidia.cudnn.lib",
+        "nvidia.cuda_runtime.lib",
+        "nvidia.cufft.lib",
+        "nvidia.curand.lib",
+        "nvidia.nvjitlink.lib",
+    ):
+        try:
+            spec = importlib.util.find_spec(mod_name)
+            if spec and spec.submodule_search_locations:
+                extra_dirs.extend(str(p) for p in spec.submodule_search_locations)
+        except Exception:
+            pass
+    for sys_dir in ("/usr/lib64-nvidia", "/usr/local/nvidia/lib64", "/usr/local/cuda/lib64", "/usr/lib/x86_64-linux-gnu"):
+        if os.path.isdir(sys_dir):
+            extra_dirs.append(sys_dir)
+    if extra_dirs:
+        cur = os.environ.get("LD_LIBRARY_PATH", "")
+        merged = ":".join(dict.fromkeys([*extra_dirs, *(p for p in cur.split(":") if p)]))
+        os.environ["LD_LIBRARY_PATH"] = merged
+
+
+def _resolve_gpu_batch_size() -> int:
+    raw = str(os.environ.get("AUTOTAG_GPU_BATCH_SIZE") or "").strip()
+    if raw.isdigit():
+        return max(1, min(32, int(raw)))
+    return 8
+
+
 def is_autotag_installed() -> bool:
     import importlib.util
     return (
@@ -127,6 +180,8 @@ def _resolve_ort_runtime_info() -> tuple[list[str], int]:
         intra_threads = max(1, min(8, cores))
     providers = ["CPUExecutionProvider"]
     try:
+        if _has_nvidia_gpu():
+            _ensure_cuda_lib_paths()
         import onnxruntime as ort
         avail = list(ort.get_available_providers() or [])
         if "CUDAExecutionProvider" in avail:
@@ -147,6 +202,7 @@ def get_autotag_status() -> dict[str, Any]:
         "accelerator": "gpu" if has_cuda else "cpu",
         "cpuCores": cpu_cores,
         "intraOpThreads": intra_threads,
+        "gpuBatchSize": _resolve_gpu_batch_size() if has_cuda else 1,
         "modelsLoaded": {
             "nudenet": list(_NUDENET_CACHE.keys()),
             "mobileclip": bool(_CLIP_CACHE.get("ready")),
@@ -156,19 +212,54 @@ def get_autotag_status() -> dict[str, Any]:
     }
 
 
+def _reload_onnxruntime_after_install() -> None:
+    """Drop stale onnxruntime/nudenet modules and cached sessions after switching CPU->GPU ORT."""
+    with _MODEL_LOCK:
+        _NUDENET_CACHE.clear()
+        _CLIP_CACHE.clear()
+    for mod_name in list(sys.modules.keys()):
+        if mod_name == "onnxruntime" or mod_name.startswith("onnxruntime."):
+            sys.modules.pop(mod_name, None)
+
+
 def ensure_autotag_installed(preload_weights: bool = True, use_clip: bool = True) -> dict[str, Any]:
-    """Install lightweight CPU ONNX dependencies on demand inside Colab/Worker."""
+    """Install ONNX dependencies on demand (onnxruntime-gpu when CUDA GPU is detected, else CPU onnxruntime)."""
     with _INSTALL_LOCK:
+        has_gpu = _has_nvidia_gpu()
+        if has_gpu:
+            _ensure_cuda_lib_paths()
+
         if not is_autotag_installed():
-            logger.info("[Auto-Tag] Installing CPU ONNX dependencies (onnxruntime, opencv-python-headless, nudenet)...")
-            pkgs = [
-                "onnxruntime>=1.17.0",
+            base_pkgs = [
                 "opencv-python-headless>=4.9.0",
                 "nudenet>=3.4.0",
                 "huggingface_hub>=0.23.0",
                 "tokenizers>=0.19.0",
             ]
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *pkgs])
+            if has_gpu:
+                logger.info("[Auto-Tag] GPU detected — installing GPU ONNX dependencies (onnxruntime-gpu, nudenet)...")
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *base_pkgs])
+                # nudenet pulls CPU `onnxruntime`; replace it with `onnxruntime-gpu` so CUDAExecutionProvider is active
+                subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime"], check=False)
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "onnxruntime-gpu>=1.18.0"])
+                _ensure_cuda_lib_paths()
+                _reload_onnxruntime_after_install()
+            else:
+                logger.info("[Auto-Tag] Installing CPU ONNX dependencies (onnxruntime, opencv-python-headless, nudenet)...")
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "onnxruntime>=1.17.0", *base_pkgs])
+        elif has_gpu:
+            # Upgrade CPU-only onnxruntime to onnxruntime-gpu if GPU is available but CUDA provider is missing
+            providers, _ = _resolve_ort_runtime_info()
+            if "CUDAExecutionProvider" not in providers:
+                try:
+                    logger.info("[Auto-Tag] GPU detected with CPU-only onnxruntime — upgrading to onnxruntime-gpu...")
+                    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime"], check=False)
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "onnxruntime-gpu>=1.18.0"])
+                    _ensure_cuda_lib_paths()
+                    _reload_onnxruntime_after_install()
+                except Exception as exc:
+                    logger.warning("[Auto-Tag] Could not upgrade to onnxruntime-gpu (%s); continuing on CPU.", exc)
+
         if preload_weights:
             _get_nudenet_detector("320n")
             if use_clip:
@@ -193,7 +284,13 @@ def _create_onnx_session(model_path: str) -> Any:
         opts.add_session_config_entry("session.set_denormal_as_zero", "1")
     except Exception:
         pass
-    return ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+    try:
+        return ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+    except Exception as exc:
+        if "CUDAExecutionProvider" in providers:
+            logger.warning("[Auto-Tag] CUDAExecutionProvider failed (%s); falling back to CPUExecutionProvider.", exc)
+            return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        raise
 
 
 _create_cpu_onnx_session = _create_onnx_session
@@ -644,8 +741,11 @@ def _iter_ffmpeg_frames(
     ffmpeg = _find_ffmpeg_bin("ffmpeg")
     frame_bytes = width * height * 3
 
-    def _run_pipe(skip_noref: bool, tolerant: bool = False):
+    def _run_pipe(skip_noref: bool, tolerant: bool = False, use_cuda: bool = False):
         cmd = [ffmpeg, "-v", "error", "-nostdin", "-threads", "0"]
+        if use_cuda:
+            _ensure_cuda_lib_paths()
+            cmd.extend(["-hwaccel", "cuda"])
         if tolerant:
             cmd.extend([
                 "-err_detect", "ignore_err",
@@ -667,6 +767,7 @@ def _iter_ffmpeg_frames(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=max(frame_bytes * 4, 65536),
+            env=os.environ.copy() if use_cuda else None,
         )
         frame_q: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
         stop_ev = threading.Event()
@@ -716,11 +817,16 @@ def _iter_ffmpeg_frames(
             reader_t.join(timeout=2.0)
 
     emitted_any = False
-    for item in _run_pipe(skip_noref=True, tolerant=False):
-        emitted_any = True
-        yield item
+    if _has_nvidia_gpu():
+        for item in _run_pipe(skip_noref=False, tolerant=False, use_cuda=True):
+            emitted_any = True
+            yield item
     if not emitted_any:
-        for item in _run_pipe(skip_noref=False, tolerant=True):
+        for item in _run_pipe(skip_noref=True, tolerant=False, use_cuda=False):
+            emitted_any = True
+            yield item
+    if not emitted_any:
+        for item in _run_pipe(skip_noref=False, tolerant=True, use_cuda=False):
             emitted_any = True
             yield item
     if not emitted_any:
@@ -1706,7 +1812,10 @@ def analyze_video_autotag_sync(
             _get_mobileclip_sessions()
 
         status_now = get_autotag_status()
-        accel_label = "GPU" if status_now.get("accelerator") == "gpu" else f"CPU {status_now.get('intraOpThreads', 2)}T"
+        has_cuda = status_now.get("accelerator") == "gpu"
+        gpu_batch_size = _resolve_gpu_batch_size() if has_cuda else 1
+        use_gpu_batch = bool(has_cuda and hasattr(detector, "detect_batch") and gpu_batch_size > 1)
+        accel_label = f"GPU batch={gpu_batch_size}" if use_gpu_batch else ("GPU" if has_cuda else f"CPU {status_now.get('intraOpThreads', 2)}T")
         if progress_cb:
             progress_cb({"stage": "analyzing", "percent": 8.0, "message": f"Đang phân tích {accel_label} ({nudenet_model}, {sample_fps} fps)..."})
 
@@ -1728,6 +1837,95 @@ def analyze_video_autotag_sync(
         next_sb_t_ms = 0.0
         sb_stride = 1
         sb_samples: list[tuple[int, Image.Image]] = []
+        pending_gpu_slots: list[dict[str, Any]] = []
+        pending_infer_count = 0
+
+        def _is_explicit_dets(dets_list: list[dict[str, Any]]) -> bool:
+            return any(
+                float(d.get("score") or 0.0) >= 0.30
+                and (str(d.get("class") or "") in _EXPLICIT_HIGH_LABELS or str(d.get("class") or "") in _EXPLICIT_MID_LABELS)
+                for d in dets_list
+            )
+
+        def _append_scored_frame(
+            *,
+            f_idx: int,
+            f_t_ms: int,
+            f_bgr: np.ndarray,
+            dets_list: list[dict[str, Any]],
+            motion_tuple: tuple[float, float, float, np.ndarray],
+        ) -> None:
+            rec, _unused_gray, aux = _compute_frame_visual_record(
+                f_bgr,
+                None,
+                detector,
+                is_bgr=True,
+                precomputed_detections=dets_list,
+                precomputed_motion=motion_tuple,
+            )
+            rec["timeMs"] = f_t_ms
+            aux["small_gray"] = motion_tuple[3]
+            if use_clip and (f_idx % clip_step == 0 or rec["score"] >= 5.1):
+                rec["rgbRef"] = f_bgr[:, :, ::-1].copy()
+            frame_records.append(rec)
+            frame_aux.append(aux)
+
+        def _emit_frame_progress(force: bool = False) -> None:
+            if not progress_cb or not frame_records:
+                return
+            if not force and (len(frame_records) % 5 != 0 and len(frame_records) < expected_frames):
+                return
+            pct = min(92.0, 8.0 + (len(frame_records) / max(1, expected_frames)) * 84.0)
+            elapsed = max(0.1, time.time() - t_start)
+            fps_proc = len(frame_records) / elapsed
+            progress_cb({
+                "stage": "analyzing",
+                "percent": round(pct, 1),
+                "framesDone": len(frame_records),
+                "expectedFrames": expected_frames,
+                "fps": round(fps_proc, 1),
+                "message": f"Đang quét khung hình {len(frame_records)}/{expected_frames} ({fps_proc:.1f} fps)...",
+            })
+
+        def _flush_gpu_batch() -> None:
+            nonlocal last_detections, last_infer_explicit, analyzed_frames, reused_frames, pending_infer_count
+            if not pending_gpu_slots:
+                return
+            infer_slots = [s for s in pending_gpu_slots if s["kind"] == "infer"]
+            batch_results: list[list[dict[str, Any]]] = []
+            if infer_slots:
+                imgs = [s["bgr"] for s in infer_slots]
+                try:
+                    raw_res = detector.detect_batch(imgs, batch_size=len(imgs))
+                    if isinstance(raw_res, list) and len(raw_res) == len(imgs):
+                        batch_results = [list(r or []) for r in raw_res]
+                except Exception as exc:
+                    logger.debug("[Auto-Tag] GPU detect_batch fallback to per-frame detect (%s)", exc)
+                    batch_results = []
+                if len(batch_results) != len(imgs):
+                    batch_results = [list(detector.detect(im) or []) for im in imgs]
+
+            infer_cursor = 0
+            for slot in pending_gpu_slots:
+                if slot["kind"] == "infer":
+                    dets = batch_results[infer_cursor]
+                    infer_cursor += 1
+                    last_detections = dets
+                    last_infer_explicit = _is_explicit_dets(dets)
+                    analyzed_frames += 1
+                else:
+                    dets = last_detections or []
+                    reused_frames += 1
+                _append_scored_frame(
+                    f_idx=slot["idx"],
+                    f_t_ms=slot["t_ms"],
+                    f_bgr=slot["bgr"],
+                    dets_list=dets,
+                    motion_tuple=slot["motion_tuple"],
+                )
+            pending_gpu_slots.clear()
+            pending_infer_count = 0
+            _emit_frame_progress(force=True)
 
         for idx, t_ms, bgr in _iter_ffmpeg_frames(video_path, scaled_w, scaled_h, sample_fps, pix_fmt="bgr24"):
             if include_storyboard:
@@ -1740,67 +1938,85 @@ def analyze_video_autotag_sync(
                     if len(sb_samples) >= 144:
                         sb_samples = sb_samples[::2]
                         sb_stride *= 2
-            brightness, lap_var, motion_score, small_gray = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
+            motion_tuple = _compute_luma_blur_motion(bgr, prev_gray, is_bgr=True)
+            brightness, lap_var, motion_score, small_gray = motion_tuple
+            prev_gray = small_gray
 
-            use_cached_dets: list[dict[str, Any]] | None = None
-            if last_infer_gray is not None and last_detections is not None:
+            can_reuse = False
+            if last_infer_gray is not None and (last_detections is not None or pending_infer_count > 0):
                 dt_infer = t_ms - last_infer_time_ms
                 delta_mean = float(np.mean(np.abs(small_gray.astype(np.int16) - last_infer_gray.astype(np.int16))))
-                # Tier 1: static-scene delta reuse (existing)
+                # Tier 1: static-scene delta reuse
                 if dt_infer <= max_reuse_ms and delta_mean < delta_thresh:
-                    use_cached_dets = last_detections
-                # Tier 2: calm-region adaptive cooldown on multi-minute videos (0.5fps in low-motion non-explicit scenes, 1.0fps immediately when active)
+                    can_reuse = True
+                # Tier 2: calm-region adaptive cooldown on multi-minute videos (0.5fps in low-motion non-explicit scenes)
                 elif (
-                    expected_frames >= 20
+                    not pending_gpu_slots
+                    and expected_frames >= 20
+                    and last_detections is not None
                     and not last_infer_explicit
                     and motion_score < 0.30
                     and delta_mean < 4.5
                     and dt_infer < 2200
                 ):
-                    use_cached_dets = last_detections
+                    can_reuse = True
 
-            if use_cached_dets is not None:
-                dets = use_cached_dets
-                reused_frames += 1
+            if use_gpu_batch:
+                if can_reuse:
+                    if pending_gpu_slots:
+                        pending_gpu_slots.append({
+                            "kind": "reuse",
+                            "idx": idx,
+                            "t_ms": t_ms,
+                            "bgr": bgr.copy(),
+                            "motion_tuple": motion_tuple,
+                        })
+                    else:
+                        reused_frames += 1
+                        _append_scored_frame(
+                            f_idx=idx,
+                            f_t_ms=t_ms,
+                            f_bgr=bgr,
+                            dets_list=last_detections or [],
+                            motion_tuple=motion_tuple,
+                        )
+                        _emit_frame_progress(force=(idx + 1 >= expected_frames))
+                else:
+                    last_infer_gray = small_gray
+                    last_infer_time_ms = t_ms
+                    pending_gpu_slots.append({
+                        "kind": "infer",
+                        "idx": idx,
+                        "t_ms": t_ms,
+                        "bgr": bgr.copy(),
+                        "motion_tuple": motion_tuple,
+                    })
+                    pending_infer_count += 1
+                    if pending_infer_count >= gpu_batch_size:
+                        _flush_gpu_batch()
             else:
-                dets = detector.detect(bgr) or []
-                last_infer_gray = small_gray
-                last_infer_time_ms = t_ms
-                last_detections = dets
-                last_infer_explicit = any(
-                    float(d.get("score") or 0.0) >= 0.30
-                    and (str(d.get("class") or "") in _EXPLICIT_HIGH_LABELS or str(d.get("class") or "") in _EXPLICIT_MID_LABELS)
-                    for d in dets
+                if can_reuse:
+                    dets = last_detections or []
+                    reused_frames += 1
+                else:
+                    dets = detector.detect(bgr) or []
+                    last_infer_gray = small_gray
+                    last_infer_time_ms = t_ms
+                    last_detections = dets
+                    last_infer_explicit = _is_explicit_dets(dets)
+                    analyzed_frames += 1
+
+                _append_scored_frame(
+                    f_idx=idx,
+                    f_t_ms=t_ms,
+                    f_bgr=bgr,
+                    dets_list=dets,
+                    motion_tuple=motion_tuple,
                 )
-                analyzed_frames += 1
+                _emit_frame_progress(force=(idx + 1 >= expected_frames))
 
-            rec, prev_gray, aux = _compute_frame_visual_record(
-                bgr,
-                prev_gray,
-                detector,
-                is_bgr=True,
-                precomputed_detections=dets,
-                precomputed_motion=(brightness, lap_var, motion_score, small_gray),
-            )
-            rec["timeMs"] = t_ms
-            aux["small_gray"] = small_gray
-            if use_clip and (idx % clip_step == 0 or rec["score"] >= 5.1):
-                rec["rgbRef"] = bgr[:, :, ::-1].copy()
-            frame_records.append(rec)
-            frame_aux.append(aux)
-
-            if progress_cb and (idx % 5 == 0 or idx + 1 >= expected_frames):
-                pct = min(92.0, 8.0 + (len(frame_records) / max(1, expected_frames)) * 84.0)
-                elapsed = max(0.1, time.time() - t_start)
-                fps_proc = len(frame_records) / elapsed
-                progress_cb({
-                    "stage": "analyzing",
-                    "percent": round(pct, 1),
-                    "framesDone": len(frame_records),
-                    "expectedFrames": expected_frames,
-                    "fps": round(fps_proc, 1),
-                    "message": f"Đang quét khung hình {len(frame_records)}/{expected_frames} ({fps_proc:.1f} fps)...",
-                })
+        if use_gpu_batch:
+            _flush_gpu_batch()
 
         if audio_fut is not None:
             try:
