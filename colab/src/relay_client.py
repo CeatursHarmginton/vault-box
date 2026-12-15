@@ -21,8 +21,13 @@ from .ai_subtitles import (
 )
 
 TERMINAL = {"completed", "failed", "cancelled", "error"}
+IMMEDIATE_FLUSH_STATUSES = TERMINAL | {"interrupted", "waiting_confirmation", "waiting_target_account"}
 PROGRESS_POLL_INTERVAL = 0.5
 PROGRESS_MIN_SEND_INTERVAL = 1.0
+VIEWER_BATCH_INTERVAL_SECONDS = 2.5
+NO_VIEWER_BATCH_INTERVAL_SECONDS = 40.0
+VIEWER_LOG_FLUSH_THRESHOLD = 40
+NO_VIEWER_LOG_FLUSH_THRESHOLD = 150
 STABLE_CONNECTION_SECONDS = 15.0
 
 def _ws_url() -> str:
@@ -35,6 +40,90 @@ def _ws_url() -> str:
     scheme = "wss" if parsed.scheme == "https" else "ws"
     return urlunsplit((scheme, parsed.netloc, "/api/colab-relay/ws", f"room={quote(COLAB_RELAY_ROOM_ID)}&role=colab&token={quote(COLAB_RELAY_TOKEN)}", ""))
 
+def _ingest_url() -> str:
+    raw = (COLAB_RELAY_URL or "").strip().rstrip("/")
+    if not raw or not COLAB_RELAY_ROOM_ID or not COLAB_RELAY_TOKEN:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme if parsed.scheme in {"http", "https"} else "https"
+    return urlunsplit((scheme, parsed.netloc, "/api/colab-relay/ingest", f"room={quote(COLAB_RELAY_ROOM_ID)}&token={quote(COLAB_RELAY_TOKEN)}", ""))
+
+
+class _RelayRuntimeState:
+    """Tracks viewer presence, adaptive HTTP batch interval, and shared HTTP client."""
+
+    def __init__(self, ws: Any, http_client: Any = None, on_commands: Any = None) -> None:
+        self.ws = ws
+        self.http_client = http_client
+        self.on_commands = on_commands
+        self.viewer_active: bool = False
+        self.batch_interval: float = NO_VIEWER_BATCH_INTERVAL_SECONDS
+        self.ingest_supported: bool = bool(_ingest_url())
+        self.viewer_wake_event: asyncio.Event = asyncio.Event()
+
+    def set_viewer_active(self, active: bool, *, recommended_ms: Any = None) -> None:
+        prev = self.viewer_active
+        self.viewer_active = bool(active)
+        if recommended_ms is not None:
+            try:
+                sec = float(recommended_ms) / 1000.0
+                if sec >= 0.5:
+                    self.batch_interval = min(60.0, max(1.0, sec))
+            except (TypeError, ValueError):
+                pass
+        else:
+            self.batch_interval = VIEWER_BATCH_INTERVAL_SECONDS if self.viewer_active else NO_VIEWER_BATCH_INTERVAL_SECONDS
+        if self.viewer_active and not prev:
+            self.viewer_wake_event.set()
+
+    def current_send_interval(self) -> float:
+        return self.batch_interval
+
+    def current_log_threshold(self) -> int:
+        return VIEWER_LOG_FLUSH_THRESHOLD if self.viewer_active else NO_VIEWER_LOG_FLUSH_THRESHOLD
+
+    async def send_events(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
+        ingest_url = _ingest_url() if self.ingest_supported else ""
+        if ingest_url and self.http_client is not None:
+            try:
+                resp = await self.http_client.post(
+                    ingest_url,
+                    json={
+                        "room": COLAB_RELAY_ROOM_ID,
+                        "token": COLAB_RELAY_TOKEN,
+                        "environment": ENV_NAME,
+                        "serverName": f"VaultBox {ENV_NAME} Worker",
+                        "events": events,
+                    },
+                    timeout=8.0,
+                )
+                if resp.status_code in {404, 405, 501}:
+                    self.ingest_supported = False
+                elif resp.is_success:
+                    data = resp.json() if resp.content else {}
+                    if isinstance(data, dict):
+                        if "viewerActive" in data:
+                            self.set_viewer_active(
+                                bool(data.get("viewerActive")),
+                                recommended_ms=data.get("recommendedBatchIntervalMs"),
+                            )
+                        cmds = data.get("pendingCommands")
+                        if isinstance(cmds, list) and cmds and callable(self.on_commands):
+                            await self.on_commands(cmds)
+                    return
+            except Exception:
+                pass
+        for ev in events:
+            await self.ws.send(json.dumps(ev))
+
+    async def send_event(self, event: dict[str, Any]) -> None:
+        await self.send_events([event])
+
+
 def start_colab_relay(manager: JobManager) -> asyncio.Task | None:
     if not (_ws_url() and COLAB_RELAY_ROOM_ID and COLAB_RELAY_TOKEN):
         return None
@@ -46,6 +135,7 @@ async def _snapshot_and_start_monitor(
     monitors: dict[str, asyncio.Task],
     claiming_jobs: set[str],
     job,
+    relay_state: _RelayRuntimeState | None = None,
 ) -> None:
     jid = str(job.job_id)
     claiming_jobs.add(jid)
@@ -54,14 +144,20 @@ async def _snapshot_and_start_monitor(
         existing.cancel()
     try:
         snap_view = job.view()
-        await ws.send(json.dumps({
+        ev = {
             "type": "snapshot",
             "jobId": jid,
             "job": snap_view,
             "environment": ENV_NAME,
-        }))
+        }
+        if relay_state is not None:
+            await relay_state.send_event(ev)
+        else:
+            await ws.send(json.dumps(ev))
         if str(job.status).lower() not in TERMINAL:
-            monitors[jid] = asyncio.create_task(_monitor(ws, manager, jid, initial_view=snap_view))
+            monitors[jid] = asyncio.create_task(
+                _monitor(ws, manager, jid, initial_view=snap_view, relay_state=relay_state)
+            )
     finally:
         claiming_jobs.discard(jid)
 
@@ -71,202 +167,256 @@ async def _job_sync_and_heartbeat_loop(
     manager: JobManager,
     monitors: dict[str, asyncio.Task],
     claiming_jobs: set[str] | None = None,
+    relay_state: _RelayRuntimeState | None = None,
 ) -> None:
-    """Continuously monitors manager.jobs to detect and stream all new and active jobs."""
+    """Continuously monitors manager.jobs to detect and stream all new and active jobs (no 5s heartbeat spam)."""
     synced_terminal_jobs: set[str] = set()
     claimed = claiming_jobs if claiming_jobs is not None else set()
-    heartbeat_tick = 0
 
     while True:
         try:
             await asyncio.sleep(0.5)
-            heartbeat_tick += 1
 
-            # 1. Detect newly created or resumed jobs and launch monitors
+            # Detect newly created or resumed jobs and launch monitors
             for job_id, job in list(manager.jobs.items()):
                 st = str(job.status).lower()
                 if st not in TERMINAL:
                     if job_id in synced_terminal_jobs:
                         synced_terminal_jobs.discard(job_id)
                     if job_id not in claimed and (job_id not in monitors or monitors[job_id].done()):
-                        await _snapshot_and_start_monitor(ws, manager, monitors, claimed, job)
+                        await _snapshot_and_start_monitor(ws, manager, monitors, claimed, job, relay_state=relay_state)
                 else:
                     if job_id not in synced_terminal_jobs:
                         synced_terminal_jobs.add(job_id)
-                        await ws.send(json.dumps({
+                        ev = {
                             "type": "snapshot",
                             "jobId": job.job_id,
                             "job": job.view(),
                             "environment": ENV_NAME,
-                        }))
-
-            # 2. Periodic heartbeat every 5 seconds
-            if heartbeat_tick % 10 == 0:
-                await ws.send(json.dumps({
-                    "type": "heartbeat",
-                    "role": "colab",
-                    "environment": ENV_NAME,
-                    "serverName": f"VaultBox {ENV_NAME} Worker",
-                    "activeJobs": manager.active_job_count(),
-                    "totalJobs": len(manager.jobs),
-                    "timestamp": time.time(),
-                }))
+                        }
+                        if relay_state is not None:
+                            await relay_state.send_event(ev)
+                        else:
+                            await ws.send(json.dumps(ev))
         except asyncio.CancelledError:
             break
         except Exception:
             break
 
+async def _handle_colab_control_message(
+    ws,
+    manager: JobManager,
+    monitors: dict[str, asyncio.Task],
+    claiming_jobs: set[str],
+    relay_state: _RelayRuntimeState,
+    msg: dict[str, Any],
+) -> None:
+    typ = msg.get("type")
+    if typ in {"viewer_state", "ready"}:
+        if "active" in msg or "viewerActive" in msg:
+            relay_state.set_viewer_active(
+                bool(msg.get("active", msg.get("viewerActive", False))),
+                recommended_ms=msg.get("recommendedBatchIntervalMs"),
+            )
+        return
+    job_id = str(msg.get("jobId") or "")
+    if typ == "start_transfer":
+        payload = dict(msg.get("payload") or {})
+        payload["jobId"] = job_id or payload.get("jobId")
+        job = manager.start(payload)
+        await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job, relay_state=relay_state)
+    elif typ == "cancel":
+        manager.cancel(job_id)
+    elif typ == "update_options":
+        if msg.get("ai_request"):
+            asyncio.create_task(_handle_ws_ai_request(ws, msg))
+            return
+        job = manager.get(job_id)
+        if job:
+            raw_opts = msg.get("options") if isinstance(msg.get("options"), dict) else (msg.get("payload") or {})
+            if isinstance(raw_opts, dict):
+                opts = raw_opts.get("options") if isinstance(raw_opts.get("options"), dict) else raw_opts
+                job.update_options(opts)
+                await relay_state.send_event({
+                    "type": "progress",
+                    "jobId": job.job_id,
+                    "job": job.view(),
+                    "environment": ENV_NAME,
+                })
+    elif typ == "confirm":
+        job = manager.get(job_id)
+        if job:
+            act_str = str(msg.get("action") or "")
+            payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            if act_str == "update_options":
+                opts = (
+                    msg.get("options")
+                    if isinstance(msg.get("options"), dict)
+                    else (payload_obj.get("options") if isinstance(payload_obj.get("options"), dict) else payload_obj)
+                )
+                if isinstance(opts, dict):
+                    job.update_options(opts)
+                await relay_state.send_event({
+                    "type": "progress",
+                    "jobId": job.job_id,
+                    "job": job.view(),
+                    "environment": ENV_NAME,
+                })
+                return
+            if act_str in {"preview_approve", "preview_approve_one", "preview_regenerate", "preview_skip"}:
+                inc_opts = (
+                    msg.get("options")
+                    if isinstance(msg.get("options"), dict)
+                    else (payload_obj.get("options") if isinstance(payload_obj.get("options"), dict) else None)
+                )
+                if isinstance(inc_opts, dict) and inc_opts:
+                    job.update_options(inc_opts)
+                job.preview_action = act_str
+                job.preview_event.set()
+                return
+            if act_str == "sync_credentials":
+                from .providers.pikpak import apply_live_credentials_sync
+                sync_body = payload_obj if payload_obj else msg
+                apply_live_credentials_sync(job, sync_body)
+                return
+            if act_str == "retry_upload":
+                inc_target = (
+                    msg.get("target")
+                    if isinstance(msg.get("target"), dict)
+                    else (payload_obj.get("target") if isinstance(payload_obj, dict) else {})
+                )
+                if isinstance(inc_target, dict) and inc_target.get("credentials"):
+                    from .jobs.transfer_job import apply_retry_target_update
+                    apply_retry_target_update(job, inc_target)
+                    job.log(f"Retry upload with target account: {inc_target.get('accountId') or inc_target.get('account_id') or '-'}")
+            if act_str == "cancel":
+                job.preview_action = "cancel"
+                job.preview_event.set()
+            job.confirm_action = act_str
+            job.confirm_event.set()
+    elif typ == "ai_request":
+        asyncio.create_task(_handle_ws_ai_request(ws, msg))
+
+
 async def _relay_loop(manager: JobManager) -> None:
+    import httpx
     import websockets
 
     monitors: dict[str, asyncio.Task] = {}
     claiming_jobs: set[str] = set()
     heartbeat_task: asyncio.Task | None = None
     backoff = 2.0
-    while True:
-        connected_at = 0.0
-        try:
-            async with websockets.connect(
-                _ws_url(),
-                ping_interval=25,
-                ping_timeout=20,
-                close_timeout=5,
-                max_size=4 * 1024 * 1024,
-                open_timeout=10,
-            ) as ws:
-                connected_at = time.monotonic()
-                from .server import get_server_features
-                srv_features = get_server_features()
-                await ws.send(json.dumps({
-                    "type": "hello",
-                    "role": "colab",
-                    "environment": ENV_NAME,
-                    "envName": ENV_NAME,
-                    "serverName": f"VaultBox {ENV_NAME} Worker",
-                    "publicUrl": PUBLIC_URL,
-                    "features": srv_features,
-                }))
-                await ws.send(json.dumps({
-                    "type": "ready",
-                    "colabReady": True,
-                    "environment": ENV_NAME,
-                    "features": srv_features,
-                }))
-                print(f"[✓] Successfully connected to Cloudflare Relay room '{COLAB_RELAY_ROOM_ID}' as {ENV_NAME} Worker!", flush=True)
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as http_client:
+        while True:
+            connected_at = 0.0
+            try:
+                async with websockets.connect(
+                    _ws_url(),
+                    ping_interval=45,
+                    ping_timeout=20,
+                    close_timeout=5,
+                    max_size=4 * 1024 * 1024,
+                    open_timeout=10,
+                ) as ws:
+                    connected_at = time.monotonic()
 
-                # Send initial snapshot of active jobs first, then recent terminal jobs (up to 30 total)
-                all_jobs = sorted(
-                    list(manager.jobs.values()),
-                    key=lambda j: (0 if str(j.status).lower() not in TERMINAL else 1, -(j.updated_at or j.created_at or 0)),
-                )
-                for job in all_jobs[:30]:
-                    await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job)
-                    await asyncio.sleep(0)
+                    async def _dispatch_pending(cmds: list[dict[str, Any]]) -> None:
+                        for cmd in cmds:
+                            if isinstance(cmd, dict):
+                                await _handle_colab_control_message(ws, manager, monitors, claiming_jobs, relay_state, cmd)
 
+                    relay_state = _RelayRuntimeState(ws, http_client=http_client, on_commands=_dispatch_pending)
+
+                    from .server import get_server_features
+                    srv_features = get_server_features()
+                    await ws.send(json.dumps({
+                        "type": "hello",
+                        "role": "colab",
+                        "environment": ENV_NAME,
+                        "envName": ENV_NAME,
+                        "serverName": f"VaultBox {ENV_NAME} Worker",
+                        "publicUrl": PUBLIC_URL,
+                        "features": srv_features,
+                    }))
+                    await ws.send(json.dumps({
+                        "type": "ready",
+                        "colabReady": True,
+                        "environment": ENV_NAME,
+                        "features": srv_features,
+                    }))
+                    print(f"[✓] Successfully connected to Cloudflare Relay room '{COLAB_RELAY_ROOM_ID}' as {ENV_NAME} Worker!", flush=True)
+
+                    # Send initial snapshot of active jobs first, then recent terminal jobs (up to 30 total)
+                    all_jobs = sorted(
+                        list(manager.jobs.values()),
+                        key=lambda j: (0 if str(j.status).lower() not in TERMINAL else 1, -(j.updated_at or j.created_at or 0)),
+                    )
+                    initial_events: list[dict[str, Any]] = []
+                    for job in all_jobs[:30]:
+                        snap_view = job.view()
+                        initial_events.append({
+                            "type": "snapshot",
+                            "jobId": str(job.job_id),
+                            "job": snap_view,
+                            "environment": ENV_NAME,
+                        })
+                    if initial_events:
+                        await relay_state.send_events(initial_events)
+                    for job in all_jobs[:30]:
+                        if str(job.status).lower() not in TERMINAL:
+                            jid = str(job.job_id)
+                            existing = monitors.pop(jid, None)
+                            if existing and not existing.done():
+                                existing.cancel()
+                            monitors[jid] = asyncio.create_task(
+                                _monitor(ws, manager, jid, initial_view=job.view(), relay_state=relay_state)
+                            )
+
+                    if heartbeat_task and not heartbeat_task.done():
+                        heartbeat_task.cancel()
+                    heartbeat_task = asyncio.create_task(
+                        _job_sync_and_heartbeat_loop(ws, manager, monitors, claiming_jobs, relay_state=relay_state)
+                    )
+
+                    async for raw in ws:
+                        if connected_at and (time.monotonic() - connected_at) >= STABLE_CONNECTION_SECONDS:
+                            backoff = 2.0
+                        if isinstance(raw, (bytes, bytearray)):
+                            raw = raw.decode("utf-8", errors="ignore")
+                        raw_s = str(raw or "").strip()
+                        if not raw_s or raw_s in {"pong", "ping"}:
+                            if raw_s == "ping":
+                                await ws.send("pong")
+                            continue
+                        try:
+                            msg = json.loads(raw_s)
+                        except Exception:
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
+                        if msg.get("type") in {"pong", "ping"}:
+                            if msg.get("type") == "ping":
+                                await ws.send(json.dumps({"type": "pong"}))
+                            continue
+                        await _handle_colab_control_message(ws, manager, monitors, claiming_jobs, relay_state, msg)
+            except asyncio.CancelledError:
                 if heartbeat_task and not heartbeat_task.done():
                     heartbeat_task.cancel()
-                heartbeat_task = asyncio.create_task(_job_sync_and_heartbeat_loop(ws, manager, monitors, claiming_jobs))
-
-                async for raw in ws:
-                    if connected_at and (time.monotonic() - connected_at) >= STABLE_CONNECTION_SECONDS:
-                        backoff = 2.0
-                    msg = json.loads(raw)
-                    typ = msg.get("type")
-                    job_id = str(msg.get("jobId") or "")
-                    if typ == "start_transfer":
-                        payload = dict(msg.get("payload") or {})
-                        payload["jobId"] = job_id or payload.get("jobId")
-                        job = manager.start(payload)
-                        await _snapshot_and_start_monitor(ws, manager, monitors, claiming_jobs, job)
-                    elif typ == "cancel":
-                        manager.cancel(job_id)
-                    elif typ == "update_options":
-                        if msg.get("ai_request"):
-                            asyncio.create_task(_handle_ws_ai_request(ws, msg))
-                            continue
-                        job = manager.get(job_id)
-                        if job:
-                            raw_opts = msg.get("options") if isinstance(msg.get("options"), dict) else (msg.get("payload") or {})
-                            if isinstance(raw_opts, dict):
-                                opts = raw_opts.get("options") if isinstance(raw_opts.get("options"), dict) else raw_opts
-                                job.update_options(opts)
-                                await ws.send(json.dumps({
-                                    "type": "progress",
-                                    "jobId": job.job_id,
-                                    "job": job.view(),
-                                    "environment": ENV_NAME,
-                                }))
-                    elif typ == "confirm":
-                        job = manager.get(job_id)
-                        if job:
-                            act_str = str(msg.get("action") or "")
-                            payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
-                            if act_str == "update_options":
-                                opts = (
-                                    msg.get("options")
-                                    if isinstance(msg.get("options"), dict)
-                                    else (payload_obj.get("options") if isinstance(payload_obj.get("options"), dict) else payload_obj)
-                                )
-                                if isinstance(opts, dict):
-                                    job.update_options(opts)
-                                await ws.send(json.dumps({
-                                    "type": "progress",
-                                    "jobId": job.job_id,
-                                    "job": job.view(),
-                                    "environment": ENV_NAME,
-                                }))
-                                continue
-                            if act_str in {"preview_approve", "preview_approve_one", "preview_regenerate", "preview_skip"}:
-                                inc_opts = (
-                                    msg.get("options")
-                                    if isinstance(msg.get("options"), dict)
-                                    else (payload_obj.get("options") if isinstance(payload_obj.get("options"), dict) else None)
-                                )
-                                if isinstance(inc_opts, dict) and inc_opts:
-                                    job.update_options(inc_opts)
-                                job.preview_action = act_str
-                                job.preview_event.set()
-                                continue
-                            if act_str == "sync_credentials":
-                                from .providers.pikpak import apply_live_credentials_sync
-                                sync_body = payload_obj if payload_obj else msg
-                                apply_live_credentials_sync(job, sync_body)
-                                continue
-                            if act_str == "retry_upload":
-                                inc_target = (
-                                    msg.get("target")
-                                    if isinstance(msg.get("target"), dict)
-                                    else (payload_obj.get("target") if isinstance(payload_obj, dict) else {})
-                                )
-                                if isinstance(inc_target, dict) and inc_target.get("credentials"):
-                                    from .jobs.transfer_job import apply_retry_target_update
-                                    apply_retry_target_update(job, inc_target)
-                                    job.log(f"Retry upload with target account: {inc_target.get('accountId') or inc_target.get('account_id') or '-'}")
-                            if act_str == "cancel":
-                                job.preview_action = "cancel"
-                                job.preview_event.set()
-                            job.confirm_action = act_str
-                            job.confirm_event.set()
-                    elif typ == "ai_request":
-                        asyncio.create_task(_handle_ws_ai_request(ws, msg))
-        except asyncio.CancelledError:
-            if heartbeat_task and not heartbeat_task.done():
-                heartbeat_task.cancel()
-            _stop_monitors(monitors)
-            raise
-        except Exception as exc:
-            print(f"Cloudflare relay disconnected: {exc}", flush=True)
-            if heartbeat_task and not heartbeat_task.done():
-                heartbeat_task.cancel()
-            if connected_at and (time.monotonic() - connected_at) >= STABLE_CONNECTION_SECONDS:
-                backoff = 2.0
-            jitter = random.uniform(0.0, min(1.5, backoff * 0.25))
-            await asyncio.sleep(backoff + jitter)
-            backoff = min(backoff * 2.0, 30.0)
-        finally:
-            if heartbeat_task and not heartbeat_task.done():
-                heartbeat_task.cancel()
-            _stop_monitors(monitors)
+                _stop_monitors(monitors)
+                raise
+            except Exception as exc:
+                print(f"Cloudflare relay disconnected: {exc}", flush=True)
+                if heartbeat_task and not heartbeat_task.done():
+                    heartbeat_task.cancel()
+                if connected_at and (time.monotonic() - connected_at) >= STABLE_CONNECTION_SECONDS:
+                    backoff = 2.0
+                jitter = random.uniform(0.0, min(1.5, backoff * 0.25))
+                await asyncio.sleep(backoff + jitter)
+                backoff = min(backoff * 2.0, 30.0)
+            finally:
+                if heartbeat_task and not heartbeat_task.done():
+                    heartbeat_task.cancel()
+                _stop_monitors(monitors)
 
 def _stop_monitors(monitors: dict[str, asyncio.Task]) -> None:
     for task in list(monitors.values()):
@@ -407,7 +557,13 @@ class _JobProgressDelta:
         return payload
 
 
-async def _monitor(ws, manager: JobManager, job_id: str, initial_view: dict[str, Any] | None = None) -> None:
+async def _monitor(
+    ws,
+    manager: JobManager,
+    job_id: str,
+    initial_view: dict[str, Any] | None = None,
+    relay_state: _RelayRuntimeState | None = None,
+) -> None:
     delta = _JobProgressDelta()
     if initial_view is not None:
         delta.seed(initial_view)
@@ -428,15 +584,20 @@ async def _monitor(ws, manager: JobManager, job_id: str, initial_view: dict[str,
             job = manager.get(job_id)
             if not job:
                 return
-            is_terminal = str(job.status).lower() in TERMINAL
+            st_lower = str(job.status).lower()
+            is_terminal = st_lower in TERMINAL
             if is_terminal:
                 view = job.view()
-                await ws.send(json.dumps({
+                done_ev = {
                     "type": "done" if job.status == "completed" else "error",
                     "jobId": job_id,
                     "job": view,
                     "environment": ENV_NAME,
-                }))
+                }
+                if relay_state is not None:
+                    await relay_state.send_event(done_ev)
+                else:
+                    await ws.send(json.dumps(done_ev))
                 return
             lifecycle = (
                 getattr(job, "status", None),
@@ -445,7 +606,21 @@ async def _monitor(ws, manager: JobManager, job_id: str, initial_view: dict[str,
                 bool(getattr(job, "error", None)),
             )
             now = time.monotonic()
-            if lifecycle != last_lifecycle or (now - last_sent_at) >= PROGRESS_MIN_SEND_INTERVAL:
+            min_interval = relay_state.current_send_interval() if relay_state is not None else PROGRESS_MIN_SEND_INTERVAL
+            log_threshold = relay_state.current_log_threshold() if relay_state is not None else 999999
+            pending_new_logs = max(0, len(getattr(job, "logs", []) or []) - len(delta.sent_logs))
+            immediate_status = st_lower in IMMEDIATE_FLUSH_STATUSES
+            woken_for_viewer = bool(relay_state is not None and relay_state.viewer_wake_event.is_set())
+            if woken_for_viewer and relay_state is not None:
+                relay_state.viewer_wake_event.clear()
+
+            if (
+                lifecycle != last_lifecycle
+                or immediate_status
+                or woken_for_viewer
+                or pending_new_logs >= log_threshold
+                or (now - last_sent_at) >= min_interval
+            ):
                 view = job.view()
                 raw = json.dumps(view, sort_keys=True)
                 if raw != last_raw:
@@ -453,12 +628,16 @@ async def _monitor(ws, manager: JobManager, job_id: str, initial_view: dict[str,
                     last_lifecycle = lifecycle
                     last_sent_at = now
                     progress_job = delta.build_progress_payload(view)
-                    await ws.send(json.dumps({
+                    prog_ev = {
                         "type": "progress",
                         "jobId": job_id,
                         "job": progress_job,
                         "environment": ENV_NAME,
-                    }))
+                    }
+                    if relay_state is not None:
+                        await relay_state.send_event(prog_ev)
+                    else:
+                        await ws.send(json.dumps(prog_ev))
             await asyncio.sleep(PROGRESS_POLL_INTERVAL)
     except asyncio.CancelledError:
         raise
