@@ -34,7 +34,8 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator, Sequence
+from urllib.parse import quote
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -150,6 +151,26 @@ def is_vbx_magic(head: bytes) -> bool:
 
 def is_vbx_filename(name: str | None) -> bool:
     return str(name or "").strip().lower().endswith(".vbx")
+
+
+def build_rfc5987_content_disposition(filename: str | None, disposition: str = "attachment") -> str:
+    """Build a Latin-1-safe RFC 5987 Content-Disposition header supporting Unicode filenames."""
+    raw_name = Path(str(filename or "download").replace("\r", "").replace("\n", "")).name or "download"
+    ascii_chars: list[str] = []
+    needs_utf8 = False
+    for ch in raw_name:
+        code = ord(ch)
+        if 32 <= code <= 126 and ch not in {'"', "\\", ";"}:
+            ascii_chars.append(ch)
+        else:
+            ascii_chars.append("_")
+            if code > 126 or ch in {'"', "\\", ";"}:
+                needs_utf8 = True
+    ascii_fallback = "".join(ascii_chars).strip() or "download"
+    if not needs_utf8 and ascii_fallback == raw_name:
+        return f'{disposition}; filename="{ascii_fallback}"'
+    encoded_utf8 = quote(raw_name.encode("utf-8"), safe="!#$&+-.^_`|~")
+    return f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}"
 
 
 def make_hidden_vbx_name(seed: str | None = None) -> str:
@@ -534,11 +555,27 @@ def iter_decrypted_range_from_encrypted_stream(
 
 
 def read_vbx_header_from_file(path: str | Path, root_master_key: bytes) -> VbxHeader:
+    return read_vbx_header_from_file_with_keys(path, [root_master_key])
+
+
+def parse_vbx_header_with_keys(raw_header_bytes: bytes, candidate_keys: Sequence[bytes]) -> VbxHeader:
+    if not candidate_keys:
+        raise VbxAuthError("No decryption key available.")
+    last_err: Exception | None = None
+    for rmk in candidate_keys:
+        try:
+            return parse_vbx_header(raw_header_bytes, rmk)
+        except VbxAuthError as exc:
+            last_err = exc
+    raise VbxAuthError("Incorrect Master Password or corrupted VBX header.") from last_err
+
+
+def read_vbx_header_from_file_with_keys(path: str | Path, candidate_keys: Sequence[bytes]) -> VbxHeader:
     with open(path, "rb") as fh:
         prefix_bytes = fh.read(VBX_PREFIX_SIZE)
         prefix = parse_vbx_prefix(prefix_bytes)
         enc_hdr = fh.read(prefix.enc_header_len)
-        return parse_vbx_header(prefix_bytes + enc_hdr, root_master_key)
+        return parse_vbx_header_with_keys(prefix_bytes + enc_hdr, candidate_keys)
 
 
 def inspect_vbx_file_prefix(path: str | Path) -> VbxPrefix | None:
@@ -620,7 +657,7 @@ def encrypt_file_to_vbx(
 def decrypt_vbx_to_file(
     src_path: str | Path,
     dst_path: str | Path,
-    root_master_key: bytes,
+    root_master_key: bytes | Sequence[bytes],
     *,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> VbxHeader:
@@ -629,7 +666,12 @@ def decrypt_vbx_to_file(
     if not src.is_file():
         raise FileNotFoundError(f"Encrypted file not found: {src}")
 
-    header = read_vbx_header_from_file(src, root_master_key)
+    keys: Sequence[bytes] = (
+        [bytes(root_master_key)]
+        if isinstance(root_master_key, (bytes, bytearray))
+        else list(root_master_key)
+    )
+    header = read_vbx_header_from_file_with_keys(src, keys)
     actual_size = src.stat().st_size
     expected_size = header.encrypted_total_size
     if actual_size != expected_size:
@@ -669,10 +711,15 @@ def decrypt_vbx_to_file(
     return header
 
 
-def verify_vbx_file_integrity(path: str | Path, root_master_key: bytes) -> VbxHeader:
+def verify_vbx_file_integrity(path: str | Path, root_master_key: bytes | Sequence[bytes]) -> VbxHeader:
     """Quickly verify header, total size, first chunk, and last chunk AEAD tags."""
     src = Path(path)
-    header = read_vbx_header_from_file(src, root_master_key)
+    keys: Sequence[bytes] = (
+        [bytes(root_master_key)]
+        if isinstance(root_master_key, (bytes, bytearray))
+        else list(root_master_key)
+    )
+    header = read_vbx_header_from_file_with_keys(src, keys)
     actual_size = src.stat().st_size
     if actual_size != header.encrypted_total_size:
         raise VbxFormatError(f"VBX size mismatch: expected {header.encrypted_total_size}, got {actual_size}.")

@@ -275,11 +275,17 @@ async def run_encrypted_batch_job(
     seen_ids: set[str] = set()
 
     async def _collect_folder(provider_obj: Any, creds: dict[str, Any], folder_item: dict[str, Any], rel_prefix: str = "") -> None:
-        if hasattr(provider_obj, "list_folder"):
-            children = await provider_obj.list_folder(creds, folder_item, job)
-        else:
-            children = []
-        for ch in children or []:
+        folder_key = str(folder_item.get("id") or folder_item.get("path") or "").removeprefix("id:").strip()
+        children: list[Any] = []
+        if hasattr(provider_obj, "list_files") and folder_key:
+            res = await provider_obj.list_files(creds, folder_key)
+            if isinstance(res, dict):
+                children = list(res.get("items") or res.get("files") or [])
+            elif isinstance(res, list):
+                children = list(res)
+        elif hasattr(provider_obj, "list_folder"):
+            children = list(await provider_obj.list_folder(creds, folder_item, job) or [])
+        for ch in children:
             if not isinstance(ch, dict):
                 continue
             cname = str(ch.get("name") or ch.get("id") or "")
@@ -292,7 +298,11 @@ async def run_encrypted_batch_job(
                 cid = str(ch.get("id") or ch.get("path") or rel)
                 if cid not in seen_ids:
                     seen_ids.add(cid)
-                    expanded_items.append({**ch, "_rel_dir": rel_prefix})
+                    expanded_items.append({
+                        **ch,
+                        "_rel_dir": rel_prefix,
+                        "parent_id": str(ch.get("parent_id") or folder_key),
+                    })
 
     for it in raw_items:
         if not isinstance(it, dict):
@@ -338,10 +348,15 @@ async def run_encrypted_batch_job(
         item_out_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            dl_path = await download_with_retry(src, src_creds, item, item_in_dir, job)
+            dl_path = await download_with_retry(
+                lambda _it=item, _dir=item_in_dir: src.download_file(src_creds, _it, _dir, job),
+                progress=job,
+                label=display_name,
+            )
             job.files_downloaded += 1
             orig_size = dl_path.stat().st_size
 
+            vbx_meta: dict[str, Any] | None = None
             if crypto_mode == "encrypt":
                 if inspect_vbx_file_prefix(dl_path) is not None:
                     job.files_skipped += 1
@@ -363,6 +378,7 @@ async def run_encrypted_batch_job(
                 out_size = out_path.stat().st_size
                 res_orig_name = meta["orig_name"]
                 res_orig_mime = meta["orig_mime"]
+                vbx_meta = meta
             else:
                 if inspect_vbx_file_prefix(dl_path) is None:
                     job.files_skipped += 1
@@ -381,10 +397,14 @@ async def run_encrypted_batch_job(
 
             staged.append({
                 "item": item,
+                "src_cloud_name": item_name,
+                "orig_size": orig_size,
                 "out_path": out_path,
                 "out_name": out_name,
+                "out_size": out_size,
                 "orig_name": res_orig_name,
                 "orig_mime": res_orig_mime,
+                "vbx_meta": vbx_meta,
                 "rel_dir": str(item.get("_rel_dir") or ""),
             })
             job.optimized_files.append({
@@ -410,26 +430,70 @@ async def run_encrypted_batch_job(
 
     action = conf_mode
     if conf_mode not in {"replace", "upload_new", "auto"}:
-        action = _wait_for_confirmation(job, len(staged))
+        action = await asyncio.to_thread(_wait_for_confirmation, job, len(staged))
     if action == "cancel":
         raise JobCancelled("Cancelled at confirmation")
 
     job.set(status="running", step="uploading")
     job.files_to_upload = len(staged)
 
+    src_acct = str(source.get("accountId") or source.get("account_id") or "")
+    dst_prov = str(target.get("provider") or src_prov).lower()
+    dst_acct = str(target.get("accountId") or target.get("account_id") or src_acct)
+
     for st_entry in staged:
         job.check_cancelled()
         src_item = st_entry["item"]
         out_path: Path = st_entry["out_path"]
         rel = f"{st_entry['rel_dir']}/{st_entry['out_name']}".strip("/") if st_entry["rel_dir"] else st_entry["out_name"]
+        folder: dict[str, Any] = {}
         if action == "replace" and hasattr(dst, "replace_file"):
             source_ref = {**src_item, "name": st_entry["out_name"]}
-            await dst.replace_file(dst_creds, out_path, source_ref, job)
+            res_up = await dst.replace_file(dst_creds, out_path, source_ref, job)
         else:
             folder = _item_target_folder(target.get("folder") or {}, src_item) if options.get("destination_mode") != "custom" else (target.get("folder") or {})
             target_ref = _upload_target(folder, rel, options)
-            await dst.upload_file(dst_creds, out_path, target_ref, job)
+            res_up = await dst.upload_file(dst_creds, out_path, target_ref, job)
         job.files_uploaded += 1
         job.completed_items.append(src_item)
-        job.uploaded_files.append(st_entry["out_name"])
-        job.log(f"[Encrypted Pool:{action}] Saved {st_entry['out_name']}")
+        saved_name = str((res_up or {}).get("name") if isinstance(res_up, dict) else "" or st_entry["out_name"]) or st_entry["out_name"]
+        if isinstance(job.uploaded_files, set):
+            job.uploaded_files.add(saved_name)
+        else:
+            job.uploaded_files.append(saved_name)
+
+        src_fid = str(src_item.get("real_file_id") or src_item.get("id") or src_item.get("path") or "").removeprefix("id:").strip()
+        dst_fid = str((res_up or {}).get("id") if isinstance(res_up, dict) else "").removeprefix("id:").strip()
+        item_src_acct = str(src_item.get("accountId") or src_item.get("account_id") or src_acct)
+        item_dst_acct = dst_acct or item_src_acct
+        src_parent = str(src_item.get("parent_id") or (source.get("folder") or {}).get("id") or "").removeprefix("id:").strip()
+        dst_parent = (
+            src_parent
+            if (action == "replace" and hasattr(dst, "replace_file"))
+            else str((folder or {}).get("id") or (folder or {}).get("path") or src_parent).removeprefix("id:").strip()
+        )
+        eff_mode = "replace" if (action == "replace" and hasattr(dst, "replace_file")) else "upload_new"
+        job.metadata_carryovers.append({
+            "id": f"enc:{src_fid or st_entry['src_cloud_name']}->{dst_fid or saved_name}:{eff_mode}",
+            "transform": "encrypted",
+            "crypto_mode": crypto_mode,
+            "mode": eff_mode,
+            "vbx_meta": st_entry.get("vbx_meta"),
+            "src": {
+                "provider": src_prov,
+                "account_id": item_src_acct,
+                "parent_id": src_parent,
+                "file_id": src_fid,
+                "name": st_entry["src_cloud_name"],
+                "size": int(st_entry.get("orig_size") or 0),
+            },
+            "dst": {
+                "provider": dst_prov,
+                "account_id": item_dst_acct,
+                "parent_id": dst_parent,
+                "file_id": dst_fid,
+                "name": saved_name,
+                "size": int(st_entry.get("out_size") or 0),
+            },
+        })
+        job.log(f"[Encrypted Pool:{action}] Saved {saved_name}")
