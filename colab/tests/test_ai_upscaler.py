@@ -2625,6 +2625,113 @@ def test_halo_free_gpu_joint_deblur_conditioning_invariants():
     assert float(y_out[0, 0, 32, 19]) > float(y_in[0, 0, 32, 19]) + 0.015
 
 
+def test_high_end_gpu_tiers_sota_models_and_quality_options():
+    # 1. Verify all new SOTA models exist in MODEL_ZOO and map cleanly
+    expected_sota = (
+        "4xNomosWebPhoto_RealPLKSR",
+        "4xRealWebPhoto_v4_dat2",
+        "4xNomosUniDAT2_multijpg_ldl_sharp",
+        "4xNomos8kHAT-L_otf",
+    )
+    for k in expected_sota:
+        assert k in ai_upscaler.MODEL_ZOO
+        assert k in ai_upscaler.MODEL_PRESET_OPTIONS
+        assert ai_upscaler.normalize_model_preset_key(f"{k} (Description)") == k
+
+    for k in ("4xRealWebPhoto_v4_dat2", "4xNomosUniDAT2_multijpg_ldl_sharp", "4xNomos8kHAT-L_otf"):
+        assert k in ai_upscaler.TRANSFORMER_MODELS
+        assert k in ai_upscaler.HEAVY_MODELS
+    assert "4xNomosWebPhoto_RealPLKSR" not in ai_upscaler.TRANSFORMER_MODELS
+    assert "4xNomosWebPhoto_RealPLKSR" not in ai_upscaler.HEAVY_MODELS
+
+    # 2. CUDA GPU tier profiling: T4 (standard) vs L4 (pro) vs A100 40GB / H100 80GB (ultra)
+    t4 = ai_upscaler.detect_cuda_tier_profile("Tesla T4", 15 * 1024**3, cc_major=7, cc_minor=5)
+    assert t4["tier"] == "standard"
+    assert t4["supportsBf16"] is False
+    assert t4["supportsTf32"] is False
+    assert t4["batchCaps"] == {"heavy": 8, "x4": 16, "x2": 20}
+    assert t4["imageNoTileMaxPx"] == 1280 * 1280
+
+    l4 = ai_upscaler.detect_cuda_tier_profile("NVIDIA L4", 24 * 1024**3, cc_major=8, cc_minor=9)
+    assert l4["tier"] == "pro"
+    assert l4["isFastGpu"] is True
+    assert l4["supportsBf16"] is True
+    assert l4["supportsTf32"] is True
+    assert l4["isAdaOrHopper"] is True
+    assert l4["batchCaps"] == {"heavy": 12, "x4": 24, "x2": 32}
+    assert l4["imageNoTileMaxPx"] == 2560 * 1440
+
+    a100 = ai_upscaler.detect_cuda_tier_profile("NVIDIA A100-SXM4-40GB", 40 * 1024**3, cc_major=8, cc_minor=0)
+    assert a100["tier"] == "ultra"
+    assert a100["supportsBf16"] is True
+    assert a100["batchCaps"] == {"heavy": 20, "x4": 36, "x2": 48}
+    assert a100["pinnedInGb"] == 4.5
+
+    h100 = ai_upscaler.detect_cuda_tier_profile("NVIDIA H100 80GB HBM3", 80 * 1024**3, cc_major=9, cc_minor=0)
+    assert h100["tier"] == "ultra"
+    assert h100["isAdaOrHopper"] is True
+    assert h100["batchCaps"] == {"heavy": 28, "x4": 48, "x2": 64}
+    assert h100["imageNoTileMaxPx"] == 3840 * 2160
+
+    g4 = ai_upscaler.detect_cuda_tier_profile("NVIDIA RTX PRO 6000 Blackwell Server Edition", 96 * 1024**3, cc_major=12, cc_minor=0)
+    assert g4["tier"] == "ultra"
+    assert g4["supportsBf16"] is True
+    assert g4["supportsTf32"] is True
+    assert g4["isAdaOrHopper"] is True
+    assert g4["batchCaps"] == {"heavy": 32, "x4": 56, "x2": 72}
+    assert g4["pinnedInGb"] == 6.0
+    assert g4["imageNoTileMaxPx"] == 4096 * 2160
+    assert ai_upscaler.detect_cuda_tier_profile("NVIDIA RTX PRO 6000 Blackwell Server Edition", 0)["tier"] == "ultra"
+
+    # 3. Quality-tier auto model scaling for higher-end GPUs while preserving T4 defaults
+    m_t4, _, _ = ai_upscaler.choose_auto_model(
+        640, 360, "1080p", 1800, 0.08, "Tesla T4", 0.4, quality_tier="auto"
+    )
+    assert m_t4 == "realesr-general-x4v3"
+
+    m_l4, _, _ = ai_upscaler.choose_auto_model(
+        640, 360, "1080p", 1800, 0.08, "NVIDIA L4", 0.4, quality_tier="auto"
+    )
+    assert m_l4 == "4xNomosWebPhoto_RealPLKSR"
+
+    m_a100_short_restore, _, _ = ai_upscaler.choose_auto_model(
+        640, 360, "1080p", 2400, 0.05, "NVIDIA A100", 0.4, is_restoration=True, quality_tier="auto"
+    )
+    assert m_a100_short_restore == "4xRealWebPhoto_v4_dat2"
+
+    m_h100_photo, _, _ = ai_upscaler.choose_auto_model(
+        640, 360, "2160p (4K)", 1, 0.12, "NVIDIA H100", 0.4, quality_tier="auto"
+    )
+    assert m_h100_photo == "4xNomos8kHAT-L_otf"
+
+    m_h100_2x_restore, _, _ = ai_upscaler.choose_auto_model(
+        1280, 720, "1440p (2K)", 3600, 0.06, "NVIDIA H100", 0.4, quality_tier="auto"
+    )
+    assert m_h100_2x_restore == "2xNomosUni_esrgan_multijpg"
+
+    # Explicit quality_tier="ultra" works regardless of GPU
+    m_forced_ultra, _, _ = ai_upscaler.choose_auto_model(
+        640, 360, "1080p", 1, 0.12, "Tesla T4", 0.4, quality_tier="ultra"
+    )
+    assert m_forced_ultra == "4xNomos8kHAT-L_otf"
+
+    # 4. Option parsing & UI wiring checks
+    parsed_def = ai_upscaler.parse_upscale_options({})
+    assert parsed_def["quality_tier"] == "auto"
+    parsed_ultra = ai_upscaler.parse_upscale_options({
+        "quality_tier": "ultra (Cực đại — Transformer DAT2 / HAT-L)",
+    })
+    assert parsed_ultra["quality_tier"] == "ultra"
+
+    colab_js = _read_colab_js()
+    assert "AI_UPSCALE_QUALITY_TIER_OPTIONS" in colab_js
+    assert "optUpscaleQualityTier" in colab_js
+    assert "quality_tier: upQualityTier" in colab_js
+    assert "4xNomosWebPhoto_RealPLKSR" in colab_js
+    assert "4xNomos8kHAT-L_otf" in colab_js
+
+
+
 
 
 

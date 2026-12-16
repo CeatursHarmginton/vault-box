@@ -38,9 +38,13 @@ MODEL_PRESET_OPTIONS: tuple[str, ...] = (
     "2xNomosUni_span_multijpg_ldl",
     "2xNomosUni_compact_otf_medium",
     "4xNomosUni_span_multijpg",
+    "4xNomosWebPhoto_RealPLKSR",
     "realesr-general-x4v3",
     "2xNomosUni_esrgan_multijpg",
     "4xNomos8kSC",
+    "4xRealWebPhoto_v4_dat2",
+    "4xNomosUniDAT2_multijpg_ldl_sharp",
+    "4xNomos8kHAT-L_otf",
     "RealESRGAN_x2plus",
     "RealESRGAN_x4plus",
 )
@@ -70,7 +74,16 @@ SIZE_PROFILE_OPTIONS: tuple[str, ...] = (
 ENCODER_CHOICE_OPTIONS: tuple[str, ...] = (
     "auto (GPU h264_nvenc tương thích mọi máy)",
     "GPU hevc_nvenc (H.265 nhẹ hơn ~35%)",
+    "GPU av1_nvenc (L4 / RTX 40 siêu nét & tiết kiệm)",
     "libx264 (CPU)",
+    "libx265 (CPU H.265 cho A100 / H100 không có NVENC)",
+)
+
+QUALITY_TIER_OPTIONS: tuple[str, ...] = (
+    "auto (Tự động theo GPU — Nâng chất lượng trên L4/A100/H100)",
+    "balanced (Cân bằng tốc độ & độ nét)",
+    "high (Ưu tiên chi tiết cao — PLKSR / ESRGAN)",
+    "ultra (Cực đại — Transformer DAT2 / HAT-L)",
 )
 
 TORCH_COMPILE_OPTIONS: tuple[str, ...] = (
@@ -79,7 +92,18 @@ TORCH_COMPILE_OPTIONS: tuple[str, ...] = (
     "off (Tắt)",
 )
 
-HEAVY_MODELS = {"2xNomosUni_esrgan_multijpg", "4xNomos8kSC", "RealESRGAN_x2plus", "RealESRGAN_x4plus"}
+TRANSFORMER_MODELS = {
+    "4xNomos8kSC",
+    "4xRealWebPhoto_v4_dat2",
+    "4xNomosUniDAT2_multijpg_ldl_sharp",
+    "4xNomos8kHAT-L_otf",
+}
+
+HEAVY_MODELS = {
+    "2xNomosUni_esrgan_multijpg",
+    "RealESRGAN_x2plus",
+    "RealESRGAN_x4plus",
+} | TRANSFORMER_MODELS
 
 MODEL_ZOO: dict[str, dict[str, str]] = {
     "2xLiveActionV1_SPAN": {
@@ -98,6 +122,10 @@ MODEL_ZOO: dict[str, dict[str, str]] = {
         "url": "https://huggingface.co/Phips/4xNomosUni_span_multijpg/resolve/main/4xNomosUni_span_multijpg.safetensors",
         "filename": "4xNomosUni_span_multijpg.safetensors",
     },
+    "4xNomosWebPhoto_RealPLKSR": {
+        "url": "https://huggingface.co/Phips/4xNomosWebPhoto_RealPLKSR/resolve/main/4xNomosWebPhoto_RealPLKSR.safetensors",
+        "filename": "4xNomosWebPhoto_RealPLKSR.safetensors",
+    },
     "realesr-general-x4v3": {
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
         "filename": "realesr-general-x4v3.pth",
@@ -111,6 +139,18 @@ MODEL_ZOO: dict[str, dict[str, str]] = {
     "4xNomos8kSC": {
         "url": "https://github.com/Phhofm/models/raw/main/4xNomos8kSC/4xNomos8kSC.pth",
         "filename": "4xNomos8kSC.pth",
+    },
+    "4xRealWebPhoto_v4_dat2": {
+        "url": "https://huggingface.co/Phips/4xRealWebPhoto_v4_dat2/resolve/main/4xRealWebPhoto_v4_dat2.safetensors",
+        "filename": "4xRealWebPhoto_v4_dat2.safetensors",
+    },
+    "4xNomosUniDAT2_multijpg_ldl_sharp": {
+        "url": "https://huggingface.co/Phips/4xNomosUniDAT2_multijpg_ldl_sharp/resolve/main/4xNomosUniDAT2_multijpg_ldl_sharp.safetensors",
+        "filename": "4xNomosUniDAT2_multijpg_ldl_sharp.safetensors",
+    },
+    "4xNomos8kHAT-L_otf": {
+        "url": "https://huggingface.co/Phips/4xNomos8kHAT-L_otf/resolve/main/4xNomos8kHAT-L_otf.safetensors",
+        "filename": "4xNomos8kHAT-L_otf.safetensors",
     },
     "RealESRGAN_x2plus": {
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
@@ -1023,7 +1063,15 @@ def load_upscale_model(
         return descriptor
 
     is_cuda = dev_type == "cuda"
-    target_dtype = torch.float16 if (fp16 and is_cuda and descriptor.supports_half) else torch.float32
+    if is_cuda:
+        if use_bf16:
+            target_dtype = torch.bfloat16
+        elif fp16 and descriptor.supports_half:
+            target_dtype = torch.float16
+        else:
+            target_dtype = torch.float32
+    else:
+        target_dtype = torch.float32
     descriptor.to(device=device, dtype=target_dtype)
     if isinstance(getattr(descriptor.model, "mean", None), torch.Tensor):
         descriptor.model.mean = descriptor.model.mean.to(device=device, dtype=target_dtype)
@@ -1154,6 +1202,110 @@ def get_video_metadata(video_path: Path) -> tuple[int, int, str, float, float, i
     return w, h, fps_str, fps_val, duration, nb_frames, bpp
 
 
+def normalize_quality_tier(raw: Any) -> str:
+    """Normalize AI quality tier to 'auto', 'balanced', 'high', or 'ultra'."""
+    low = str(raw or "").strip().lower()
+    if not low or low.startswith("auto"):
+        return "auto"
+    if low.startswith("ultra") or "cực đại" in low or "dat2" in low or "hat" in low:
+        return "ultra"
+    if low.startswith("high") or "cao" in low or "plksr" in low or "esrgan" in low:
+        return "high"
+    if low.startswith("balanced") or "cân bằng" in low or "standard" in low or "fast" in low:
+        return "balanced"
+    return "auto"
+
+
+def detect_cuda_tier_profile(
+    gpu_name: str,
+    vram_bytes: int = 0,
+    cc_major: int = 0,
+    cc_minor: int = 0,
+) -> dict[str, Any]:
+    """
+    Classify CUDA GPU capability tier (`standard` / `pro` / `ultra`) and return hardware-tuned
+    precision, batch caps, pinned memory ceiling, and image tile thresholds.
+    """
+    upper_dev = str(gpu_name or "").upper()
+    vram_gb = float(vram_bytes) / (1024 ** 3) if vram_bytes > 0 else 0.0
+
+    is_ultra = bool(
+        vram_gb >= 38.0
+        or any(
+            tag in upper_dev
+            for tag in (
+                "A100", "H100", "H200", "B200", "B100", "GB200",
+                "A800", "H800", "A6000", "RTX 6000", "PRO 6000", "BLACKWELL",
+                "L40",
+            )
+        )
+    )
+    is_pro = bool(
+        not is_ultra
+        and (
+            vram_gb >= 20.0
+            or any(tag in upper_dev for tag in ("L4", "4090", "3090", "5090", "5080", "4080", "A10", "A30", "A40", "PRO 5000", "PRO 4500"))
+        )
+    )
+    tier = "ultra" if is_ultra else ("pro" if is_pro else "standard")
+    is_fast_gpu = bool(is_ultra or is_pro or "V100" in upper_dev)
+
+    if cc_major > 0:
+        supports_ampere = cc_major >= 8
+        is_ada_or_hopper = cc_major >= 9 or (cc_major == 8 and cc_minor >= 9)
+    else:
+        supports_ampere = bool(
+            is_ultra
+            or is_pro
+            or any(tag in upper_dev for tag in ("A100", "H100", "H200", "B200", "L4", "3090", "3080", "4090", "4080", "4070", "5090", "5080", "A10", "A30", "A40", "L40", "PRO 6000", "BLACKWELL"))
+        )
+        is_ada_or_hopper = any(tag in upper_dev for tag in ("L4", "4090", "4080", "4070", "H100", "H200", "B200", "5090", "5080", "L40", "PRO 6000", "BLACKWELL"))
+
+    if tier == "ultra":
+        is_96g = vram_gb >= 90.0 or any(tag in upper_dev for tag in ("PRO 6000", "BLACKWELL", "96GB"))
+        is_80g = is_96g or vram_gb >= 70.0 or any(tag in upper_dev for tag in ("H100", "H200", "B200", "80GB"))
+        if is_96g:
+            batch_caps = {"heavy": 32, "x4": 56, "x2": 72}
+            pinned_in_gb = 6.0
+            image_no_tile_max_px = 4096 * 2160
+        elif is_80g:
+            batch_caps = {"heavy": 28, "x4": 48, "x2": 64}
+            pinned_in_gb = 4.5
+            image_no_tile_max_px = 3840 * 2160
+        else:
+            batch_caps = {"heavy": 20, "x4": 36, "x2": 48}
+            pinned_in_gb = 4.5
+            image_no_tile_max_px = 2880 * 1800
+        image_tile_size = 896
+        image_tile_pad = 32
+    elif tier == "pro":
+        batch_caps = {"heavy": 12, "x4": 24, "x2": 32}
+        pinned_in_gb = 3.0
+        image_no_tile_max_px = 2560 * 1440
+        image_tile_size = 640
+        image_tile_pad = 24
+    else:
+        batch_caps = {"heavy": 8, "x4": 16, "x2": 20}
+        pinned_in_gb = 1.5
+        image_no_tile_max_px = 1280 * 1280
+        image_tile_size = 512
+        image_tile_pad = 16
+
+    return {
+        "tier": tier,
+        "vramGb": round(vram_gb, 1),
+        "isFastGpu": is_fast_gpu,
+        "supportsBf16": supports_ampere,
+        "supportsTf32": supports_ampere,
+        "isAdaOrHopper": is_ada_or_hopper,
+        "batchCaps": batch_caps,
+        "pinnedInGb": pinned_in_gb,
+        "imageNoTileMaxPx": image_no_tile_max_px,
+        "imageTileSize": image_tile_size,
+        "imageTilePad": image_tile_pad,
+    }
+
+
 def choose_auto_model(
     in_w: int,
     in_h: int,
@@ -1165,6 +1317,8 @@ def choose_auto_model(
     *,
     is_restoration: bool = False,
     sharpness_metrics: tuple[float, float, float] | None = None,
+    quality_tier: str = "balanced",
+    vram_bytes: int = 0,
 ) -> tuple[str, float, str]:
     in_short = min(in_w, in_h)
     t_short = target_short_pixels(res_choice)
@@ -1174,8 +1328,15 @@ def choose_auto_model(
     else:
         scale_needed = 2.0
 
-    upper_dev = gpu_name.upper()
-    fast_gpu = any(tag in upper_dev for tag in ("A100", "L4", "V100", "H100", "4090", "3090"))
+    cuda_prof = detect_cuda_tier_profile(gpu_name, vram_bytes)
+    fast_gpu = bool(cuda_prof["isFastGpu"])
+    gpu_tier = str(cuda_prof["tier"])
+    norm_q_tier = normalize_quality_tier(quality_tier)
+    if norm_q_tier == "auto":
+        eff_q_tier = "ultra" if gpu_tier == "ultra" else ("high" if gpu_tier == "pro" else "balanced")
+    else:
+        eff_q_tier = norm_q_tier
+
     frames = est_frames if est_frames else 1800
     is_optically_soft = bool(
         sharpness_metrics is not None
@@ -1184,18 +1345,64 @@ def choose_auto_model(
     )
 
     if scale_needed >= 2.6:
-        # `4xNomos8kSC` (18.5M Swin-Conv-UNet) is ideal for single still photos (`est_frames == 1`),
-        # whereas for video (`est_frames != 1`):
-        # - Blurry / Fake-HD restored / heavily compressed sources use `4xNomosUni_span_multijpg`
-        #   (fast ~40 FPS shift-equivariant SPAN 4x trained on `down_up` + multi-kernel resize + JPEG Q40)
-        #   so details are reconstructed crisply instead of getting smoothed out by Compact WDN denoise.
-        # - Clean low-res clips or ultra-long T4 jobs use `realesr-general-x4v3` with gentle denoise.
         if est_frames == 1:
+            if eff_q_tier == "ultra":
+                if is_restoration or (0 < bpp < 0.075) or is_optically_soft:
+                    return (
+                        "4xNomosUniDAT2_multijpg_ldl_sharp",
+                        default_dn,
+                        f"Ảnh tĩnh cần phục hồi/khử nén {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng DAT2 Sharp Ultra",
+                    )
+                return (
+                    "4xNomos8kHAT-L_otf",
+                    default_dn,
+                    f"Ảnh tĩnh chất lượng cực đại {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng HAT-L Transformer",
+                )
+            if eff_q_tier == "high":
+                if is_restoration or (0 < bpp < 0.075) or is_optically_soft:
+                    return (
+                        "4xRealWebPhoto_v4_dat2",
+                        default_dn,
+                        f"Ảnh tĩnh cần khôi phục {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng RealWebPhoto DAT2",
+                    )
+                return (
+                    "4xNomosUniDAT2_multijpg_ldl_sharp",
+                    default_dn,
+                    f"Ảnh tĩnh sắc nét cao {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng DAT2 Sharp",
+                )
             return (
                 "4xNomos8kSC",
                 default_dn,
                 f"Ảnh tĩnh cần phóng lớn {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng mạng 4x Swin-UNet chi tiết cao",
             )
+
+        if eff_q_tier == "ultra":
+            if (is_restoration or (0 < bpp < 0.075) or is_optically_soft) and frames <= 4500:
+                return (
+                    "4xRealWebPhoto_v4_dat2",
+                    default_dn,
+                    f"GPU Pro/Ultra · Khôi phục video {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng RealWebPhoto DAT2 Transformer",
+                )
+            if frames <= 2400:
+                return (
+                    "4xNomosUniDAT2_multijpg_ldl_sharp",
+                    default_dn,
+                    f"GPU Pro/Ultra · Clip ngắn {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng DAT2 Sharp chi tiết cao",
+                )
+            return (
+                "4xNomosWebPhoto_RealPLKSR",
+                default_dn,
+                f"GPU Pro/Ultra · Phóng {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng RealPLKSR chi tiết cao & tốc độ tối ưu",
+            )
+
+        if eff_q_tier == "high":
+            if frames <= 90000 or fast_gpu:
+                return (
+                    "4xNomosWebPhoto_RealPLKSR",
+                    default_dn,
+                    f"Chất lượng cao · Phóng {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng RealPLKSR khử mờ & tái tạo chi tiết",
+                )
+
         is_ultra_long_slow_gpu = bool(not fast_gpu and frames > 90000)
         if not is_ultra_long_slow_gpu:
             if is_restoration:
@@ -1223,12 +1430,29 @@ def choose_auto_model(
             f"Cần phóng lớn {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng Compact 4x tốc độ cao + khử nhiễu nhẹ (denoise={auto_dn:.2f})",
         )
 
-    if not fast_gpu and (frames > 90000 or (in_w * in_h >= 1920 * 1000 and frames > 18000)):
+    if not fast_gpu and eff_q_tier == "balanced" and (frames > 90000 or (in_w * in_h >= 1920 * 1000 and frames > 18000)):
         return (
             "2xNomosUni_compact_otf_medium",
             default_dn,
             f"Video tải nặng ({in_w}x{in_h}, {frames} frames) phóng {scale_needed:.1f}x → dùng Compact 2x siêu tốc để kịp thời gian Colab",
         )
+
+    needs_2x_restore = bool(is_restoration or (0 < bpp < 0.075) or is_optically_soft)
+    high_res_target = bool(t_short is not None and t_short >= 1440)
+    if eff_q_tier == "ultra":
+        if est_frames == 1 or needs_2x_restore or (high_res_target and frames <= 18000):
+            return (
+                "2xNomosUni_esrgan_multijpg",
+                default_dn,
+                f"GPU Pro/Ultra · Phóng {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng ESRGAN 2x tái tạo vân chi tiết cao",
+            )
+    elif eff_q_tier == "high":
+        if est_frames == 1 or (needs_2x_restore and frames <= 18000):
+            return (
+                "2xNomosUni_esrgan_multijpg",
+                default_dn,
+                f"Chất lượng cao · Phóng {scale_needed:.1f}x ({in_short}p → {res_choice}) → dùng ESRGAN 2x khử bệt & giữ nét sâu",
+            )
 
     if is_restoration:
         return (
@@ -1403,8 +1627,11 @@ def resize_sr_gpu(sr: Any, out_h: int, out_w: int) -> Any:
                 return F.interpolate(sr, size=(out_h, out_w), mode="bicubic", align_corners=False)
             raise
     if dev_type == "cuda":
-        # Match Video2X.ipynb native FP16 CUDA bicubic interpolation (avoids 3x full-HD FP32 copies per batch).
-        return F.interpolate(sr, size=(out_h, out_w), mode="bicubic", align_corners=False)
+        # Match Video2X.ipynb native FP16/BF16 CUDA bicubic interpolation (avoids 3x full-HD FP32 copies per batch).
+        try:
+            return F.interpolate(sr, size=(out_h, out_w), mode="bicubic", align_corners=False)
+        except RuntimeError:
+            return F.interpolate(sr.float(), size=(out_h, out_w), mode="bicubic", align_corners=False).to(sr.dtype)
     return F.interpolate(sr.float(), size=(out_h, out_w), mode="bicubic", align_corners=False).to(sr.dtype)
 
 
@@ -1478,6 +1705,42 @@ def nvenc_available(codec_name: str = "h264_nvenc") -> bool:
     ]
     res = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=os.environ.copy())
     return res.returncode == 0
+
+
+def nvenc_hq_supported(codec_name: str, preset_name: str = "p6") -> bool:
+    """Probe whether the active FFmpeg + NVIDIA driver accepts HQ lookahead + temporal AQ flags."""
+    ensure_nvidia_lib_paths()
+    test_cmd = [
+        "ffmpeg", "-v", "error",
+        "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1",
+        "-pix_fmt", "yuv420p",
+        "-c:v", codec_name,
+        "-preset", preset_name,
+        "-rc", "vbr",
+        "-rc-lookahead", "24",
+        "-spatial-aq", "1",
+        "-temporal-aq", "1",
+        "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, env=os.environ.copy())
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def ffmpeg_cpu_encoder_available(codec_name: str) -> bool:
+    test_cmd = [
+        "ffmpeg", "-v", "error",
+        "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1",
+        "-pix_fmt", "yuv420p",
+        "-c:v", codec_name, "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, env=os.environ.copy())
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def _calibrate_tpu_batch(
@@ -1676,6 +1939,12 @@ def parse_upscale_options(options: dict[str, Any] | None) -> dict[str, Any]:
         or opts.get("torchCompileMode")
         or "auto (Bật cho video >= 1500 frames)"
     ).strip()
+    quality_tier = normalize_quality_tier(
+        opts.get("quality_tier")
+        or opts.get("upscale_quality_tier")
+        or opts.get("qualityTier")
+        or "auto"
+    )
     start_time = str(opts.get("start_time") or opts.get("startTime") or "00:00:00").strip() or "00:00:00"
     raw_strategy = (
         opts.get("upscale_strategy")
@@ -1704,6 +1973,7 @@ def parse_upscale_options(options: dict[str, Any] | None) -> dict[str, Any]:
         "size_profile": size_profile,
         "encoder_choice": encoder_choice,
         "torch_compile_mode": torch_compile_mode,
+        "quality_tier": quality_tier,
         "clean_temp_and_cache": _bool("clean_temp_and_cache", "cleanTempAndCache", True),
         "delete_uploaded_source_in_colab": _bool("delete_uploaded_source_in_colab", "deleteUploadedSourceInColab", False),
         "preview_seconds": _float("preview_seconds", "previewSeconds", 0.0, 0.0, 86400.0),
@@ -2295,15 +2565,31 @@ def process_single_video(
     is_tpu = bool(not has_cuda and tpu_hw["hasTpu"])
     if not has_cuda and not is_tpu and not cfg["allow_cpu_upscale"]:
         raise RuntimeError(
-            "Colab Server chưa bật GPU/TPU Runtime. Vui lòng vào Runtime > Change runtime type > chọn T4 GPU hoặc TPU v5e-1 để chạy AI Video Upscale."
+            "Colab Server chưa bật GPU/TPU Runtime. Vui lòng vào Runtime > Change runtime type > chọn GPU (T4 / L4 / A100 / H100) hoặc TPU v5e-1 để chạy AI Video Upscale."
         )
 
     tpu_rt: dict[str, Any] | None = None
+    cuda_profile = detect_cuda_tier_profile("CPU", 0)
     if has_cuda:
         device = torch.device("cuda")
         torch.backends.cudnn.benchmark = True
         gpu_name_str = torch.cuda.get_device_name(0)
-        vram_total_bytes = torch.cuda.get_device_properties(0).total_memory
+        dev_props = torch.cuda.get_device_properties(0)
+        vram_total_bytes = dev_props.total_memory
+        cuda_profile = detect_cuda_tier_profile(
+            gpu_name_str,
+            vram_total_bytes,
+            cc_major=int(getattr(dev_props, "major", 0) or 0),
+            cc_minor=int(getattr(dev_props, "minor", 0) or 0),
+        )
+        if cuda_profile["supportsTf32"]:
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                if hasattr(torch, "set_float32_matmul_precision"):
+                    torch.set_float32_matmul_precision("high")
+            except Exception:
+                pass
         accel_kind = "gpu"
     elif is_tpu:
         tpu_rt = _init_tpu_runtime(log_fn=log_fn)
@@ -2324,9 +2610,16 @@ def process_single_video(
     model_preset = cfg["model_preset"]
     use_fp16 = bool(cfg["use_fp16"] and has_cuda)
     use_bf16 = bool(cfg["use_fp16"] and is_tpu)
+    cuda_bf16_hw = bool(
+        has_cuda
+        and cuda_profile["supportsBf16"]
+        and hasattr(torch.cuda, "is_bf16_supported")
+        and torch.cuda.is_bf16_supported()
+    )
     resource_target_pct = cfg["resource_target_pct"]
     batch_size = cfg["batch_size"]
     torch_compile_mode = cfg["torch_compile_mode"]
+    quality_tier = cfg.get("quality_tier", "auto")
     size_profile = cfg["size_profile"]
     encoder_choice = cfg["encoder_choice"]
     overwrite_output = cfg["overwrite_output"]
@@ -2366,6 +2659,8 @@ def process_single_video(
             denoise_strength,
             is_restoration=did_pre_downscale,
             sharpness_metrics=src_sharpness,
+            quality_tier=quality_tier,
+            vram_bytes=vram_total_bytes,
         )
         if auto_reason:
             log_fn(f"[MODEL] Auto chọn {selected_model} | {auto_reason}")
@@ -2540,6 +2835,7 @@ def process_single_video(
         )
         model_dtype = torch.bfloat16 if use_bf16 else torch.float32
     else:
+        cuda_use_bf16 = bool(use_fp16 and cuda_bf16_hw and selected_model in TRANSFORMER_MODELS)
         model = load_upscale_model(
             selected_model,
             device=device,
@@ -2547,14 +2843,25 @@ def process_single_video(
             dn_strength=eff_denoise,
             weights_dir=weights_dir,
             log_fn=log_fn,
+            use_bf16=cuda_use_bf16,
         )
-        model_dtype = torch.float16 if (use_fp16 and model.supports_half) else torch.float32
+        supports_half = bool(getattr(model, "supports_half", True))
+        if has_cuda and use_fp16 and not cuda_use_bf16 and not supports_half and cuda_bf16_hw:
+            cuda_use_bf16 = True
+            model.to(device=device, dtype=torch.bfloat16)
+            if isinstance(getattr(getattr(model, "model", None), "mean", None), torch.Tensor):
+                model.model.mean = model.model.mean.to(device=device, dtype=torch.bfloat16)
+        model_dtype = (
+            torch.bfloat16
+            if (has_cuda and cuda_use_bf16)
+            else (torch.float16 if (use_fp16 and supports_half) else torch.float32)
+        )
     out_w, out_h = compute_target_dims(in_w, in_h, model.scale, target_resolution)
 
     use_channels_last = False
-    # Skip NHWC `channels_last` on Swin-Conv-UNet (`4xNomos8kSC`), whose internal `einops.rearrange`
-    # window-attention blocks force repeated NHWC <-> NCHW contiguous copies on every layer.
-    if has_cuda and model_dtype == torch.float16 and "Nomos8kSC" not in selected_model:
+    # Skip NHWC `channels_last` on Transformer/window-attention models (`Nomos8kSC`, `DAT2`, `HAT-L`),
+    # whose internal rearrange/permute blocks force repeated NHWC <-> NCHW contiguous copies on every layer.
+    if has_cuda and model_dtype in (torch.float16, torch.bfloat16) and selected_model not in TRANSFORMER_MODELS:
         try:
             model.model.to(memory_format=torch.channels_last)
             with torch.inference_mode():
@@ -2615,12 +2922,13 @@ def process_single_video(
             budget = vram_total_bytes * (target_pct / 100.0)
             usable_extra = max(0.0, (budget - peak_1) * 0.90)
             raw_b = 1 + int(usable_extra // per_frame)
+            batch_caps = cuda_profile["batchCaps"]
             if selected_model in HEAVY_MODELS:
-                max_cap = 8
+                max_cap = int(batch_caps["heavy"])
             elif model.scale == 4:
-                max_cap = 16
+                max_cap = int(batch_caps["x4"])
             else:
-                max_cap = 20
+                max_cap = int(batch_caps["x2"])
             if est_frames and est_frames > 0:
                 max_cap = min(max_cap, max(4, est_frames))
             cand = max(1, min(raw_b, max_cap))
@@ -2721,8 +3029,13 @@ def process_single_video(
     out_pool_bytes = num_out_slots * batch_out_bytes
     rem_in_budget = max(batch_in_bytes * 4, ram_pool_budget - out_pool_bytes)
     total_est_batches = ((est_frames + eff_batch - 1) // eff_batch) if (est_frames and est_frames > 0) else 64
-    num_in_slots = max(4, min(total_est_batches + 2, int(rem_in_budget // max(1, batch_in_bytes)), 96))
-    max_pinned_in = max(3, min(num_in_slots, int((1.5 * (1024 ** 3)) // max(1, batch_in_bytes)))) if has_cuda else 0
+    max_in_slot_cap = 128 if cuda_profile["isFastGpu"] else 96
+    num_in_slots = max(4, min(total_est_batches + 2, int(rem_in_budget // max(1, batch_in_bytes)), max_in_slot_cap))
+    pinned_ceiling_bytes = min(
+        float(cuda_profile["pinnedInGb"]) * (1024 ** 3),
+        max(float(batch_in_bytes) * 3.0, float(ram_pool_budget) * 0.45),
+    )
+    max_pinned_in = max(3, min(num_in_slots, int(pinned_ceiling_bytes // max(1, batch_in_bytes)))) if has_cuda else 0
 
     in_slots_pool: list[tuple[Any, Any]] = []
     out_slots_pool: list[tuple[Any, Any]] = []
@@ -2770,17 +3083,23 @@ def process_single_video(
     )
     use_scale_cuda = bool(scale_cuda_vf)
     exceeds_h264_nvenc_max = max(out_w, out_h) > 4096
-    want_hevc = ("hevc_nvenc" in encoder_choice) or exceeds_h264_nvenc_max
-    if has_cuda and want_hevc and nvenc_available("hevc_nvenc"):
-        nvenc_codec = "hevc_nvenc"
-    else:
-        nvenc_codec = "h264_nvenc"
-    use_nvenc = (
-        has_cuda
-        and (not encoder_choice.startswith("libx264"))
-        and (nvenc_codec == "hevc_nvenc" or not exceeds_h264_nvenc_max)
-        and nvenc_available(nvenc_codec)
-    )
+    low_enc = encoder_choice.lower()
+    want_av1 = "av1_nvenc" in low_enc
+    want_hevc = ("hevc_nvenc" in low_enc) or exceeds_h264_nvenc_max
+    want_cpu_x265 = "libx265" in low_enc
+    want_cpu_only = low_enc.startswith("libx264") or want_cpu_x265
+
+    nvenc_codec = ""
+    if has_cuda and not want_cpu_only:
+        if want_av1 and nvenc_available("av1_nvenc"):
+            nvenc_codec = "av1_nvenc"
+        elif (want_hevc or want_av1) and nvenc_available("hevc_nvenc"):
+            nvenc_codec = "hevc_nvenc"
+        elif not exceeds_h264_nvenc_max and nvenc_available("h264_nvenc"):
+            nvenc_codec = "h264_nvenc"
+        elif nvenc_available("hevc_nvenc"):
+            nvenc_codec = "hevc_nvenc"
+    use_nvenc = bool(nvenc_codec)
 
     short_out = min(out_w, out_h)
     long_out = max(out_w, out_h)
@@ -2819,25 +3138,35 @@ def process_single_video(
             max_br, buf_br = ("6M", "12M")
 
     cpu_cores = os.cpu_count() or 2
-    dec_threads = min(8, max(2, cpu_cores // 3)) if (not use_nvdec and cpu_cores >= 12) else 0
-    enc_threads = min(16, max(2, cpu_cores - 4)) if (not use_nvenc and cpu_cores >= 12) else 0
-    cpu_preset = "faster" if cpu_cores >= 16 else "veryfast"
+    dec_threads = min(8, max(2, cpu_cores // 3)) if (not use_nvdec and cpu_cores >= 8) else 0
+    enc_threads = min(16, max(2, cpu_cores - 2)) if (not use_nvenc and cpu_cores >= 8) else 0
+    if size_profile.startswith("Chất lượng lưu trữ") and (cuda_profile["isFastGpu"] or cpu_cores >= 8):
+        cpu_preset = "slow" if cpu_cores >= 12 else "medium"
+    elif cuda_profile["isFastGpu"] and cpu_cores >= 8:
+        cpu_preset = "medium"
+    else:
+        cpu_preset = "faster" if cpu_cores >= 16 else "veryfast"
+    use_cpu_x265 = bool(not use_nvenc and want_cpu_x265 and ffmpeg_cpu_encoder_available("libx265"))
+    cpu_codec_name = "libx265" if use_cpu_x265 else "libx264"
 
     dec_short = (
         "NVDEC+scale_cuda"
         if use_scale_cuda
         else ("NVDEC" if use_nvdec else (f"CPU({dec_threads}t)" if dec_threads > 0 else "CPU"))
     )
-    enc_short = nvenc_codec if use_nvenc else (f"libx264({enc_threads}t)" if enc_threads > 0 else "libx264")
+    enc_short = nvenc_codec if use_nvenc else (f"{cpu_codec_name}({enc_threads}t)" if enc_threads > 0 else cpu_codec_name)
     if is_tpu:
         prec_str = "BF16+XLA" if use_bf16 else "FP32+XLA"
         pipe_str = f"{dec_short} -> TPU MXU -> {enc_short}"
         vram_reserved_gb = _get_tpu_hbm_used_gb(tpu_rt)
     else:
-        prec_str = (
-            f"{'FP16+NHWC' if use_channels_last else ('FP16' if model_dtype == torch.float16 else 'FP32')}"
-            f"{'+Compile' if compiled_callable is not None else ''}"
-        )
+        if model_dtype == torch.bfloat16:
+            base_prec = "BF16+NHWC" if use_channels_last else "BF16"
+        elif model_dtype == torch.float16:
+            base_prec = "FP16+NHWC" if use_channels_last else "FP16"
+        else:
+            base_prec = "TF32" if (has_cuda and cuda_profile["supportsTf32"]) else "FP32"
+        prec_str = f"{base_prec}{'+Compile' if compiled_callable is not None else ''}"
         pipe_str = f"{dec_short} -> Tensor Cores -> {enc_short}" if has_cuda else f"{dec_short} -> PyTorch -> {enc_short}"
         vram_reserved_gb = (torch.cuda.memory_reserved(device) / (1024 ** 3)) if has_cuda else 0.0
 
@@ -2903,16 +3232,35 @@ def process_single_video(
     )
 
     if use_nvenc:
+        nv_preset = "p4"
+        nv_hq_args: list[str] = []
+        if cuda_profile["isFastGpu"]:
+            cand_preset = "p7" if size_profile.startswith("Chất lượng lưu trữ") else "p6"
+            if nvenc_hq_supported(nvenc_codec, cand_preset):
+                nv_preset = cand_preset
+                nv_hq_args = ["-rc-lookahead", "24", "-temporal-aq", "1"]
         video_enc_opts = [
             "-c:v", nvenc_codec,
-            "-preset", "p4",
+            "-preset", nv_preset,
             "-rc", "vbr",
             "-cq", str(nv_cq),
             "-b:v", "0",
             "-maxrate", max_br,
             "-bufsize", buf_br,
+            *nv_hq_args,
             "-spatial-aq", "1",
             "-aq-strength", "8",
+            "-pix_fmt", "yuv420p",
+        ]
+    elif use_cpu_x265:
+        x265_params = f"log-level=error:pools={enc_threads}" if enc_threads > 0 else "log-level=error"
+        video_enc_opts = [
+            "-c:v", "libx265",
+            "-preset", cpu_preset,
+            "-x265-params", x265_params,
+            "-crf", str(min(28, cpu_crf + 2)),
+            "-maxrate", max_br,
+            "-bufsize", buf_br,
             "-pix_fmt", "yuv420p",
         ]
     else:
@@ -3914,11 +4262,39 @@ def process_single_image(
     is_tpu = bool(not has_cuda and tpu_hw["hasTpu"])
     tpu_rt = _init_tpu_runtime(log_fn=log_fn) if is_tpu else None
     device = torch.device("cuda") if has_cuda else (tpu_rt["device"] if tpu_rt is not None else torch.device("cpu"))
-    gpu_name_str = torch.cuda.get_device_name(0) if has_cuda else (str(tpu_rt["tpuName"]) if tpu_rt is not None else "CPU")
+    cuda_profile = detect_cuda_tier_profile("CPU", 0)
+    vram_total_bytes = 0
+    if has_cuda:
+        gpu_name_str = torch.cuda.get_device_name(0)
+        dev_props = torch.cuda.get_device_properties(0)
+        vram_total_bytes = int(dev_props.total_memory)
+        cuda_profile = detect_cuda_tier_profile(
+            gpu_name_str,
+            vram_total_bytes,
+            cc_major=int(getattr(dev_props, "major", 0) or 0),
+            cc_minor=int(getattr(dev_props, "minor", 0) or 0),
+        )
+        if cuda_profile["supportsTf32"]:
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                if hasattr(torch, "set_float32_matmul_precision"):
+                    torch.set_float32_matmul_precision("high")
+            except Exception:
+                pass
+    else:
+        gpu_name_str = str(tpu_rt["tpuName"]) if tpu_rt is not None else "CPU"
     use_fp16 = bool(cfg["use_fp16"] and has_cuda)
     use_bf16 = bool(cfg["use_fp16"] and is_tpu)
+    cuda_bf16_hw = bool(
+        has_cuda
+        and cuda_profile["supportsBf16"]
+        and hasattr(torch.cuda, "is_bf16_supported")
+        and torch.cuda.is_bf16_supported()
+    )
     denoise_strength = cfg["denoise_strength"]
     model_preset = cfg["model_preset"]
+    quality_tier = cfg.get("quality_tier", "auto")
     size_profile = cfg["size_profile"]
 
     file_size = cur_input.stat().st_size
@@ -3942,6 +4318,8 @@ def process_single_image(
             denoise_strength,
             is_restoration=did_pre_downscale,
             sharpness_metrics=None if did_pre_downscale else raw_img_sharpness,
+            quality_tier=quality_tier,
+            vram_bytes=vram_total_bytes,
         )
     else:
         selected_model = norm_preset
@@ -3963,7 +4341,8 @@ def process_single_image(
         )
         model_dtype = torch.bfloat16 if use_bf16 else torch.float32
     else:
-        cache_key = (selected_model, round(eff_denoise, 3), use_fp16)
+        cuda_use_bf16 = bool(use_fp16 and cuda_bf16_hw and selected_model in TRANSFORMER_MODELS)
+        cache_key = (selected_model, round(eff_denoise, 3), bool(use_fp16), bool(cuda_use_bf16))
         if model_cache is not None and cache_key in model_cache:
             model = model_cache[cache_key]
         else:
@@ -3974,10 +4353,22 @@ def process_single_image(
                 dn_strength=eff_denoise,
                 weights_dir=weights_dir,
                 log_fn=log_fn,
+                use_bf16=cuda_use_bf16,
             )
+            supports_half = bool(getattr(model, "supports_half", True))
+            if has_cuda and use_fp16 and not cuda_use_bf16 and not supports_half and cuda_bf16_hw:
+                cuda_use_bf16 = True
+                model.to(device=device, dtype=torch.bfloat16)
+                if isinstance(getattr(getattr(model, "model", None), "mean", None), torch.Tensor):
+                    model.model.mean = model.model.mean.to(device=device, dtype=torch.bfloat16)
             if model_cache is not None:
                 model_cache[cache_key] = model
-        model_dtype = torch.float16 if (use_fp16 and model.supports_half) else torch.float32
+        supports_half = bool(getattr(model, "supports_half", True))
+        model_dtype = (
+            torch.bfloat16
+            if (has_cuda and cuda_use_bf16)
+            else (torch.float16 if (use_fp16 and supports_half) else torch.float32)
+        )
 
     out_w, out_h = compute_target_dims(in_w, in_h, model.scale, target_resolution)
 
@@ -4029,10 +4420,15 @@ def process_single_image(
             inp = torch.from_numpy(rgb_arr).to(device=device).permute(2, 0, 1).unsqueeze(0).to(dtype=model_dtype).div_(255.0)
             if img_deblur_strength > 0.0:
                 inp = apply_joint_deblur_conditioning(inp, img_deblur_strength)
-            use_tiled = (in_w * in_h > 1280 * 1280) or not has_cuda
+            no_tile_cap = int(cuda_profile["imageNoTileMaxPx"])
+            if selected_model in TRANSFORMER_MODELS:
+                no_tile_cap = min(no_tile_cap, 1920 * 1080)
+            use_tiled = (in_w * in_h > no_tile_cap) or not has_cuda
+            img_tile = int(cuda_profile["imageTileSize"]) if has_cuda else 512
+            img_pad = int(cuda_profile["imageTilePad"]) if has_cuda else 16
             try:
                 if use_tiled:
-                    sr = infer_tiled_single(model, inp, tile=512, pad=16)
+                    sr = infer_tiled_single(model, inp, tile=img_tile, pad=img_pad)
                 else:
                     sr = model(inp)
             except RuntimeError as oom_exc:
@@ -4045,8 +4441,9 @@ def process_single_image(
 
         sr_resized = resize_sr_gpu(sr, out_h, out_w)
         del sr
+        sr_out = sr_resized.float() if sr_resized.dtype == torch.bfloat16 else sr_resized
         out_rgb_u8 = (
-            sr_resized.clamp(0.0, 1.0)
+            sr_out.clamp(0.0, 1.0)
             .mul(255.0)
             .round()
             .to(torch.uint8)
@@ -4055,7 +4452,7 @@ def process_single_image(
             .cpu()
             .numpy()
         )
-        del sr_resized
+        del sr_resized, sr_out
 
         if alpha_arr is not None:
             alpha_dev = torch.device("cpu") if is_tpu else device
