@@ -39,8 +39,13 @@ def _is_vaultdata_rel(path_str: str) -> bool:
     return "VAULTDATA" in parts
 
 
-def _is_supported_video(name: str) -> bool:
-    return Path(str(name or "")).suffix.lower() in VIDEO_EXTENSIONS
+def _is_supported_video(name: str, item: dict[str, Any] | None = None) -> bool:
+    if isinstance(item, dict) and (item.get("is_encrypted") or str(item.get("media_kind") or "").lower() == "video"):
+        return True
+    lower = str(name or "").lower()
+    if lower.endswith(".vbx"):
+        return True
+    return Path(lower).suffix.lower() in VIDEO_EXTENSIONS
 
 
 def _opt_bool(opts: dict[str, Any], *keys: str, default: bool = False) -> bool:
@@ -672,6 +677,8 @@ async def run_autotag_batch_job(
                             if not found:
                                 raise FileNotFoundError(f"Downloaded video missing for {vid_name}")
                             actual = found[0]
+                        from .encrypted_pipeline import auto_decrypt_if_vbx_sync
+                        actual, _, _ = await asyncio.to_thread(auto_decrypt_if_vbx_sync, actual, options, item_tmp, job)
                         return actual, int(actual.stat().st_size)
 
                     def _download_looks_bad(path_obj: Path, actual_bytes: int) -> str:

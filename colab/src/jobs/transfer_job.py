@@ -834,6 +834,22 @@ async def run_transfer(job: JobState) -> None:
                 )
             job.set(status="completed", step="completed")
             return
+        if str(options.get("optimize_mode") or "").strip().lower() == "encrypted" or bool(options.get("encrypted")):
+            from .encrypted_pipeline import run_encrypted_batch_job
+            await run_encrypted_batch_job(job, dirs, source, target, options, src, dst)
+            job.log(
+                f"Done: Encrypted Pool processed {job.files_uploaded}/{job.files_to_download} item(s) "
+                f"(skipped {job.files_skipped} item(s))"
+            )
+            _log_skip_summary(job)
+            if job.failed_items and not job.completed_items and job.files_skipped == 0:
+                raise ProviderFailure(
+                    "ENCRYPTED_POOL_FAILED",
+                    f"All {len(job.failed_items)} item(s) failed during Encrypted Pool processing",
+                    {"failedItems": job.failed_items[:5]},
+                )
+            job.set(status="completed", step="completed")
+            return
         if options.get("optimize_image") and (len(pending_items) > 1 or options.get("upscale")):
             await _run_optimized_batches(job, dirs, source, target, options, src, dst)
             job.log(f"Done: Downloaded {job.files_downloaded}/{job.files_to_download} file(s), Uploaded {job.files_uploaded}/{job.files_to_upload} file(s) (skipped {job.files_skipped} file(s))")
@@ -1220,6 +1236,10 @@ async def run_transfer(job: JobState) -> None:
                         while True:
                             attempt_gen = await wait_for_retry_gate(job)
                             try:
+                                live_opts_up = _live_options(job, options)
+                                if live_opts_up.get("encrypt_file") or live_opts_up.get("encryptFile"):
+                                    from .encrypted_pipeline import encrypt_transfer_outputs_sync
+                                    await asyncio.to_thread(encrypt_transfer_outputs_sync, upload_root, None, live_opts_up, job)
                                 active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
                                 result = await active_dst.upload_folder(target.get("credentials") or {}, upload_root, _upload_target(target.get("folder") or {}, "", options), job)
                                 if not getattr(job, "_waiting_for_account", False):
@@ -3379,6 +3399,11 @@ async def _upload_outputs(job: JobState, target: dict[str, Any], options: dict[s
     files = [p for p in upload_root.rglob("*") if p.is_file()]
     if not files:
         raise ProviderFailure("UPLOAD_FAILED", "No files staged for upload", {"root": str(upload_root)})
+    live_opts = _live_options(job, options)
+    if live_opts.get("encrypt_file") or live_opts.get("encryptFile"):
+        from .encrypted_pipeline import encrypt_transfer_outputs_sync
+        await asyncio.to_thread(encrypt_transfer_outputs_sync, upload_root, files, live_opts, job)
+        files = [p for p in upload_root.rglob("*") if p.is_file()]
     item_type = item.get("type") or ("folder" if item.get("is_folder") else "file")
     shared_gate = getattr(job, "_upload_gate", None)
     if len(files) == 1 and item_type != "folder":
@@ -3827,8 +3852,13 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
             return
 
 async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options: dict[str, Any], dst: Any, path: Path) -> dict[str, Any]:
-    file_sz = path.stat().st_size if path.exists() else 0
     live_opts = _live_options(job, options)
+    if live_opts.get("encrypt_file") or live_opts.get("encryptFile"):
+        from .encrypted_pipeline import encrypt_transfer_outputs_sync
+        _, enc_outs = await asyncio.to_thread(encrypt_transfer_outputs_sync, path.parent, [path], live_opts, job)
+        if enc_outs and enc_outs[0].is_file():
+            path = enc_outs[0]
+    file_sz = path.stat().st_size if path.exists() else 0
     if _is_auto_skip_enabled(live_opts) and not live_opts.get("replace"):
         checker = _get_target_checker(job, dst, target, live_opts)
         if await checker.relative_path_exists(path.name, live_opts, expected_size=file_sz if path.exists() else None):

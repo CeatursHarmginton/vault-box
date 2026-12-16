@@ -12,6 +12,7 @@ SECRET_KEYS = (
     "token", "cookie", "authorization", "access", "refresh", "secret",
     "ndus", "bdstoken", "jstoken", "auth_key", "app_hash",
     "session", "kv_file", "salt", "telegram_auth", "license_key",
+    "vbx_rmk", "rmk", "encrypt_key", "password",
 )
 
 def require_token(authorization: str | None = Header(default=None)) -> None:

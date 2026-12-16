@@ -577,6 +577,8 @@ class JobState:
                 for k, v in self.payload.items():
                     if k in ("source", "target") and isinstance(v, dict):
                         safe_payload[k] = {sk: sv for sk, sv in v.items() if sk not in ("credentials", "shared_domain_cookies")}
+                    elif k == "options" and isinstance(v, dict):
+                        safe_payload[k] = {ok: ov for ok, ov in v.items() if ok not in ("vbx_rmk_b64", "encrypt_rmk_b64", "password", "master_password")}
                     else:
                         safe_payload[k] = v
 
