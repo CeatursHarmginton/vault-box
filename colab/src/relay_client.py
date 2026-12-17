@@ -29,6 +29,7 @@ NO_VIEWER_BATCH_INTERVAL_SECONDS = 40.0
 VIEWER_LOG_FLUSH_THRESHOLD = 40
 NO_VIEWER_LOG_FLUSH_THRESHOLD = 150
 STABLE_CONNECTION_SECONDS = 15.0
+ACTIVE_JOB_KEEPALIVE_SECONDS = 45.0
 
 def _ws_url() -> str:
     raw = (COLAB_RELAY_URL or "").strip().rstrip("/")
@@ -63,6 +64,7 @@ class _RelayRuntimeState:
         self.ingest_supported: bool = bool(_ingest_url())
         self.viewer_wake_event: asyncio.Event = asyncio.Event()
         self.command_grace_until: float = 0.0
+        self.last_activity_sent_at: float = time.monotonic()
 
     def bump_command_grace(self, seconds: float = 10.0) -> None:
         self.command_grace_until = max(self.command_grace_until, time.monotonic() + max(0.0, seconds))
@@ -111,6 +113,7 @@ class _RelayRuntimeState:
                 if resp.status_code in {404, 405, 501}:
                     self.ingest_supported = False
                 elif resp.is_success:
+                    self.last_activity_sent_at = time.monotonic()
                     data = resp.json() if resp.content else {}
                     if isinstance(data, dict):
                         if "viewerActive" in data:
@@ -126,6 +129,7 @@ class _RelayRuntimeState:
                 pass
         for ev in events:
             await self.ws.send(json.dumps(ev))
+        self.last_activity_sent_at = time.monotonic()
 
     async def send_event(self, event: dict[str, Any]) -> None:
         await self.send_events([event])
@@ -185,9 +189,11 @@ async def _job_sync_and_heartbeat_loop(
             await asyncio.sleep(0.5)
 
             # Detect newly created or resumed jobs and launch monitors
+            has_active_job = False
             for job_id, job in list(manager.jobs.items()):
                 st = str(job.status).lower()
                 if st not in TERMINAL:
+                    has_active_job = True
                     if job_id in synced_terminal_jobs:
                         synced_terminal_jobs.discard(job_id)
                     if job_id not in claimed and (job_id not in monitors or monitors[job_id].done()):
@@ -205,6 +211,13 @@ async def _job_sync_and_heartbeat_loop(
                             await relay_state.send_event(ev)
                         else:
                             await ws.send(json.dumps(ev))
+            if (
+                has_active_job
+                and relay_state is not None
+                and (time.monotonic() - relay_state.last_activity_sent_at) >= ACTIVE_JOB_KEEPALIVE_SECONDS
+            ):
+                await ws.send(json.dumps({"type": "heartbeat"}))
+                relay_state.last_activity_sent_at = time.monotonic()
         except asyncio.CancelledError:
             break
         except Exception:

@@ -481,7 +481,11 @@ class JobState:
     def view(self) -> dict[str, Any]:
         from ..utils.media_converter import is_auto_convert_enabled
         from ..video_editor.job_runner import is_video_edit_payload
-        options = dict(self.payload.get("options") or {}) if isinstance(self.payload, dict) else {}
+        raw_options = dict(self.payload.get("options") or {}) if isinstance(self.payload, dict) else {}
+        options = {
+            k: v for k, v in raw_options.items()
+            if k not in {"_vd_pool", "_ai_index_hints", "_vd_pool_repatriation"}
+        }
         is_edit = is_video_edit_payload(self.payload if isinstance(self.payload, dict) else None)
         if is_edit:
             phases = ["download", "convert", "upload"]
