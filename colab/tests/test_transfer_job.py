@@ -9458,6 +9458,104 @@ def test_drive_oauth_autonomous_direct_refresh_when_desktop_offline(monkeypatch)
     assert _LIVE_DRIVE_TOKENS["gd_auto_1h"]["access_token"] == "AUTO_COLAB_FRESH"
 
 
+def test_colab_transfer_records_vaultdata_companion_copy_for_files_and_folders(tmp_path, monkeypatch):
+    class CrossSource(base_mod.BaseProvider):
+        name = "pikpak"
+
+        async def validate_credentials(self, credentials):
+            return {"ok": True}
+
+        async def list_files(self, credentials, path_or_id):
+            if path_or_id == "dir_src":
+                return {
+                    "items": [
+                        {"id": "f_in_dir", "name": "clip.mp4", "type": "file", "size": 4, "parent_id": "dir_src"},
+                        {"id": "vd_folder", "name": "VAULTDATA", "type": "folder"},
+                    ]
+                }
+            return {"items": []}
+
+        async def download_file(self, credentials, file_ref, local_path, progress):
+            out = local_path / file_ref["name"] if local_path.is_dir() else local_path
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"data")
+            return out
+
+        async def upload_file(self, credentials, local_path, target_ref, progress):
+            return {"ok": True}
+
+    class CrossTarget(base_mod.BaseProvider):
+        name = "drive"
+
+        async def validate_credentials(self, credentials):
+            return {"ok": True}
+
+        async def download_file(self, credentials, file_ref, local_path, progress):
+            return local_path
+
+        async def upload_file(self, credentials, local_path, target_ref, progress):
+            return {
+                "id": f"gd_up_{local_path.name}",
+                "name": local_path.name,
+                "parents": ["gd_dest_folder"],
+                "size": str(local_path.stat().st_size),
+            }
+
+    monkeypatch.setitem(PROVIDERS, "pikpak", CrossSource())
+    monkeypatch.setitem(PROVIDERS, "drive", CrossTarget())
+    monkeypatch.setattr(transfer_job_mod, "job_dirs", lambda jid: {
+        "input": tmp_path / jid / "input",
+        "output": tmp_path / jid / "output",
+        "work": tmp_path / jid / "work",
+    })
+    for sub in ("input", "output", "work"):
+        (tmp_path / "cross-file-co" / sub).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "cross-folder-co" / sub).mkdir(parents=True, exist_ok=True)
+
+    # 1. Single-file cross-provider transfer records `transfer_copy`
+    file_job = JobState("cross-file-co", {
+        "source": {
+            "provider": "pikpak",
+            "accountId": "pp_a",
+            "items": [{"id": "f_single", "name": "hero.mp4", "type": "file", "parent_id": "p_hero", "size": 4}],
+        },
+        "target": {"provider": "drive", "accountId": "gd_b", "folder": {"id": "gd_dest_folder"}},
+        "options": {"cleanupAfterFinish": False},
+    })
+    asyncio.run(run_transfer(file_job))
+    assert file_job.status == "completed", file_job.error
+    assert len(file_job.metadata_carryovers) == 1
+    co_file = file_job.metadata_carryovers[0]
+    assert co_file["transform"] == "transfer_copy"
+    assert co_file["src"]["provider"] == "pikpak"
+    assert co_file["src"]["account_id"] == "pp_a"
+    assert co_file["src"]["parent_id"] == "p_hero"
+    assert co_file["src"]["file_id"] == "f_single"
+    assert co_file["dst"]["provider"] == "drive"
+    assert co_file["dst"]["account_id"] == "gd_b"
+    assert co_file["dst"]["file_id"] == "gd_up_hero.mp4"
+
+    # 2. Folder cross-provider transfer skips VAULTDATA subdir itself and records `transfer_copy` for `clip.mp4`
+    folder_job = JobState("cross-folder-co", {
+        "source": {
+            "provider": "pikpak",
+            "accountId": "pp_a",
+            "items": [{"id": "dir_src", "name": "Album", "type": "folder"}],
+        },
+        "target": {"provider": "drive", "accountId": "gd_b", "folder": {"id": "gd_root"}},
+        "options": {"cleanupAfterFinish": False},
+    })
+    asyncio.run(run_transfer(folder_job))
+    assert folder_job.status == "completed", folder_job.error
+    assert len(folder_job.metadata_carryovers) == 1
+    co_dir = folder_job.metadata_carryovers[0]
+    assert co_dir["transform"] == "transfer_copy"
+    assert co_dir["src"]["file_id"] == "f_in_dir"
+    assert co_dir["src"]["parent_id"] == "dir_src"
+    assert co_dir["dst"]["file_id"] == "gd_up_clip.mp4"
+
+
+
 
 
 

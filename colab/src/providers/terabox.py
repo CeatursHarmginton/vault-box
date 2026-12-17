@@ -631,9 +631,13 @@ class TeraBoxProvider(BaseProvider):
                 break
         if not uploaded:
             raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload parts failed: {last}")
-        return await s.request_json("POST", f"{s.base}/api/create", context=f"upload create {remote_path}", params=s.params(a="commit"), data={
+        created = await s.request_json("POST", f"{s.base}/api/create", context=f"upload create {remote_path}", params=s.params(a="commit"), data={
             "path": remote_path, "size": str(size), "isdir": "0", "uploadid": str(upload_id), "target_path": parent, "block_list": json.dumps(hashes["chunks"]), "content-md5": hashes["file"], "slice-md5": hashes["slice"], "content-crc32": str(hashes["crc32"]), "rtype": rtype, "local_mtime": "0",
         }, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
+        if isinstance(created, dict):
+            created.setdefault("path", remote_path)
+            created.setdefault("name", name)
+        return created
 
     async def replace_file(self, credentials: dict[str, Any], local_path: Path, source_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
         relay = source_ref.get("relay") if isinstance(source_ref.get("relay"), dict) else {}

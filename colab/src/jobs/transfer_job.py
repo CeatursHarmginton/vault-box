@@ -2055,7 +2055,10 @@ async def _expand_folder_files(
     for child in items:
         child_type = child.get("type") or ("folder" if (child.get("is_folder") or child.get("isdir")) else "file")
         raw_name = str(child.get("name") or child.get("server_filename") or child.get("id") or "item").replace("\\", "/")
-        child_name = safe_name(PurePosixPath(raw_name).name or raw_name, is_dir=(child_type == "folder"))
+        clean_base_name = PurePosixPath(raw_name).name or raw_name
+        if clean_base_name.strip().upper() in {"VAULTDATA", "_VAULTBOX_DATA"}:
+            continue
+        child_name = safe_name(clean_base_name, is_dir=(child_type == "folder"))
         rel_from_child = str(child.get("_relative_path") or "").replace("\\", "/").strip("/")
         if rel_from_child and "/" in rel_from_child:
             rel_segs = [p for p in rel_from_child.split("/") if p and p not in (".", "..")]
@@ -2178,8 +2181,16 @@ async def _resolve_smart_folder_units(
             resolved_folders.append(item)
             continue
 
-        subfolders = [c for c in children if (c.get("type") == "folder" or c.get("is_folder") or c.get("isdir"))]
-        child_files = [c for c in children if not (c.get("type") == "folder" or c.get("is_folder") or c.get("isdir"))]
+        subfolders = [
+            c for c in children
+            if (c.get("type") == "folder" or c.get("is_folder") or c.get("isdir"))
+            and str(c.get("name") or c.get("server_filename") or "").strip().upper() not in {"VAULTDATA", "_VAULTBOX_DATA"}
+        ]
+        child_files = [
+            c for c in children
+            if not (c.get("type") == "folder" or c.get("is_folder") or c.get("isdir"))
+            and str(c.get("name") or c.get("server_filename") or "").strip().upper() not in {"VAULTDATA", "_VAULTBOX_DATA"}
+        ]
 
         if subfolders:
             if job:
@@ -3634,6 +3645,82 @@ def _extract_uploaded_dst_ref(
     }
 
 
+async def _record_vaultdata_companion_copy(
+    job: JobState,
+    source: dict[str, Any],
+    eff_target: dict[str, Any],
+    target_ref: dict[str, Any],
+    upload_res: Any,
+    local_path: Path,
+    src_item: dict[str, Any] | None,
+    options: dict[str, Any],
+) -> None:
+    """Emit a `transfer_copy` carryover so Backend copies any VAULTDATA companions to `dst`."""
+    if not isinstance(src_item, dict):
+        return
+    live_opts = _live_options(job, options)
+    if live_opts.get("replace") or live_opts.get("optimize_image") or live_opts.get("extract") or getattr(job, "converted_files", None):
+        return
+
+    src_prov, src_acct = _logical_item_scope(source, src_item)
+    if not src_prov or src_prov == "links" or not src_acct or src_acct == "mount":
+        return
+
+    relay = src_item.get("relay") if isinstance(src_item.get("relay"), dict) else {}
+    src_fid = str(
+        relay.get("sourcePath")
+        or relay.get("sourceId")
+        or src_item.get("real_file_id")
+        or src_item.get("path")
+        or src_item.get("id")
+        or ""
+    ).strip()
+    if src_fid.startswith("id:"):
+        src_fid = src_fid[3:].strip()
+    src_name = str(src_item.get("name") or PurePosixPath(src_fid.replace("\\", "/")).name or "").strip()
+    if not (src_fid or src_name):
+        return
+    src_parent = _extract_known_item_parent(src_item)
+    src_fs_id = str(src_item.get("fs_id") or "").strip()
+    try:
+        src_size = int(src_item.get("size") or src_item.get("bytes") or 0)
+    except Exception:
+        src_size = 0
+
+    dst_ref = _extract_uploaded_dst_ref(
+        eff_target,
+        target_ref,
+        upload_res,
+        local_path,
+        fallback_parent=src_parent,
+    )
+    dst_prov = str(dst_ref.get("provider") or "").strip().lower()
+    dst_acct = str(dst_ref.get("account_id") or "").strip()
+    if not dst_prov or not dst_acct or dst_acct == "mount":
+        return
+
+    entry_id = f"copy:{src_prov}:{src_acct}:{src_fid or src_name}->{dst_prov}:{dst_acct}:{dst_ref.get('file_id') or dst_ref.get('parent_id')}:{dst_ref.get('name')}"
+    if any(isinstance(x, dict) and x.get("id") == entry_id for x in job.metadata_carryovers):
+        return
+
+    job.metadata_carryovers.append({
+        "id": entry_id,
+        "transform": "transfer_copy",
+        "mode": "copy",
+        "src": {
+            "provider": src_prov,
+            "account_id": src_acct,
+            "parent_id": src_parent,
+            "file_id": src_fid,
+            "fs_id": src_fs_id,
+            "name": src_name,
+            "size": src_size,
+        },
+        "dst": dst_ref,
+    })
+    job.save_state()
+
+
 async def _record_video_metadata_carryover(
     job: JobState,
     source: dict[str, Any],
@@ -3798,6 +3885,9 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
             await _record_video_metadata_carryover(
                 job, job_source, eff_target, target_ref, upload_res, path, orig_src_for_meta, options
             )
+            await _record_vaultdata_companion_copy(
+                job, job_source, eff_target, target_ref, upload_res, path, orig_src_for_meta, options
+            )
             job.files_uploaded += 1
             if not getattr(job, "_waiting_for_account", False):
                 job.error = None
@@ -3889,6 +3979,9 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
                 src_ref_item = getattr(job, "_source_refs", {}).get(str(path.resolve()))
                 orig_src_for_meta = src_ref_item or (source[0] if len(source) == 1 and isinstance(source[0], dict) else None)
                 await _record_video_metadata_carryover(
+                    job, job_source, target, one_target_ref, result, path, orig_src_for_meta, options
+                )
+                await _record_vaultdata_companion_copy(
                     job, job_source, target, one_target_ref, result, path, orig_src_for_meta, options
                 )
                 job.files_uploaded = 1
@@ -4234,7 +4327,15 @@ def _remember_source_ref(job: JobState, path: Path, item: dict[str, Any]) -> Non
     if refs is None:
         refs = {}
         setattr(job, "_source_refs", refs)
-    refs[str(path.resolve())] = dict(item)
+    entry = dict(item)
+    if "parent_id" not in entry and "parentId" not in entry and "real_parent_id" not in entry:
+        pf = entry.get("_parent_folder")
+        if isinstance(pf, dict):
+            pf_id = str(pf.get("id") or pf.get("path") or "").strip()
+            if pf_id:
+                entry["parent_id"] = pf_id
+                entry["parentId"] = pf_id
+    refs[str(path.resolve())] = entry
 
 def _optimized_replace_refs(job: JobState, results: list[dict[str, Any]], output_root: Path, upload_root: Path, input_root: Path) -> dict[str, dict[str, Any]]:
     source_refs = getattr(job, "_source_refs", {})

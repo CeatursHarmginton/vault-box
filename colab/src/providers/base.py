@@ -203,6 +203,12 @@ class BaseProvider(ABC):
         if listing is None:
             listing = await self.list_files(credentials, str(folder_ref.get("id") or folder_ref.get("path") or "/"))
         items = listing.get("items") or listing.get("files") or []
+        options = (progress.payload or {}).get("options", {}) if hasattr(progress, "payload") else {}
+        if not bool(options.get("_include_vaultdata")):
+            items = [
+                it for it in items
+                if str(it.get("name") or it.get("server_filename") or "").strip().upper() not in {"VAULTDATA", "_VAULTBOX_DATA"}
+            ]
         progress.log(f"{self.name} list folder {folder_ref.get('name') or folder_ref.get('path') or folder_ref.get('id')}: {len(items)} item(s)")
         eligible = [
             item for item in items
@@ -211,7 +217,6 @@ class BaseProvider(ABC):
             and not _skip_optimize_item(item, progress)
         ]
         progress.files_to_download += len(eligible)
-        options = (progress.payload or {}).get("options", {}) if hasattr(progress, "payload") else {}
         conc = int(options.get("download_concurrency") or FOLDER_DOWNLOAD_CONCURRENCY)
         if _sem is not None:
             sem = _sem
@@ -258,6 +263,12 @@ class BaseProvider(ABC):
                 item_prov = str(item.get("provider") or (item.get("meta") or {}).get("provider") or self.name).lower()
                 item_src = PROVIDERS.get(item_prov, self)
                 item_creds = item.get("credentials") if (isinstance(item.get("credentials"), dict) and (item.get("credentials") or item_prov == "links")) else credentials
+                ref_item = dict(item)
+                if "parent_id" not in ref_item and "parentId" not in ref_item and "real_parent_id" not in ref_item:
+                    pf_id = str(folder_ref.get("id") or folder_ref.get("path") or "").strip()
+                    if pf_id:
+                        ref_item["parent_id"] = pf_id
+                        ref_item["parentId"] = pf_id
                 dest = target_dir / _safe_name(item.get("name") or item.get("server_filename") or item.get("id") or "file")
                 file_sz = int(item.get("size") or 0)
                 progress.start_file(dest.name, phase="download", size=file_sz)
@@ -276,7 +287,7 @@ class BaseProvider(ABC):
                             progress.log(f"[{ctx['done']}/{ctx['total']}] Downloaded: {dest.name}")
                     else:
                         progress.log(f"[{progress.files_downloaded}/{progress.files_to_download}] Downloaded: {dest.name}")
-                    _remember_source_ref(progress, path, item)
+                    _remember_source_ref(progress, path, ref_item)
                     return [path]
                 except ProviderFailure as exc:
                     progress.finish_file(dest.name, phase="download")
@@ -327,6 +338,19 @@ class BaseProvider(ABC):
                 progress.start_file(path.name, phase="upload", size=file_sz)
                 try:
                     res = await self.upload_file(credentials, path, {**root_target, "relative_path": rel}, progress)
+                    src_ref_item = (getattr(progress, "_source_refs", None) or {}).get(str(path.resolve()))
+                    if isinstance(src_ref_item, dict):
+                        from ..jobs.transfer_job import _record_vaultdata_companion_copy
+                        await _record_vaultdata_companion_copy(
+                            progress,
+                            (getattr(progress, "payload", None) or {}).get("source") or {},
+                            (getattr(progress, "payload", None) or {}).get("target") or {},
+                            {**root_target, "relative_path": rel},
+                            res,
+                            path,
+                            src_ref_item,
+                            live_options,
+                        )
                     if checker is not None:
                         checker.record_uploaded(rel, live_options, size=file_sz if path.exists() else None, already_prefixed=True)
                     progress.files_uploaded += 1

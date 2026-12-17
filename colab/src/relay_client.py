@@ -394,7 +394,7 @@ async def _relay_loop(manager: JobManager) -> None:
                             "environment": ENV_NAME,
                         })
                     if initial_events:
-                        await relay_state.send_events(initial_events)
+                        asyncio.create_task(relay_state.send_events(initial_events))
                     for job in all_jobs[:30]:
                         if str(job.status).lower() not in TERMINAL:
                             jid = str(job.job_id)
@@ -511,7 +511,7 @@ class _JobProgressDelta:
             str(k): json.dumps(v, sort_keys=True)
             for k, v in (view.get("itemTimings") or {}).items()
         }
-        for key in ("items", "options", "completedItems", "failedItems", "optimizedFiles", "failedFiles"):
+        for key in ("items", "options", "completedItems", "failedItems", "optimizedFiles", "failedFiles", "metadataCarryovers"):
             self.sent_json_blobs[key] = json.dumps(view.get(key), sort_keys=True)
 
     def seed(self, view: dict[str, Any] | None) -> None:
@@ -581,7 +581,7 @@ class _JobProgressDelta:
         if new_timings:
             payload["itemTimings"] = new_timings
 
-        for key in ("items", "options", "completedItems", "failedItems", "optimizedFiles", "failedFiles"):
+        for key in ("items", "options", "completedItems", "failedItems", "optimizedFiles", "failedFiles", "metadataCarryovers"):
             val = view.get(key)
             ser = json.dumps(val, sort_keys=True)
             if self.sent_json_blobs.get(key) != ser:
