@@ -610,6 +610,7 @@ async def run_autotag_batch_job(
                                         need_tags = include_tags
                                         need_preview = include_preview
                                         need_storyboard = include_storyboard
+                                        need_preview_clip = include_preview_clip
 
                                 if not should_skip_now:
                                     missing_labels = [
@@ -618,6 +619,7 @@ async def run_autotag_batch_job(
                                             (need_tags, "Tags"),
                                             (need_preview, "Preview"),
                                             (need_storyboard, "Storyboard"),
+                                            (need_preview_clip, "Preview Clip"),
                                         ) if flag
                                     ]
                                     job.log(f"[{idx}/{total_candidates}] BACKFILL {vid_name} | Bổ sung: {', '.join(missing_labels) or 'Duration'}")
@@ -754,6 +756,7 @@ async def run_autotag_batch_job(
                         "need_tags": need_tags,
                         "need_preview": need_preview,
                         "need_storyboard": need_storyboard,
+                        "need_preview_clip": need_preview_clip,
                         "existing_json_obj": existing_json_obj,
                     })
                     handed_off = True
@@ -813,6 +816,7 @@ async def run_autotag_batch_job(
             need_tags = bool(pkt.get("need_tags", include_tags))
             need_preview = bool(pkt.get("need_preview", include_preview))
             need_storyboard = bool(pkt.get("need_storyboard", include_storyboard))
+            need_preview_clip = bool(pkt.get("need_preview_clip", include_preview_clip))
             existing_json_obj = pkt.get("existing_json_obj")
 
             try:
