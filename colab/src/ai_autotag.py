@@ -36,6 +36,7 @@ router = APIRouter(prefix="/ai/autotag", tags=["colab-autotag"], dependencies=[D
 AUTOTAG_COMPANION_SLOT = "autotag.json"
 AUTOTAG_SHEET_SLOT = "autotag.sheet.bin"
 AUTOTAG_STORYBOARD_SLOT = "autotag.storyboard.bin"
+AUTOTAG_PREVIEW_CLIP_SLOT = "autotag.preview_clip.mp4"
 AUTOTAG_PIPELINE_VERSION = "cpu_meta_v5"
 
 _VBSHEET_MAGIC = b"VBSHEET1"
@@ -1388,16 +1389,25 @@ def inspect_autotag_completeness(
     *,
     has_sheet_file: bool = False,
     has_sb_file: bool = False,
+    has_preview_clip_file: bool = False,
 ) -> dict[str, bool]:
     """Return which AI Metadata components are present in an existing autotag.json + companion bins."""
     if not isinstance(data, dict):
-        return {"duration": False, "rating": False, "tags": False, "preview": False, "storyboard": False}
+        return {
+            "duration": False,
+            "rating": False,
+            "tags": False,
+            "preview": False,
+            "storyboard": False,
+            "previewClip": False,
+        }
     feats = data.get("features") if isinstance(data.get("features"), dict) else {}
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     segs = data.get("segments") if isinstance(data.get("segments"), list) else []
     curve = data.get("curve") if isinstance(data.get("curve"), list) else []
     kf = data.get("keyFrames") if isinstance(data.get("keyFrames"), dict) else {}
     sb = data.get("storyboard") if isinstance(data.get("storyboard"), dict) else {}
+    pc = data.get("previewClip") if isinstance(data.get("previewClip"), dict) else {}
 
     has_duration = int(data.get("durationMs") or 0) > 0
     if "rating" in feats:
@@ -1416,12 +1426,14 @@ def inspect_autotag_completeness(
 
     has_preview = bool(has_sheet_file and len(kf.get("frames") or []) > 0)
     has_storyboard = bool(has_sb_file and int(sb.get("count") or 0) > 1)
+    has_preview_clip = bool(has_preview_clip_file and int(pc.get("durationMs") or 0) > 0)
     return {
         "duration": has_duration,
         "rating": has_rating,
         "tags": has_tags,
         "preview": has_preview,
         "storyboard": has_storyboard,
+        "previewClip": has_preview_clip,
     }
 
 
@@ -1433,6 +1445,7 @@ def merge_autotag_payloads(
     generated_tags: bool = True,
     generated_preview: bool = True,
     generated_storyboard: bool = True,
+    generated_preview_clip: bool = False,
 ) -> dict[str, Any]:
     """Merge newly computed AI Metadata components into an existing autotag.json without wiping old fields."""
     if not isinstance(existing, dict) or not existing:
@@ -1523,17 +1536,22 @@ def merge_autotag_payloads(
         merged["keyFrames"] = new_data["keyFrames"]
     if generated_storyboard and isinstance(new_data.get("storyboard"), dict):
         merged["storyboard"] = new_data["storyboard"]
+    if generated_preview_clip and isinstance(new_data.get("previewClip"), dict):
+        merged["previewClip"] = new_data["previewClip"]
 
     if new_data.get("_sheetBytesBase64"):
         merged["_sheetBytesBase64"] = new_data["_sheetBytesBase64"]
     if new_data.get("_storyboardBytesBase64"):
         merged["_storyboardBytesBase64"] = new_data["_storyboardBytesBase64"]
+    if new_data.get("_previewClipBytesBase64"):
+        merged["_previewClipBytesBase64"] = new_data["_previewClipBytesBase64"]
 
     old_feats = merged.get("features") if isinstance(merged.get("features"), dict) else {}
     old_comp = inspect_autotag_completeness(
         merged,
         has_sheet_file=bool(generated_preview or old_feats.get("preview") or merged.get("keyFrames")),
         has_sb_file=bool(generated_storyboard or old_feats.get("storyboard") or merged.get("storyboard")),
+        has_preview_clip_file=bool(generated_preview_clip or old_feats.get("previewClip") or merged.get("previewClip")),
     )
     merged["features"] = {
         "duration": int(merged.get("durationMs") or 0) > 0,
@@ -1541,8 +1559,158 @@ def merge_autotag_payloads(
         "tags": bool(generated_tags or old_feats.get("tags") or old_comp["tags"]),
         "preview": bool(generated_preview or old_feats.get("preview") or isinstance(merged.get("keyFrames"), dict)),
         "storyboard": bool(generated_storyboard or old_feats.get("storyboard") or isinstance(merged.get("storyboard"), dict)),
+        "previewClip": bool(generated_preview_clip or old_feats.get("previewClip") or isinstance(merged.get("previewClip"), dict)),
     }
     return merged
+
+
+def _select_preview_clip_cuts(
+    duration_ms: int,
+    segments: list[dict[str, Any]] | None = None,
+) -> list[tuple[float, float]]:
+    """
+    Pick cut intervals (start_sec, len_sec) totaling ~8-9s for hover preview:
+      - Prioritizes highest-scoring AI Rating segments with temporal spacing so cuts cover diverse highlights.
+      - Falls back to uniform spread if segments are missing or sparse.
+    """
+    dur_s = max(1.0, float(duration_ms) / 1000.0) if duration_ms > 0 else 60.0
+    if dur_s <= 8.5:
+        return [(0.0, round(min(dur_s, 8.0), 3))]
+
+    n_cuts = 8 if dur_s >= 20.0 else 5
+    seg_dur = 1.1
+    max_start = max(0.0, dur_s - seg_dur)
+    min_gap = max(2.2, (dur_s * 0.72) / max(1, n_cuts))
+
+    chosen_starts: list[float] = []
+    valid_segs: list[tuple[float, float]] = []
+    for seg in (segments or []):
+        if not isinstance(seg, dict):
+            continue
+        s_ms = int(seg.get("startMs") or 0)
+        e_ms = int(seg.get("endMs") or 0)
+        if e_ms <= s_ms:
+            continue
+        center_s = ((s_ms + e_ms) / 2000.0) - (seg_dur * 0.5)
+        t0 = max(0.0, min(max_start, center_s))
+        sc = float(seg.get("score") or 0.0)
+        valid_segs.append((sc, t0))
+
+    if valid_segs:
+        valid_segs.sort(key=lambda x: (-x[0], x[1]))
+        for _, t0 in valid_segs:
+            if all(abs(t0 - ex) >= min_gap for ex in chosen_starts):
+                chosen_starts.append(t0)
+                if len(chosen_starts) >= n_cuts:
+                    break
+        # Relax gap slightly if we still need more highlight cuts
+        if len(chosen_starts) < n_cuts:
+            relaxed_gap = max(1.3, seg_dur + 0.2)
+            for _, t0 in valid_segs:
+                if all(abs(t0 - ex) >= relaxed_gap for ex in chosen_starts):
+                    chosen_starts.append(t0)
+                    if len(chosen_starts) >= n_cuts:
+                        break
+
+    if len(chosen_starts) < n_cuts:
+        span_start = dur_s * 0.06
+        span_end = max(span_start + seg_dur, dur_s * 0.92 - seg_dur)
+        fill_gap = max(1.3, seg_dur + 0.2)
+        for i in range(n_cuts * 2):
+            if len(chosen_starts) >= n_cuts:
+                break
+            frac = i / max(1, (n_cuts * 2) - 1)
+            t0 = max(0.0, min(max_start, span_start + frac * (span_end - span_start)))
+            if all(abs(t0 - ex) >= fill_gap for ex in chosen_starts):
+                chosen_starts.append(t0)
+
+    chosen_starts.sort()
+    return [(round(t0, 3), seg_dur) for t0 in chosen_starts]
+
+
+def _build_preview_clip(
+    video_path: str,
+    *,
+    meta: dict[str, Any],
+    duration_ms: int,
+    segments: list[dict[str, Any]] | None = None,
+    ffmpeg_bin: str | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Extract ~8-9s of highlight/spread cuts across the video and encode a compact muted MP4 hover preview clip."""
+    if not video_path or not Path(video_path).is_file():
+        return None, ""
+
+    ffmpeg = ffmpeg_bin or _find_ffmpeg_bin("ffmpeg")
+    src_w = max(16, int(meta.get("width") or 640))
+    src_h = max(16, int(meta.get("height") or 360))
+    max_edge = 540
+    if src_w >= src_h:
+        clip_w = min(src_w, max_edge)
+        clip_h = max(16, int(round(clip_w * (src_h / src_w))))
+    else:
+        clip_h = min(src_h, max_edge)
+        clip_w = max(16, int(round(clip_h * (src_w / src_h))))
+    clip_w -= clip_w % 2
+    clip_h -= clip_h % 2
+    clip_w = max(16, clip_w)
+    clip_h = max(16, clip_h)
+
+    cuts = _select_preview_clip_cuts(duration_ms, segments=segments)
+
+    target_fps = 12
+    try:
+        with tempfile.TemporaryDirectory(prefix="vb_pclip_") as tmp:
+            out_mp4 = Path(tmp) / "preview_clip.mp4"
+            cmd: list[str] = [ffmpeg, "-y", "-v", "error", "-nostdin"]
+            filter_parts: list[str] = []
+            concat_inputs: list[str] = []
+            for idx, (t0, seg_len) in enumerate(cuts):
+                cmd.extend(["-ss", f"{t0:.3f}", "-t", f"{seg_len:.3f}", "-i", video_path])
+                filter_parts.append(
+                    f"[{idx}:v]scale={clip_w}:{clip_h}:flags=bilinear,fps={target_fps},setsar=1[v{idx}]"
+                )
+                concat_inputs.append(f"[v{idx}]")
+            if len(cuts) > 1:
+                filter_parts.append(
+                    f"{''.join(concat_inputs)}concat=n={len(cuts)}:v=1:a=0[outv]"
+                )
+                out_map = "[outv]"
+            else:
+                filter_parts[0] = (
+                    f"[0:v]scale={clip_w}:{clip_h}:flags=bilinear,fps={target_fps},setsar=1[outv]"
+                )
+                out_map = "[outv]"
+
+            cmd.extend([
+                "-filter_complex", ";".join(filter_parts),
+                "-map", out_map,
+                "-an",
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "29",
+                "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                str(out_mp4),
+            ])
+            subprocess.check_call(cmd, stderr=subprocess.DEVNULL, timeout=90)
+            if not out_mp4.is_file() or out_mp4.stat().st_size == 0:
+                return None, ""
+            mp4_bytes = out_mp4.read_bytes()
+            b64_clip = base64.b64encode(mp4_bytes).decode("ascii")
+            total_clip_ms = int(round(sum(seg_len for _, seg_len in cuts) * 1000.0))
+            return {
+                "slot": AUTOTAG_PREVIEW_CLIP_SLOT,
+                "durationMs": total_clip_ms,
+                "width": clip_w,
+                "height": clip_h,
+                "fps": target_fps,
+                "cutCount": len(cuts),
+                "sizeBytes": len(mp4_bytes),
+                "mimeType": "video/mp4",
+            }, b64_clip
+    except Exception as exc:
+        logger.debug("[Auto-Tag] Preview clip build skipped: %s", exc)
+        return None, ""
 
 
 def _fast_extract_preview_and_storyboard_only(
@@ -1552,6 +1720,8 @@ def _fast_extract_preview_and_storyboard_only(
     duration_ms: int,
     include_preview: bool,
     include_storyboard: bool,
+    include_preview_clip: bool = False,
+    existing_segments: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Ultra-fast no-ONNX extraction for duration + preview sheet and/or storyboard."""
@@ -1707,6 +1877,18 @@ def _fast_extract_preview_and_storyboard_only(
             logger.debug("[Auto-Tag] Fast storyboard skipped: %s", exc)
     sb_samples.clear()
 
+    preview_clip_meta: dict[str, Any] | None = None
+    preview_clip_b64 = ""
+    if include_preview_clip:
+        if progress_cb:
+            progress_cb({"stage": "analyzing", "percent": 90.0, "message": "Đang tạo video preview clip (hover)..."})
+        preview_clip_meta, preview_clip_b64 = _build_preview_clip(
+            video_path,
+            meta=meta,
+            duration_ms=duration_ms,
+            segments=existing_segments,
+        )
+
     video_meta, _ = _build_video_meta_and_summary(
         meta=meta,
         frame_aux=frame_aux,
@@ -1741,6 +1923,7 @@ def _fast_extract_preview_and_storyboard_only(
             "tags": False,
             "preview": bool(include_preview and key_frames_meta),
             "storyboard": bool(include_storyboard and storyboard_meta),
+            "previewClip": bool(include_preview_clip and preview_clip_meta),
         },
     }
     if key_frames_meta:
@@ -1751,6 +1934,10 @@ def _fast_extract_preview_and_storyboard_only(
         out["storyboard"] = storyboard_meta
     if storyboard_b64:
         out["_storyboardBytesBase64"] = storyboard_b64
+    if preview_clip_meta:
+        out["previewClip"] = preview_clip_meta
+    if preview_clip_b64:
+        out["_previewClipBytesBase64"] = preview_clip_b64
     return out
 
 
@@ -1763,10 +1950,12 @@ def analyze_video_autotag_sync(
     include_tags: bool = True,
     include_preview: bool = True,
     include_storyboard: bool = True,
+    include_preview_clip: bool = False,
+    existing_segments: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    if not (include_rating or include_tags or include_preview or include_storyboard):
-        raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (Điểm AI, Tag, Preview Frame hoặc Storyboard).")
+    if not (include_rating or include_tags or include_preview or include_storyboard or include_preview_clip):
+        raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (Điểm AI, Tag, Preview Frame, Storyboard hoặc Preview Clip).")
 
     p_cfg = AUTOTAG_PRESETS.get(str(preset or "balanced").lower(), AUTOTAG_PRESETS["balanced"])
     need_ai = bool(include_rating or include_tags)
@@ -1781,6 +1970,8 @@ def analyze_video_autotag_sync(
             duration_ms=duration_ms,
             include_preview=bool(include_preview),
             include_storyboard=bool(include_storyboard),
+            include_preview_clip=bool(include_preview_clip),
+            existing_segments=existing_segments,
             progress_cb=progress_cb,
         )
 
@@ -2105,6 +2296,18 @@ def analyze_video_autotag_sync(
             logger.debug("[Auto-Tag] Storyboard sheet build skipped: %s", exc)
     sb_samples.clear()
 
+    preview_clip_meta: dict[str, Any] | None = None
+    preview_clip_b64 = ""
+    if include_preview_clip:
+        if progress_cb:
+            progress_cb({"stage": "analyzing", "percent": 96.0, "message": "Đang tạo video preview clip (hover)..."})
+        preview_clip_meta, preview_clip_b64 = _build_preview_clip(
+            video_path,
+            meta=meta,
+            duration_ms=duration_ms,
+            segments=segments or existing_segments,
+        )
+
     out_payload: dict[str, Any] = {
         "version": 2,
         "pipeline": AUTOTAG_PIPELINE_VERSION,
@@ -2129,6 +2332,7 @@ def analyze_video_autotag_sync(
             "tags": bool(include_tags),
             "preview": bool(include_preview and key_frames_meta),
             "storyboard": bool(include_storyboard and storyboard_meta),
+            "previewClip": bool(include_preview_clip and preview_clip_meta),
         },
     }
     if visual_sig:
@@ -2141,6 +2345,10 @@ def analyze_video_autotag_sync(
         out_payload["storyboard"] = storyboard_meta
     if storyboard_b64:
         out_payload["_storyboardBytesBase64"] = storyboard_b64
+    if preview_clip_meta:
+        out_payload["previewClip"] = preview_clip_meta
+    if preview_clip_b64:
+        out_payload["_previewClipBytesBase64"] = preview_clip_b64
     return out_payload
 
 
@@ -2583,6 +2791,8 @@ class AutoTagAnalyzeRequest(BaseModel):
     include_tags: bool = True
     include_preview: bool = True
     include_storyboard: bool = True
+    include_preview_clip: bool = False
+    existing_segments: list[dict[str, Any]] = Field(default_factory=list)
     request_id: str = ""
 
 
@@ -2624,6 +2834,8 @@ async def run_autotag_analyze_json(
             include_tags=bool(req.include_tags),
             include_preview=bool(req.include_preview),
             include_storyboard=bool(req.include_storyboard),
+            include_preview_clip=bool(req.include_preview_clip),
+            existing_segments=list(req.existing_segments or []),
             progress_cb=progress_cb,
         )
     return result

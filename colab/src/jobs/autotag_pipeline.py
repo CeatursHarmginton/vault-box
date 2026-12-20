@@ -10,6 +10,7 @@ from typing import Any
 
 from ..ai_autotag import (
     AUTOTAG_COMPANION_SLOT,
+    AUTOTAG_PREVIEW_CLIP_SLOT,
     AUTOTAG_SHEET_SLOT,
     AUTOTAG_STORYBOARD_SLOT,
     CorruptVideoError,
@@ -75,6 +76,8 @@ def _call_analyze_sync(
     include_tags: bool,
     include_preview: bool,
     include_storyboard: bool,
+    include_preview_clip: bool = False,
+    existing_segments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import inspect
 
@@ -92,12 +95,18 @@ def _call_analyze_sync(
             extra_kw["include_preview"] = include_preview
         if has_varkw or "include_storyboard" in params:
             extra_kw["include_storyboard"] = include_storyboard
+        if has_varkw or "include_preview_clip" in params:
+            extra_kw["include_preview_clip"] = include_preview_clip
+        if (has_varkw or "existing_segments" in params) and existing_segments:
+            extra_kw["existing_segments"] = existing_segments
     except Exception:
         extra_kw = {
             "include_rating": include_rating,
             "include_tags": include_tags,
             "include_preview": include_preview,
             "include_storyboard": include_storyboard,
+            "include_preview_clip": include_preview_clip,
+            "existing_segments": existing_segments,
         }
     return fn(
         video_path,
@@ -146,9 +155,10 @@ async def run_autotag_batch_job(
     include_tags = _opt_bool(live_opts, "autotag_include_tags", "autotagIncludeTags", default=True)
     include_preview = _opt_bool(live_opts, "autotag_include_preview", "autotagIncludePreview", default=True)
     include_storyboard = _opt_bool(live_opts, "autotag_include_storyboard", "autotagIncludeStoryboard", default=True)
+    include_preview_clip = _opt_bool(live_opts, "autotag_include_preview_clip", "autotagIncludePreviewClip", default=False)
     fill_missing = _opt_bool(live_opts, "autotag_fill_missing", "autotagFillMissing", default=False)
-    if not (include_rating or include_tags or include_preview or include_storyboard):
-        raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (AI Rating, Tags, Preview Frame hoặc Storyboard).")
+    if not (include_rating or include_tags or include_preview or include_storyboard or include_preview_clip):
+        raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (AI Rating, Tags, Preview Frame, Storyboard hoặc Preview Clip).")
     auto_cut = _opt_bool(live_opts, "autotag_auto_cut", "autotagAutoCut", default=False)
     cut_fast_copy = _opt_bool(live_opts, "autotag_fast_copy", "autotagFastCopy", default=True)
 
@@ -431,6 +441,8 @@ async def run_autotag_batch_job(
                     vd_sheet_rel_path = f"{rel_sub_dir}/VAULTDATA/{sheet_comp_name}".lstrip("/")
                     sb_comp_name = make_scoped_companion_filename(vid_name, AUTOTAG_STORYBOARD_SLOT, scoped_file_id=scoped_fid)
                     vd_sb_rel_path = f"{rel_sub_dir}/VAULTDATA/{sb_comp_name}".lstrip("/")
+                    pclip_comp_name = make_scoped_companion_filename(vid_name, AUTOTAG_PREVIEW_CLIP_SLOT, scoped_file_id=scoped_fid)
+                    vd_pclip_rel_path = f"{rel_sub_dir}/VAULTDATA/{pclip_comp_name}".lstrip("/")
 
                     cur_skip_opts = _live_options(job, options)
                     vd_pool_skip_cfg = cur_skip_opts.get("_vd_pool") or {}
@@ -454,6 +466,7 @@ async def run_autotag_batch_job(
                     need_tags = include_tags
                     need_preview = include_preview
                     need_storyboard = include_storyboard
+                    need_preview_clip = include_preview_clip
                     existing_json_obj: dict[str, Any] | None = None
 
                     if skip_existing:
@@ -482,6 +495,12 @@ async def run_autotag_batch_job(
                                         has_sb_file = await checker.relative_path_exists(vd_sb_rel_path, live_opts, already_prefixed=True)
                                     except Exception:
                                         has_sb_file = False
+                                has_pclip_file = _pool_has_slot(AUTOTAG_PREVIEW_CLIP_SLOT)
+                                if not has_pclip_file and include_preview_clip:
+                                    try:
+                                        has_pclip_file = await checker.relative_path_exists(vd_pclip_rel_path, live_opts, already_prefixed=True)
+                                    except Exception:
+                                        has_pclip_file = False
 
                                 # Fast index hint check before downloading small autotag.json
                                 hints_map = (vd_pool_skip_cfg.get("ai_index_hints") or cur_skip_opts.get("_ai_index_hints") or {})
@@ -499,6 +518,7 @@ async def run_autotag_batch_job(
                                         and (not include_tags or bool(hint_entry.get("tags")))
                                         and (not include_preview or (bool(hint_entry.get("preview")) and has_sheet_file))
                                         and (not include_storyboard or (bool(hint_entry.get("storyboard")) and has_sb_file))
+                                        and (not include_preview_clip or (bool(hint_entry.get("previewClip")) and has_pclip_file))
                                         and bool(hint_entry.get("duration"))
                                     )
                                 if hint_complete:
@@ -565,12 +585,14 @@ async def run_autotag_batch_job(
                                             loaded_json,
                                             has_sheet_file=has_sheet_file,
                                             has_sb_file=has_sb_file,
+                                            has_preview_clip_file=has_pclip_file,
                                         )
                                         need_rating = bool(include_rating and not comp_state["rating"])
                                         need_tags = bool(include_tags and not comp_state["tags"])
                                         need_preview = bool(include_preview and not comp_state["preview"])
                                         need_storyboard = bool(include_storyboard and not comp_state["storyboard"])
-                                        if not (need_rating or need_tags or need_preview or need_storyboard):
+                                        need_preview_clip = bool(include_preview_clip and not comp_state.get("previewClip"))
+                                        if not (need_rating or need_tags or need_preview or need_storyboard or need_preview_clip):
                                             if not comp_state["duration"]:
                                                 if include_storyboard:
                                                     need_storyboard = True
@@ -847,6 +869,8 @@ async def run_autotag_batch_job(
                         include_tags=need_tags,
                         include_preview=need_preview,
                         include_storyboard=need_storyboard,
+                        include_preview_clip=need_preview_clip,
+                        existing_segments=(existing_json_obj.get("segments") if isinstance(existing_json_obj, dict) else None),
                     )
                 except CorruptVideoError as first_corrupt_exc:
                     retry_src = pkt.get("item_src")
@@ -878,12 +902,15 @@ async def run_autotag_batch_job(
                         include_tags=need_tags,
                         include_preview=need_preview,
                         include_storyboard=need_storyboard,
+                        include_preview_clip=need_preview_clip,
+                        existing_segments=(existing_json_obj.get("segments") if isinstance(existing_json_obj, dict) else None),
                     )
                 infer_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 infer_times_ms.append(infer_ms)
 
                 sheet_b64 = str(tag_data.pop("_sheetBytesBase64", "") or "")
                 storyboard_b64 = str(tag_data.pop("_storyboardBytesBase64", "") or "")
+                preview_clip_b64 = str(tag_data.pop("_previewClipBytesBase64", "") or "")
                 if isinstance(existing_json_obj, dict) and existing_json_obj:
                     tag_data = merge_autotag_payloads(
                         existing_json_obj,
@@ -892,6 +919,7 @@ async def run_autotag_batch_job(
                         generated_tags=need_tags,
                         generated_preview=need_preview,
                         generated_storyboard=need_storyboard,
+                        generated_preview_clip=need_preview_clip,
                     )
                 if item_fid_clean:
                     tag_data["sourceFileId"] = item_fid_clean
@@ -1039,6 +1067,51 @@ async def run_autotag_batch_job(
                                 checker.record_uploaded(vd_sb_rel_path, cur_opts, size=len(sb_bytes), already_prefixed=True)
                     except Exception as sb_exc:
                         job.log(f"[{idx}/{total_candidates}] [WARN] Lưu storyboard thất bại ({sb_exc}), đã lưu JSON.")
+
+                if preview_clip_b64:
+                    try:
+                        pclip_bytes = base64.b64decode(preview_clip_b64.encode("ascii"))
+                        if pclip_bytes:
+                            pclip_comp_name = make_scoped_companion_filename(
+                                vid_name, AUTOTAG_PREVIEW_CLIP_SLOT, scoped_file_id=scoped_fid
+                            )
+                            vd_pclip_rel_path = f"{rel_sub_dir}/VAULTDATA/{pclip_comp_name}".lstrip("/")
+                            out_pclip_path = item_tmp / pclip_comp_name
+                            out_pclip_path.write_bytes(pclip_bytes)
+                            pclip_ref = {**target_folder_obj, "relative_path": vd_pclip_rel_path}
+                            pool_ident_pclip = vd_pool_item_identity(
+                                item, source, eff_target, target_folder_obj, vid_name, slot=AUTOTAG_PREVIEW_CLIP_SLOT
+                            )
+                            use_pool_pclip = uploaded_json_pool or should_route_item_to_pool(
+                                vd_pool_cfg,
+                                pool_ident_pclip["prov"],
+                                pool_ident_pclip["acct"],
+                                category="autotag",
+                                size_bytes=len(pclip_bytes),
+                            )
+                            uploaded_pclip_pool, pclip_pool_rec = await upload_companion_with_pool(
+                                job=job,
+                                local_path=out_pclip_path,
+                                content_bytes=pclip_bytes,
+                                pool_ident=pool_ident_pclip,
+                                category="autotag",
+                                mime_type="video/mp4",
+                                vd_pool_cfg=vd_pool_cfg,
+                                use_drive_pool=use_pool_pclip,
+                                active_dst=active_dst,
+                                creds=creds,
+                                upload_ref=pclip_ref,
+                                vd_dir_key=vd_dir_key,
+                                vd_dir_locks=vd_dir_locks,
+                                vd_dir_ready=vd_dir_ready,
+                                log_prefix=f"[{idx}/{total_candidates}] [POOL-FALLBACK] {vid_name}",
+                            )
+                            if uploaded_pclip_pool and pclip_pool_rec:
+                                pool_records.append(pclip_pool_rec)
+                            else:
+                                checker.record_uploaded(vd_pclip_rel_path, cur_opts, size=len(pclip_bytes), already_prefixed=True)
+                    except Exception as pclip_exc:
+                        job.log(f"[{idx}/{total_candidates}] [WARN] Lưu preview clip thất bại ({pclip_exc}), đã lưu JSON.")
 
                 hl_uploaded_name = ""
                 if auto_cut:
