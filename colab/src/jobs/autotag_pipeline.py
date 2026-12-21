@@ -156,6 +156,7 @@ async def run_autotag_batch_job(
     include_preview = _opt_bool(live_opts, "autotag_include_preview", "autotagIncludePreview", default=True)
     include_storyboard = _opt_bool(live_opts, "autotag_include_storyboard", "autotagIncludeStoryboard", default=True)
     include_preview_clip = _opt_bool(live_opts, "autotag_include_preview_clip", "autotagIncludePreviewClip", default=False)
+    force_preview_clip = _opt_bool(live_opts, "autotag_force_preview_clip", "autotagForcePreviewClip", default=False) and include_preview_clip
     fill_missing = _opt_bool(live_opts, "autotag_fill_missing", "autotagFillMissing", default=False)
     if not (include_rating or include_tags or include_preview or include_storyboard or include_preview_clip):
         raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (AI Rating, Tags, Preview Frame, Storyboard hoặc Preview Clip).")
@@ -481,7 +482,7 @@ async def run_autotag_batch_job(
                             skip_where = "Drive Pool" if pool_hit else "VAULTDATA"
                             should_skip_now = True
                             skip_reason_txt = f"Đã có autotag.json trong {skip_where}"
-                            if fill_missing:
+                            if fill_missing or force_preview_clip:
                                 should_skip_now = False
                                 has_sheet_file = _pool_has_slot(AUTOTAG_SHEET_SLOT)
                                 if not has_sheet_file:
@@ -518,7 +519,7 @@ async def run_autotag_batch_job(
                                         and (not include_tags or bool(hint_entry.get("tags")))
                                         and (not include_preview or (bool(hint_entry.get("preview")) and has_sheet_file))
                                         and (not include_storyboard or (bool(hint_entry.get("storyboard")) and has_sb_file))
-                                        and (not include_preview_clip or (bool(hint_entry.get("previewClip")) and has_pclip_file))
+                                        and (not include_preview_clip or (not force_preview_clip and bool(hint_entry.get("previewClip")) and has_pclip_file))
                                         and bool(hint_entry.get("duration"))
                                     )
                                 if hint_complete:
@@ -587,11 +588,18 @@ async def run_autotag_batch_job(
                                             has_sb_file=has_sb_file,
                                             has_preview_clip_file=has_pclip_file,
                                         )
-                                        need_rating = bool(include_rating and not comp_state["rating"])
-                                        need_tags = bool(include_tags and not comp_state["tags"])
-                                        need_preview = bool(include_preview and not comp_state["preview"])
-                                        need_storyboard = bool(include_storyboard and not comp_state["storyboard"])
-                                        need_preview_clip = bool(include_preview_clip and not comp_state.get("previewClip"))
+                                        need_rating = bool(include_rating and (not fill_missing or not comp_state["rating"]))
+                                        need_tags = bool(include_tags and (not fill_missing or not comp_state["tags"]))
+                                        need_preview = bool(include_preview and (not fill_missing or not comp_state["preview"]))
+                                        need_storyboard = bool(include_storyboard and (not fill_missing or not comp_state["storyboard"]))
+                                        need_preview_clip = bool(
+                                            include_preview_clip
+                                            and (
+                                                not fill_missing
+                                                or not comp_state.get("previewClip")
+                                                or (force_preview_clip and not comp_state.get("previewClipUpgraded"))
+                                            )
+                                        )
                                         if not (need_rating or need_tags or need_preview or need_storyboard or need_preview_clip):
                                             if not comp_state["duration"]:
                                                 if include_storyboard:

@@ -1400,6 +1400,7 @@ def inspect_autotag_completeness(
             "preview": False,
             "storyboard": False,
             "previewClip": False,
+            "previewClipUpgraded": False,
         }
     feats = data.get("features") if isinstance(data.get("features"), dict) else {}
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
@@ -1427,6 +1428,9 @@ def inspect_autotag_completeness(
     has_preview = bool(has_sheet_file and len(kf.get("frames") or []) > 0)
     has_storyboard = bool(has_sb_file and int(sb.get("count") or 0) > 1)
     has_preview_clip = bool(has_preview_clip_file and int(pc.get("durationMs") or 0) > 0)
+    is_preview_clip_upgraded = bool(
+        has_preview_clip and (int(pc.get("qualityVersion") or 0) >= 2 or int(pc.get("fps") or 0) >= 15)
+    )
     return {
         "duration": has_duration,
         "rating": has_rating,
@@ -1434,6 +1438,7 @@ def inspect_autotag_completeness(
         "preview": has_preview,
         "storyboard": has_storyboard,
         "previewClip": has_preview_clip,
+        "previewClipUpgraded": is_preview_clip_upgraded,
     }
 
 
@@ -1707,6 +1712,7 @@ def _build_preview_clip(
                 "cutCount": len(cuts),
                 "sizeBytes": len(mp4_bytes),
                 "mimeType": "video/mp4",
+                "qualityVersion": 2,
             }, b64_clip
     except Exception as exc:
         logger.debug("[Auto-Tag] Preview clip build skipped: %s", exc)
