@@ -1643,7 +1643,7 @@ def _build_preview_clip(
     ffmpeg = ffmpeg_bin or _find_ffmpeg_bin("ffmpeg")
     src_w = max(16, int(meta.get("width") or 640))
     src_h = max(16, int(meta.get("height") or 360))
-    max_edge = 540
+    max_edge = 720
     if src_w >= src_h:
         clip_w = min(src_w, max_edge)
         clip_h = max(16, int(round(clip_w * (src_h / src_w))))
@@ -1657,7 +1657,7 @@ def _build_preview_clip(
 
     cuts = _select_preview_clip_cuts(duration_ms, segments=segments)
 
-    target_fps = 12
+    target_fps = 15
     try:
         with tempfile.TemporaryDirectory(prefix="vb_pclip_") as tmp:
             out_mp4 = Path(tmp) / "preview_clip.mp4"
@@ -1667,7 +1667,7 @@ def _build_preview_clip(
             for idx, (t0, seg_len) in enumerate(cuts):
                 cmd.extend(["-ss", f"{t0:.3f}", "-t", f"{seg_len:.3f}", "-i", video_path])
                 filter_parts.append(
-                    f"[{idx}:v]scale={clip_w}:{clip_h}:flags=bilinear,fps={target_fps},setsar=1[v{idx}]"
+                    f"[{idx}:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[v{idx}]"
                 )
                 concat_inputs.append(f"[v{idx}]")
             if len(cuts) > 1:
@@ -1677,7 +1677,7 @@ def _build_preview_clip(
                 out_map = "[outv]"
             else:
                 filter_parts[0] = (
-                    f"[0:v]scale={clip_w}:{clip_h}:flags=bilinear,fps={target_fps},setsar=1[outv]"
+                    f"[0:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[outv]"
                 )
                 out_map = "[outv]"
 
@@ -1686,8 +1686,8 @@ def _build_preview_clip(
                 "-map", out_map,
                 "-an",
                 "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", "29",
+                "-preset", "fast",
+                "-crf", "24",
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
                 str(out_mp4),
