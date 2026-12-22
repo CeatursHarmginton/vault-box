@@ -77,6 +77,7 @@ def _call_analyze_sync(
     include_preview: bool,
     include_storyboard: bool,
     include_preview_clip: bool = False,
+    include_preview_clip_audio: bool = False,
     existing_segments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import inspect
@@ -97,6 +98,8 @@ def _call_analyze_sync(
             extra_kw["include_storyboard"] = include_storyboard
         if has_varkw or "include_preview_clip" in params:
             extra_kw["include_preview_clip"] = include_preview_clip
+        if has_varkw or "include_preview_clip_audio" in params:
+            extra_kw["include_preview_clip_audio"] = include_preview_clip_audio
         if (has_varkw or "existing_segments" in params) and existing_segments:
             extra_kw["existing_segments"] = existing_segments
     except Exception:
@@ -156,7 +159,8 @@ async def run_autotag_batch_job(
     include_preview = _opt_bool(live_opts, "autotag_include_preview", "autotagIncludePreview", default=True)
     include_storyboard = _opt_bool(live_opts, "autotag_include_storyboard", "autotagIncludeStoryboard", default=True)
     include_preview_clip = _opt_bool(live_opts, "autotag_include_preview_clip", "autotagIncludePreviewClip", default=False)
-    force_preview_clip = _opt_bool(live_opts, "autotag_force_preview_clip", "autotagForcePreviewClip", default=False) and include_preview_clip
+    force_preview_clip = _opt_bool(live_opts, "autotag_force_preview_clip", "autotagForcePreviewClip", default=True) and include_preview_clip
+    preview_clip_audio = _opt_bool(live_opts, "autotag_preview_clip_audio", "autotagPreviewClipAudio", default=False) and include_preview_clip
     fill_missing = _opt_bool(live_opts, "autotag_fill_missing", "autotagFillMissing", default=False)
     if not (include_rating or include_tags or include_preview or include_storyboard or include_preview_clip):
         raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (AI Rating, Tags, Preview Frame, Storyboard hoặc Preview Clip).")
@@ -519,7 +523,7 @@ async def run_autotag_batch_job(
                                         and (not include_tags or bool(hint_entry.get("tags")))
                                         and (not include_preview or (bool(hint_entry.get("preview")) and has_sheet_file))
                                         and (not include_storyboard or (bool(hint_entry.get("storyboard")) and has_sb_file))
-                                        and (not include_preview_clip or (not force_preview_clip and bool(hint_entry.get("previewClip")) and has_pclip_file))
+                                        and (not include_preview_clip or (not force_preview_clip and bool(hint_entry.get("previewClip")) and (not preview_clip_audio or bool(hint_entry.get("previewClipHasAudio"))) and has_pclip_file))
                                         and bool(hint_entry.get("duration"))
                                     )
                                 if hint_complete:
@@ -598,6 +602,7 @@ async def run_autotag_batch_job(
                                                 not fill_missing
                                                 or not comp_state.get("previewClip")
                                                 or (force_preview_clip and not comp_state.get("previewClipUpgraded"))
+                                                or (preview_clip_audio and not comp_state.get("previewClipHasAudio"))
                                             )
                                         )
                                         if not (need_rating or need_tags or need_preview or need_storyboard or need_preview_clip):
@@ -882,6 +887,7 @@ async def run_autotag_batch_job(
                         include_preview=need_preview,
                         include_storyboard=need_storyboard,
                         include_preview_clip=need_preview_clip,
+                        include_preview_clip_audio=preview_clip_audio,
                         existing_segments=(existing_json_obj.get("segments") if isinstance(existing_json_obj, dict) else None),
                     )
                 except CorruptVideoError as first_corrupt_exc:
@@ -915,6 +921,7 @@ async def run_autotag_batch_job(
                         include_preview=need_preview,
                         include_storyboard=need_storyboard,
                         include_preview_clip=need_preview_clip,
+                        include_preview_clip_audio=preview_clip_audio,
                         existing_segments=(existing_json_obj.get("segments") if isinstance(existing_json_obj, dict) else None),
                     )
                 infer_ms = round((time.monotonic() - t0) * 1000.0, 1)

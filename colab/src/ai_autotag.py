@@ -1401,6 +1401,7 @@ def inspect_autotag_completeness(
             "storyboard": False,
             "previewClip": False,
             "previewClipUpgraded": False,
+            "previewClipHasAudio": False,
         }
     feats = data.get("features") if isinstance(data.get("features"), dict) else {}
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
@@ -1431,6 +1432,7 @@ def inspect_autotag_completeness(
     is_preview_clip_upgraded = bool(
         has_preview_clip and (int(pc.get("qualityVersion") or 0) >= 2 or int(pc.get("fps") or 0) >= 15)
     )
+    has_preview_clip_audio = bool(has_preview_clip and pc.get("hasAudio"))
     return {
         "duration": has_duration,
         "rating": has_rating,
@@ -1439,6 +1441,7 @@ def inspect_autotag_completeness(
         "storyboard": has_storyboard,
         "previewClip": has_preview_clip,
         "previewClipUpgraded": is_preview_clip_upgraded,
+        "previewClipHasAudio": has_preview_clip_audio,
     }
 
 
@@ -1572,20 +1575,27 @@ def merge_autotag_payloads(
 def _select_preview_clip_cuts(
     duration_ms: int,
     segments: list[dict[str, Any]] | None = None,
+    *,
+    include_audio: bool = False,
 ) -> list[tuple[float, float]]:
     """
-    Pick cut intervals (start_sec, len_sec) totaling ~8-9s for hover preview:
-      - Prioritizes highest-scoring AI Rating segments with temporal spacing so cuts cover diverse highlights.
-      - Falls back to uniform spread if segments are missing or sparse.
+    Pick highlight/spread cuts across the video for the preview clip.
+    Uses longer segments when audio is enabled (or in general for smoother Shorts)
+    to avoid jarring audio/scene jumps.
     """
     dur_s = max(1.0, float(duration_ms) / 1000.0) if duration_ms > 0 else 60.0
-    if dur_s <= 8.5:
-        return [(0.0, round(min(dur_s, 8.0), 3))]
+    if dur_s <= 9.5:
+        return [(0.0, round(min(dur_s, 9.0), 3))]
 
-    n_cuts = 8 if dur_s >= 20.0 else 5
-    seg_dur = 1.1
+    if include_audio:
+        n_cuts = 4 if dur_s >= 20.0 else 3
+        seg_dur = 2.5
+        min_gap = max(3.5, (dur_s * 0.72) / max(1, n_cuts))
+    else:
+        n_cuts = 5 if dur_s >= 20.0 else 4
+        seg_dur = 1.8
+        min_gap = max(2.8, (dur_s * 0.72) / max(1, n_cuts))
     max_start = max(0.0, dur_s - seg_dur)
-    min_gap = max(2.2, (dur_s * 0.72) / max(1, n_cuts))
 
     chosen_starts: list[float] = []
     valid_segs: list[tuple[float, float]] = []
@@ -1633,6 +1643,26 @@ def _select_preview_clip_cuts(
     return [(round(t0, 3), seg_dur) for t0 in chosen_starts]
 
 
+def _video_has_audio_stream(video_path: str) -> bool:
+    ffprobe = _find_ffmpeg_bin("ffprobe")
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0",
+                video_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).decode("utf-8", errors="ignore").strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
 def _build_preview_clip(
     video_path: str,
     *,
@@ -1640,8 +1670,9 @@ def _build_preview_clip(
     duration_ms: int,
     segments: list[dict[str, Any]] | None = None,
     ffmpeg_bin: str | None = None,
+    include_audio: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Extract ~8-9s of highlight/spread cuts across the video and encode a compact muted MP4 hover preview clip."""
+    """Extract highlight/spread cuts across the video and encode a compact 720p MP4 preview clip (optionally with AAC audio)."""
     if not video_path or not Path(video_path).is_file():
         return None, ""
 
@@ -1660,7 +1691,8 @@ def _build_preview_clip(
     clip_w = max(16, clip_w)
     clip_h = max(16, clip_h)
 
-    cuts = _select_preview_clip_cuts(duration_ms, segments=segments)
+    has_audio = bool(include_audio and _video_has_audio_stream(video_path))
+    cuts = _select_preview_clip_cuts(duration_ms, segments=segments, include_audio=has_audio)
 
     target_fps = 15
     try:
@@ -1674,29 +1706,57 @@ def _build_preview_clip(
                 filter_parts.append(
                     f"[{idx}:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[v{idx}]"
                 )
-                concat_inputs.append(f"[v{idx}]")
-            if len(cuts) > 1:
-                filter_parts.append(
-                    f"{''.join(concat_inputs)}concat=n={len(cuts)}:v=1:a=0[outv]"
-                )
-                out_map = "[outv]"
-            else:
-                filter_parts[0] = (
-                    f"[0:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[outv]"
-                )
-                out_map = "[outv]"
+                if has_audio:
+                    filter_parts.append(
+                        f"[{idx}:a]aresample=async=1:first_pts=0,aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]"
+                    )
+                    concat_inputs.append(f"[v{idx}][a{idx}]")
+                else:
+                    concat_inputs.append(f"[v{idx}]")
 
-            cmd.extend([
-                "-filter_complex", ";".join(filter_parts),
-                "-map", out_map,
-                "-an",
-                "-c:v", "libx264",
-                "-preset", "fast",
-                "-crf", "24",
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-                str(out_mp4),
-            ])
+            if has_audio:
+                if len(cuts) > 1:
+                    filter_parts.append(
+                        f"{''.join(concat_inputs)}concat=n={len(cuts)}:v=1:a=1[outv][outa]"
+                    )
+                else:
+                    filter_parts = [
+                        f"[0:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[outv]",
+                        "[0:a]aresample=async=1:first_pts=0,aformat=sample_rates=44100:channel_layouts=stereo[outa]",
+                    ]
+                cmd.extend([
+                    "-filter_complex", ";".join(filter_parts),
+                    "-map", "[outv]",
+                    "-map", "[outa]",
+                    "-c:a", "aac",
+                    "-b:a", "64k",
+                    "-c:v", "libx264",
+                    "-preset", "fast",
+                    "-crf", "24",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    str(out_mp4),
+                ])
+            else:
+                if len(cuts) > 1:
+                    filter_parts.append(
+                        f"{''.join(concat_inputs)}concat=n={len(cuts)}:v=1:a=0[outv]"
+                    )
+                else:
+                    filter_parts[0] = (
+                        f"[0:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[outv]"
+                    )
+                cmd.extend([
+                    "-filter_complex", ";".join(filter_parts),
+                    "-map", "[outv]",
+                    "-an",
+                    "-c:v", "libx264",
+                    "-preset", "fast",
+                    "-crf", "24",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    str(out_mp4),
+                ])
             subprocess.check_call(cmd, stderr=subprocess.DEVNULL, timeout=90)
             if not out_mp4.is_file() or out_mp4.stat().st_size == 0:
                 return None, ""
@@ -1713,6 +1773,7 @@ def _build_preview_clip(
                 "sizeBytes": len(mp4_bytes),
                 "mimeType": "video/mp4",
                 "qualityVersion": 2,
+                "hasAudio": has_audio,
             }, b64_clip
     except Exception as exc:
         logger.debug("[Auto-Tag] Preview clip build skipped: %s", exc)
@@ -1727,6 +1788,7 @@ def _fast_extract_preview_and_storyboard_only(
     include_preview: bool,
     include_storyboard: bool,
     include_preview_clip: bool = False,
+    include_preview_clip_audio: bool = False,
     existing_segments: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -1893,6 +1955,7 @@ def _fast_extract_preview_and_storyboard_only(
             meta=meta,
             duration_ms=duration_ms,
             segments=existing_segments,
+            include_audio=bool(include_preview_clip_audio),
         )
 
     video_meta, _ = _build_video_meta_and_summary(
@@ -1957,6 +2020,7 @@ def analyze_video_autotag_sync(
     include_preview: bool = True,
     include_storyboard: bool = True,
     include_preview_clip: bool = False,
+    include_preview_clip_audio: bool = False,
     existing_segments: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -1977,6 +2041,7 @@ def analyze_video_autotag_sync(
             include_preview=bool(include_preview),
             include_storyboard=bool(include_storyboard),
             include_preview_clip=bool(include_preview_clip),
+            include_preview_clip_audio=bool(include_preview_clip_audio),
             existing_segments=existing_segments,
             progress_cb=progress_cb,
         )
@@ -2312,6 +2377,7 @@ def analyze_video_autotag_sync(
             meta=meta,
             duration_ms=duration_ms,
             segments=segments or existing_segments,
+            include_audio=bool(include_preview_clip_audio),
         )
 
     out_payload: dict[str, Any] = {
