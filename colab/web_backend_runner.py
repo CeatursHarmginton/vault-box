@@ -86,6 +86,7 @@ def main() -> None:
 
     try:
         assert cf_proc.stdout is not None
+        last_heartbeat = 0.0
         for line in cf_proc.stdout:
             if not public_url:
                 m = _URL_RE.search(line)
@@ -94,11 +95,15 @@ def main() -> None:
             if public_url and not announced:
                 announced = True
                 _start_rotation(public_url)
+                last_heartbeat = time.time()
                 print("=" * 64)
-                print("VaultBox Web Backend READY:", public_url)
+                print("VaultBox Web Backend READY (Direct Streaming):", public_url)
                 if web_app_url:
                     print(f"Open Vercel Web App: {web_app_url}/?api={public_url}")
                 print("=" * 64)
+            elif public_url and announced and (time.time() - last_heartbeat) >= 120.0:
+                last_heartbeat = time.time()
+                _start_rotation(public_url)
             if api_proc.poll() is not None:
                 raise RuntimeError("FastAPI process exited unexpectedly")
     finally:
