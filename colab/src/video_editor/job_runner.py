@@ -519,6 +519,59 @@ async def run_video_edit_job(job: JobState) -> None:
                 shutil.copy2(temp_render_path, staged_output_file)
             job.set_upscale_progress({"stagedExportFilename": out_filename, "stagedExportSize": final_size})
 
+        # Fast-regenerate preview sheet, storyboard, and preview clip (no ONNX) when source had AI metadata
+        remapped_ai_meta = options.get("remappedAiMetadata")
+        staged_ai_meta = False
+        if isinstance(remapped_ai_meta, dict) and remapped_ai_meta:
+            try:
+                import base64
+                import json as _json
+                from ..ai_autotag import _fast_extract_preview_and_storyboard_only, encode_vbsheet_bytes
+
+                out_probe = _probe_media_json(temp_render_path) or {}
+                v_st = next(
+                    (s for s in (out_probe.get("streams") or []) if s.get("codec_type") == "video"),
+                    {},
+                )
+                out_dur_ms = int(round(float((out_probe.get("format") or {}).get("duration") or total_dur_sec) * 1000.0))
+                out_w = int(v_st.get("width") or (remapped_ai_meta.get("videoMeta") or {}).get("width") or 640)
+                out_h = int(v_st.get("height") or (remapped_ai_meta.get("videoMeta") or {}).get("height") or 360)
+                fast_out = await asyncio.to_thread(
+                    _fast_extract_preview_and_storyboard_only,
+                    str(temp_render_path),
+                    meta={"width": out_w, "height": out_h},
+                    duration_ms=max(1000, out_dur_ms),
+                    include_preview=True,
+                    include_storyboard=True,
+                    include_preview_clip=True,
+                    existing_segments=remapped_ai_meta.get("segments") if isinstance(remapped_ai_meta.get("segments"), list) else None,
+                )
+                export_stage_dir = JOBS_DIR / job.job_id / "exports"
+                export_stage_dir.mkdir(parents=True, exist_ok=True)
+                sheet_b64 = fast_out.pop("_sheetBytesBase64", "")
+                sb_b64 = fast_out.pop("_storyboardBytesBase64", "")
+                pclip_b64 = fast_out.pop("_previewClipBytesBase64", "")
+                if sheet_b64:
+                    (export_stage_dir / "_vb_edit_sheet.bin").write_bytes(encode_vbsheet_bytes(base64.b64decode(sheet_b64)))
+                if sb_b64:
+                    (export_stage_dir / "_vb_edit_storyboard.bin").write_bytes(encode_vbsheet_bytes(base64.b64decode(sb_b64)))
+                if pclip_b64:
+                    (export_stage_dir / "_vb_edit_preview_clip.mp4").write_bytes(base64.b64decode(pclip_b64))
+                (export_stage_dir / "_vb_edit_ai_meta.json").write_text(
+                    _json.dumps({
+                        "durationMs": fast_out.get("durationMs") or out_dur_ms,
+                        "videoMeta": fast_out.get("videoMeta") or {},
+                        "keyFrames": fast_out.get("keyFrames"),
+                        "storyboard": fast_out.get("storyboard"),
+                        "previewClip": fast_out.get("previewClip"),
+                    }, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                staged_ai_meta = True
+                job.log("[AI Metadata] Preserved AI rating & fast-regenerated preview/storyboard/clip.")
+            except Exception as ai_exc:
+                job.log(f"[AI Metadata] Fast post-edit metadata extraction skipped: {ai_exc}")
+
         # ── Phase 3: Upload Result to Cloud Target (if configured) ───────────
         target_prov = str(target.get("provider") or "").strip().lower()
         if target_prov and target_prov != "local":
@@ -572,7 +625,7 @@ async def run_video_edit_job(job: JobState) -> None:
     finally:
         await close_shared_clients()
         if job.status == "completed" and options.get("cleanupAfterFinish", True):
-            if options.get("download_to_pc") or str((target or {}).get("provider") or "").lower() == "local":
+            if options.get("download_to_pc") or str((target or {}).get("provider") or "").lower() == "local" or locals().get("staged_ai_meta"):
                 for sub_k in ("input", "work", "output"):
                     shutil.rmtree(dirs[sub_k], ignore_errors=True)
             else:
