@@ -33,7 +33,14 @@ def _wait_health(timeout_sec: int = 60) -> bool:
 
 def _start_rotation(server_id: str) -> None:
     url = f"http://127.0.0.1:{PORT}/api/colab/rotation/start"
-    body = json.dumps({"active_server_id": server_id}).encode("utf-8")
+    body = json.dumps(
+        {
+            "active_server_id": server_id,
+            "public_url": server_id,
+            "mode": "colab_cf",
+            "skip_provision": True,
+        }
+    ).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
