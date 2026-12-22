@@ -51,6 +51,8 @@ def _start_rotation(server_id: str) -> None:
 
 def main() -> None:
     os.chdir(PROJECT_ROOT)
+    (PROJECT_ROOT / "frontend" / "static").mkdir(parents=True, exist_ok=True)
+    os.environ["PYTHONPATH"] = str(PROJECT_ROOT)
     os.environ.setdefault("VAULTBOX_WEB_MODE", "1")
     os.environ.setdefault("VAULTBOX_REQUIRE_AUTH", "1")
 
@@ -67,7 +69,7 @@ def main() -> None:
     print("[WEB-BACKEND] Starting FastAPI on port", PORT)
     api_proc = subprocess.Popen(uvicorn_cmd)
 
-    if not _wait_health():
+    if not _wait_health(timeout_sec=90):
         api_proc.terminate()
         raise RuntimeError("VaultBox Web Backend failed healthcheck")
 
