@@ -31,7 +31,7 @@ def _wait_health(timeout_sec: int = 60) -> bool:
     return False
 
 
-def _start_rotation(server_id: str) -> None:
+def _start_rotation(server_id: str, *, quiet: bool = False) -> None:
     url = f"http://127.0.0.1:{PORT}/api/colab/rotation/start"
     body = json.dumps(
         {
@@ -44,7 +44,8 @@ def _start_rotation(server_id: str) -> None:
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
-            print("[ROTATION]", resp.read().decode("utf-8", errors="ignore"))
+            if not quiet:
+                print("[ROTATION]", resp.read().decode("utf-8", errors="ignore"))
     except Exception as exc:
         print("[ROTATION] Warning:", exc)
 
@@ -65,6 +66,9 @@ def main() -> None:
         "0.0.0.0",
         "--port",
         str(PORT),
+        "--no-access-log",
+        "--log-level",
+        "warning",
     ]
     print("[WEB-BACKEND] Starting FastAPI on port", PORT)
     api_proc = subprocess.Popen(uvicorn_cmd)
@@ -105,7 +109,7 @@ def main() -> None:
                 print("=" * 64)
             elif public_url and announced and (time.time() - last_heartbeat) >= 120.0:
                 last_heartbeat = time.time()
-                _start_rotation(public_url)
+                _start_rotation(public_url, quiet=True)
             if api_proc.poll() is not None:
                 raise RuntimeError("FastAPI process exited unexpectedly")
     finally:
