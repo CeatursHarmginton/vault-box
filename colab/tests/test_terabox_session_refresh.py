@@ -191,3 +191,70 @@ def test_transfer_job_auto_refreshes_terabox_before_waiting_account(monkeypatch)
         assert refreshed_called == 2
 
     asyncio.run(run())
+
+
+def test_terabox_upload_file_recovers_from_errno10_superfile_failed(tmp_path: Path, monkeypatch):
+    async def run() -> None:
+        local_file = tmp_path / "video.mp4"
+        local_file.write_bytes(b"mp4-payload")
+        creds: dict[str, Any] = {
+            "account_id": "tb-acc-10",
+            "cookies": {"ndus": "ok-ndus"},
+            "jstoken": "ok-js",
+            "bdstoken": "a" * 32,
+            "region_host": "https://www.terabox.com",
+        }
+        provider = TeraBoxProvider()
+        sess = TeraBoxSession(creds)
+
+        async def fake_session(_creds: dict[str, Any]) -> TeraBoxSession:
+            return sess
+
+        async def fake_ensure_parent(_s: TeraBoxSession, parent: str, _rel: str) -> str:
+            return parent
+
+        pre_count = 0
+
+        async def fake_precreate(_s: TeraBoxSession, _rp: str, _p: str, _sz: int, _h: dict[str, Any], rtype: str = "2") -> dict[str, Any]:
+            nonlocal pre_count
+            pre_count += 1
+            return {"errno": 0, "uploadid": f"up-{pre_count}"}
+
+        async def fake_hosts(_s: TeraBoxSession) -> list[str]:
+            return ["https://dm1-cdata.terabox.com", "https://dm2-cdata.terabox.com"]
+
+        uploaded_rounds: list[tuple[str, str]] = []
+
+        async def fake_upload_parts(_s: TeraBoxSession, host: str, _lp: Path, _rp: str, upload_id: str, *_args: Any) -> None:
+            uploaded_rounds.append((host, upload_id))
+
+        create_calls: list[str] = []
+
+        async def fake_request_json(method: str, url: str, *, context: str, **kw: Any) -> dict[str, Any]:
+            if "/api/create" in url:
+                uid = str((kw.get("data") or {}).get("uploadid") or "")
+                create_calls.append(uid)
+                if uid == "up-1":
+                    raise ProviderFailure("UPLOAD_FAILED", f"TeraBox API error ({context}: errno=10, create super file failed)", {"errno": 10})
+                return {"errno": 0, "fs_id": 777}
+            return {"errno": 0}
+
+        monkeypatch.setattr(provider, "_session", fake_session)
+        monkeypatch.setattr(provider, "_ensure_relative_parent", fake_ensure_parent)
+        monkeypatch.setattr(provider, "_precreate_upload", fake_precreate)
+        monkeypatch.setattr(provider, "_upload_hosts", fake_hosts)
+        monkeypatch.setattr(provider, "_upload_parts", fake_upload_parts)
+        monkeypatch.setattr(sess, "request_json", fake_request_json)
+
+        job = JobState("tb-upload-errno10", {"source": {}, "target": {"provider": "terabox"}})
+        result = await provider.upload_file(creds, local_file, {"id": "/ZIP HOME"}, job)
+        assert result["errno"] == 0
+        assert pre_count == 2
+        assert uploaded_rounds == [
+            ("https://dm1-cdata.terabox.com", "up-1"),
+            ("https://dm2-cdata.terabox.com", "up-2"),
+        ]
+        assert create_calls == ["up-1", "up-1", "up-2"]
+        await sess.aclose()
+
+    asyncio.run(run())

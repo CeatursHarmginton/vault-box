@@ -808,65 +808,85 @@ class TeraBoxProvider(BaseProvider):
         options = progress.payload.get("options") or {}
         replace = bool(options.get("replace"))
         rtype = "3" if replace else "2"
-        
-        pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
-        upload_id = pre.get("uploadid") or pre.get("upload_id")
-        if not upload_id:
-            raise ProviderFailure("UPLOAD_FAILED", "TeraBox precreate did not return uploadid")
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        last = ""
-        uploaded = False
         part_count = 1 if size == 0 else (size + PART - 1) // PART
         thread_count = int(options.get("upload_threads") or options.get("uploadThreads") or options.get("download_threads") or options.get("threads_per_item") or options.get("downloadThreads") or UPLOAD_CONCURRENCY)
         ladder = tuple(dict.fromkeys((thread_count, UPLOAD_CONCURRENCY, 16, 8, 4, 2, 1))) if part_count > 1 else (thread_count,)
-        for index, host in enumerate(await self._upload_hosts(s)):
-            if index:
-                # A different host will not accept the previous host's uploadid.
-                pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
-                upload_id = pre.get("uploadid") or pre.get("upload_id") or upload_id
-            for concurrency in ladder:
-                try:
-                    await self._upload_parts(s, host, local_path, remote_path, str(upload_id), size, mime, progress, concurrency)
-                    uploaded = True
-                    break
-                except (JobCancelled, asyncio.CancelledError):
-                    raise
-                except ProviderFailure as exc:
-                    last = exc.message
-                    if exc.code in ("INVALID_PROVIDER_CREDENTIALS", "PROVIDER_RATE_LIMITED"):
+
+        hosts_base = await self._upload_hosts(s)
+        for upload_round in range(2):
+            pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
+            upload_id = pre.get("uploadid") or pre.get("upload_id")
+            if not upload_id:
+                raise ProviderFailure("UPLOAD_FAILED", "TeraBox precreate did not return uploadid")
+            last = ""
+            uploaded = False
+            round_hosts = hosts_base if upload_round == 0 or len(hosts_base) <= 1 else (hosts_base[1:] + hosts_base[:1])
+            for index, host in enumerate(round_hosts):
+                if index:
+                    # A different host will not accept the previous host's uploadid.
+                    pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
+                    upload_id = pre.get("uploadid") or pre.get("upload_id") or upload_id
+                for concurrency in ladder:
+                    try:
+                        await self._upload_parts(s, host, local_path, remote_path, str(upload_id), size, mime, progress, concurrency)
+                        uploaded = True
+                        break
+                    except (JobCancelled, asyncio.CancelledError):
                         raise
-                except Exception as exc:
-                    last = str(exc)
-            if uploaded:
-                break
-        if not uploaded:
-            raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload parts failed: {last}")
-        created: dict[str, Any] | None = None
-        for create_attempt in range(3):
-            try:
-                created = await s.request_json("POST", f"{s.base}/api/create", context=f"upload create {remote_path}", params=s.params(a="commit"), data={
-                    "path": remote_path, "size": str(size), "isdir": "0", "uploadid": str(upload_id), "target_path": parent, "block_list": json.dumps(hashes["chunks"]), "content-md5": hashes["file"], "slice-md5": hashes["slice"], "content-crc32": str(hashes["crc32"]), "rtype": rtype, "local_mtime": "0",
-                }, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
-                break
-            except ProviderFailure as exc:
-                err_no = (exc.details or {}).get("errno")
-                recoverable_auth = (
-                    exc.code in {"PROVIDER_NEEDS_VERIFY", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}
-                    or err_no == 460030
-                    or "dragdrop" in exc.message.lower()
-                )
-                if create_attempt < 2 and recoverable_auth:
-                    refreshed = await self._refresh_web_session(credentials)
-                    s = await self._session(credentials)
-                    if refreshed:
-                        s.apply_credentials(credentials)
-                    await asyncio.sleep(0.8 * (create_attempt + 1))
-                    continue
-                raise
-        if isinstance(created, dict):
-            created.setdefault("path", remote_path)
-            created.setdefault("name", name)
-        return created or {}
+                    except ProviderFailure as exc:
+                        last = exc.message
+                        if exc.code in ("INVALID_PROVIDER_CREDENTIALS", "PROVIDER_RATE_LIMITED"):
+                            raise
+                    except Exception as exc:
+                        last = str(exc)
+                if uploaded:
+                    break
+            if not uploaded:
+                raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload parts failed: {last}")
+            created: dict[str, Any] | None = None
+            reupload_superfile = False
+            superfile_retried = False
+            for create_attempt in range(3):
+                try:
+                    created = await s.request_json("POST", f"{s.base}/api/create", context=f"upload create {remote_path}", params=s.params(a="commit"), data={
+                        "path": remote_path, "size": str(size), "isdir": "0", "uploadid": str(upload_id), "target_path": parent, "block_list": json.dumps(hashes["chunks"]), "content-md5": hashes["file"], "slice-md5": hashes["slice"], "content-crc32": str(hashes["crc32"]), "rtype": rtype, "local_mtime": "0",
+                    }, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
+                    break
+                except ProviderFailure as exc:
+                    err_no = (exc.details or {}).get("errno")
+                    msg_low = exc.message.lower()
+                    is_superfile_err = err_no == 10 or "create super file failed" in msg_low
+                    if is_superfile_err:
+                        if not superfile_retried:
+                            superfile_retried = True
+                            await asyncio.sleep(1.0)
+                            continue
+                        if upload_round == 0:
+                            progress.log(f"[TeraBox] create super file failed (errno=10) on {name}; retrying with fresh uploadid...")
+                            reupload_superfile = True
+                            break
+                    recoverable_auth = (
+                        exc.code in {"PROVIDER_NEEDS_VERIFY", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}
+                        or err_no == 460030
+                        or "dragdrop" in msg_low
+                    )
+                    if create_attempt < 2 and recoverable_auth:
+                        refreshed = await self._refresh_web_session(credentials)
+                        s = await self._session(credentials)
+                        if refreshed:
+                            s.apply_credentials(credentials)
+                        await asyncio.sleep(0.8 * (create_attempt + 1))
+                        continue
+                    raise
+            if reupload_superfile:
+                await asyncio.sleep(1.0)
+                continue
+            if isinstance(created, dict):
+                created.setdefault("path", remote_path)
+                created.setdefault("name", name)
+            return created or {}
+        raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload create failed: {remote_path}")
 
     async def replace_file(self, credentials: dict[str, Any], local_path: Path, source_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
         relay = source_ref.get("relay") if isinstance(source_ref.get("relay"), dict) else {}
