@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from src.jobs.progress import JobState
+from src.jobs.transfer_job import _try_auto_refresh_target_session
+from src.providers.base import ProviderFailure
+from src.providers.pikpak import apply_live_credentials_sync
+from src.providers.terabox import (
+    TeraBoxProvider,
+    TeraBoxSession,
+    _LIVE_TERABOX_SESSIONS,
+    sync_terabox_live_credentials,
+)
+
+
+class _DummyResp:
+    def __init__(self, payload: dict[str, Any], status_code: int = 200, cookies: dict[str, str] | None = None, text: str = "") -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self.cookies = cookies or {}
+        self.text = text
+
+    def json(self) -> dict[str, Any]:
+        return dict(self._payload)
+
+
+def test_terabox_request_json_recovers_from_460030_dragdrop_via_bootstrap(monkeypatch):
+    async def run() -> None:
+        sess = TeraBoxSession({"cookies": {"ndus": "old-ndus"}, "jstoken": "old-js", "bdstoken": "b" * 32})
+        calls: list[dict[str, Any]] = []
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.cookies = httpx.Cookies({"ndus": "old-ndus"})
+
+            async def request(self, method: str, url: str, **kw: Any) -> _DummyResp:
+                calls.append({"method": method, "url": url, "params": dict(kw.get("params") or {})})
+                if len(calls) == 1:
+                    return _DummyResp({"errno": 460030, "errmsg": "dragdrop"})
+                return _DummyResp({"errno": 0, "path": "/test.jpg"})
+
+            async def get(self, url: str, **kw: Any) -> _DummyResp:
+                return _DummyResp(
+                    {},
+                    cookies={"ndus": "new-ndus"},
+                    text='<script>var jsToken = "ABCDEF123456"; var bdstoken = "' + ("a" * 32) + '";</script>',
+                )
+
+        fake_client = _FakeClient()
+        monkeypatch.setattr(sess, "client", lambda: fake_client)
+
+        res = await sess.request_json(
+            "POST",
+            "https://www.terabox.com/api/create",
+            context="upload create /test.jpg",
+            params=sess.params(a="commit"),
+        )
+        assert res["errno"] == 0
+        assert len(calls) == 2
+        assert calls[0]["params"]["jsToken"] == "old-js"
+        assert calls[1]["params"]["jsToken"] == "ABCDEF123456"
+
+    asyncio.run(run())
+
+
+def test_terabox_upload_file_refreshes_session_on_460030_create(tmp_path: Path, monkeypatch):
+    async def run() -> None:
+        local_file = tmp_path / "photo.jpg"
+        local_file.write_bytes(b"hello-terabox")
+        creds: dict[str, Any] = {
+            "account_id": "tb-acc-1",
+            "cookies": {"ndus": "old-ndus"},
+            "jstoken": "old-js",
+            "bdstoken": "a" * 32,
+            "region_host": "https://www.terabox.com",
+        }
+        provider = TeraBoxProvider()
+        sess = TeraBoxSession(creds)
+        sess._api_client = httpx.AsyncClient(cookies=sess.cookies)
+        sess._upload_client = httpx.AsyncClient(cookies=sess.cookies)
+
+        async def fake_session(_creds: dict[str, Any]) -> TeraBoxSession:
+            return sess
+
+        async def fake_ensure_parent(_s: TeraBoxSession, parent: str, _rel: str) -> str:
+            return parent
+
+        async def fake_precreate(_s: TeraBoxSession, _rp: str, _p: str, _sz: int, _h: dict[str, Any], rtype: str = "2") -> dict[str, Any]:
+            return {"errno": 0, "uploadid": "up-123"}
+
+        async def fake_hosts(_s: TeraBoxSession) -> list[str]:
+            return ["https://dm1-cdata.terabox.com"]
+
+        async def fake_upload_parts(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        create_attempts: list[str] = []
+
+        async def fake_request_json(method: str, url: str, *, context: str, **kw: Any) -> dict[str, Any]:
+            if "/api/create" in url:
+                create_attempts.append(sess.jstoken)
+                if len(create_attempts) == 1:
+                    raise ProviderFailure("PROVIDER_NEEDS_VERIFY", f"TeraBox wants verification ({context}: errno=460030, dragdrop)", {"errno": 460030})
+                return {"errno": 0, "fs_id": 999}
+            return {"errno": 0}
+
+        refresh_calls = 0
+
+        async def fake_refresh_web_session(c: dict[str, Any]) -> bool:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            c["cookies"] = {"ndus": "fresh-ndus"}
+            c["jstoken"] = "fresh-js"
+            sess.apply_credentials(c)
+            return True
+
+        monkeypatch.setattr(provider, "_session", fake_session)
+        monkeypatch.setattr(provider, "_ensure_relative_parent", fake_ensure_parent)
+        monkeypatch.setattr(provider, "_precreate_upload", fake_precreate)
+        monkeypatch.setattr(provider, "_upload_hosts", fake_hosts)
+        monkeypatch.setattr(provider, "_upload_parts", fake_upload_parts)
+        monkeypatch.setattr(provider, "_refresh_web_session", fake_refresh_web_session)
+        monkeypatch.setattr(sess, "request_json", fake_request_json)
+
+        job = JobState("tb-upload-460030", {"source": {}, "target": {"provider": "terabox"}})
+        result = await provider.upload_file(creds, local_file, {"id": "/ZIP HOME"}, job)
+        assert result["errno"] == 0
+        assert refresh_calls == 1
+        assert create_attempts == ["old-js", "fresh-js"]
+        assert sess._api_client.cookies.get("ndus") == "fresh-ndus"
+        await sess.aclose()
+
+    asyncio.run(run())
+
+
+def test_sync_job_credentials_updates_terabox_live_session():
+    _LIVE_TERABOX_SESSIONS.pop("tb-sync-1", None)
+    job = JobState(
+        "tb-sync-job",
+        {
+            "source": {"provider": "links", "items": []},
+            "target": {"provider": "terabox", "accountId": "tb-sync-1", "credentials": {"account_id": "tb-sync-1", "cookies": {"ndus": "old"}}},
+        },
+    )
+    job.auth_refresh_request = {"provider": "terabox", "accountId": "tb-sync-1", "nonce": "n1"}
+    ok = apply_live_credentials_sync(
+        job,
+        {
+            "provider": "terabox",
+            "accountId": "tb-sync-1",
+            "credentials": {"account_id": "tb-sync-1", "cookies": {"ndus": "new-ndus"}, "jstoken": "new-js", "bdstoken": "c" * 32},
+        },
+    )
+    assert ok is True
+    assert job.auth_refresh_request is None
+    assert job.payload["target"]["credentials"]["cookies"]["ndus"] == "new-ndus"
+    assert _LIVE_TERABOX_SESSIONS["tb-sync-1"]["jstoken"] == "new-js"
+
+
+def test_transfer_job_auto_refreshes_terabox_before_waiting_account(monkeypatch):
+    async def run() -> None:
+        from src.providers import PROVIDERS
+
+        tb = PROVIDERS["terabox"]
+        refreshed_called = 0
+
+        async def fake_refresh(creds: dict[str, Any]) -> bool:
+            nonlocal refreshed_called
+            refreshed_called += 1
+            creds["jstoken"] = "refreshed-js"
+            return True
+
+        monkeypatch.setattr(tb, "_refresh_web_session", fake_refresh)
+        job = JobState("tb-auto-refresh", {"source": {}, "target": {"provider": "terabox", "credentials": {"account_id": "tb1"}}})
+        target = job.payload["target"]
+        exc = ProviderFailure("UPLOAD_FAILED", "TeraBox API error (upload create /a.jpg: errno=460030, dragdrop)", {"errno": 460030})
+
+        assert await _try_auto_refresh_target_session(job, target, exc, attempt_gen=0) is True
+        assert refreshed_called == 1
+        assert target["credentials"]["jstoken"] == "refreshed-js"
+        # Same generation should not loop infinitely if immediate retry still fails
+        assert await _try_auto_refresh_target_session(job, target, exc, attempt_gen=0) is False
+        # Next generation (or after a successful upload clears _auto_refreshed_attempt_gen) can refresh again
+        job._auto_refreshed_attempt_gen = None
+        assert await _try_auto_refresh_target_session(job, target, exc, attempt_gen=0) is True
+        assert refreshed_called == 2
+
+    asyncio.run(run())

@@ -1242,13 +1242,16 @@ async def run_transfer(job: JobState) -> None:
                                     await asyncio.to_thread(encrypt_transfer_outputs_sync, upload_root, None, live_opts_up, job)
                                 active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
                                 result = await active_dst.upload_folder(target.get("credentials") or {}, upload_root, _upload_target(target.get("folder") or {}, "", options), job)
+                                job._auto_refreshed_attempt_gen = None
                                 if not getattr(job, "_waiting_for_account", False):
                                     job.error = None
                                 break
                             except ProviderFailure as exc:
-                                if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}:
+                                if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED", "PROVIDER_NEEDS_VERIFY"}:
                                     raise
                                 if _fallback_auto_upload_new_to_replace(job, options, exc):
+                                    continue
+                                if await _try_auto_refresh_target_session(job, target, exc, attempt_gen=attempt_gen):
                                     continue
                                 await _invoke_wait_for_retry_account(job, target, exc, attempt_gen=attempt_gen)
                                 continue
@@ -3889,6 +3892,7 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
                 job, job_source, eff_target, target_ref, upload_res, path, orig_src_for_meta, options
             )
             job.files_uploaded += 1
+            job._auto_refreshed_attempt_gen = None
             if not getattr(job, "_waiting_for_account", False):
                 job.error = None
             job._upload_log_done = getattr(job, "_upload_log_done", 0) + 1
@@ -3920,8 +3924,11 @@ async def _upload_path_with_retry(job: JobState, target: dict[str, Any], options
                     total_up = getattr(job, "files_to_upload", 0) or getattr(job, "_upload_log_total", 0) or job._upload_log_done or 1
                     job.log(f"[{job._upload_log_done}/{total_up}] Skipped (duplicate): {path.name}")
                     return
-                if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}:
+                if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED", "PROVIDER_NEEDS_VERIFY"}:
                     raise
+            if await _try_auto_refresh_target_session(job, target, exc, attempt_gen=job_attempt_gen if job_attempt_gen is not None else attempt_gen):
+                retry_count = 0
+                continue
             try:
                 recovered = await _recover_upload(job, target, options, exc, gate, attempt_gen, job_attempt_gen=job_attempt_gen)
             except _ItemSkippedFailure:
@@ -3985,6 +3992,7 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
                     job, job_source, target, one_target_ref, result, path, orig_src_for_meta, options
                 )
                 job.files_uploaded = 1
+                job._auto_refreshed_attempt_gen = None
                 job.uploaded_files.add(path.name)
                 job.save_state()
                 if not getattr(job, "_waiting_for_account", False):
@@ -4020,6 +4028,10 @@ async def _upload_one_with_retry(job: JobState, target: dict[str, Any], options:
                     job.finish_file(path.name, phase="upload")
                     job.log(f"[1/1] Skipped (duplicate): {path.name}")
                     return {"ok": True, "uploaded": 0, "skipped": 1, "items": []}
+                if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED", "PROVIDER_NEEDS_VERIFY"}:
+                    raise
+                if await _try_auto_refresh_target_session(job, target, exc, attempt_gen=attempt_gen):
+                    continue
                 try:
                     await _invoke_wait_for_retry_account(job, target, exc, attempt_gen=attempt_gen)
                 except _ItemSkippedFailure:
@@ -4040,6 +4052,7 @@ async def _upload_outputs_with_retry(job: JobState, target: dict[str, Any], opti
         try:
             active_dst = PROVIDERS.get(str(target.get("provider") or "").lower(), dst)
             await _upload_outputs(job, target, options, active_dst, upload_root, item)
+            job._auto_refreshed_attempt_gen = None
             if not getattr(job, "_waiting_for_account", False):
                 job.error = None
             return
@@ -4047,9 +4060,11 @@ async def _upload_outputs_with_retry(job: JobState, target: dict[str, Any], opti
             job.log(f"[SKIP] Upload outputs skipped: {exc.message}")
             return
         except ProviderFailure as exc:
-            if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}:
+            if exc.code not in {"UPLOAD_FAILED", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED", "PROVIDER_NEEDS_VERIFY"}:
                 raise
             if _fallback_auto_upload_new_to_replace(job, options, exc):
+                continue
+            if await _try_auto_refresh_target_session(job, target, exc, attempt_gen=attempt_gen):
                 continue
             try:
                 await _invoke_wait_for_retry_account(job, target, exc, attempt_gen=attempt_gen)
@@ -4283,6 +4298,46 @@ async def _wait_for_retry_account(
 
 
 _DEFAULT_WAIT_FOR_RETRY_ACCOUNT = _wait_for_retry_account
+
+
+async def _try_auto_refresh_target_session(
+    job: JobState,
+    target: dict[str, Any],
+    exc: ProviderFailure,
+    *,
+    attempt_gen: int | None = None,
+) -> bool:
+    """Attempt one automatic web-session refresh before pausing for manual account switch."""
+    prov_name = str(target.get("provider") or "").strip().lower()
+    active_dst = PROVIDERS.get(prov_name)
+    if active_dst is None or not hasattr(active_dst, "_refresh_web_session"):
+        return False
+    msg_low = f"{exc.message} {exc.details}".lower()
+    is_session_or_verify = (
+        exc.code in {"INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED", "PROVIDER_NEEDS_VERIFY"}
+        or any(tok in msg_low for tok in ("460030", "dragdrop", "session", "token", "verify", "401", "403", "credential"))
+    )
+    if not is_session_or_verify:
+        return False
+    cur_gen = attempt_gen if attempt_gen is not None else get_retry_generation(job)
+    if getattr(job, "_auto_refreshed_attempt_gen", None) == cur_gen:
+        return False
+    lock = getattr(job, "_auto_refresh_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        job._auto_refresh_lock = lock
+    async with lock:
+        if getattr(job, "_auto_refreshed_attempt_gen", None) == cur_gen:
+            return bool(getattr(job, "_auto_refreshed_ok", False))
+        try:
+            refreshed = bool(await active_dst._refresh_web_session(target.get("credentials") or {}))
+        except Exception:
+            refreshed = False
+        job._auto_refreshed_attempt_gen = cur_gen
+        job._auto_refreshed_ok = refreshed
+        if refreshed:
+            job.log(f"[Auth-Refresh] Đã tự động làm mới phiên web cho {prov_name}, đang thử upload lại...")
+        return refreshed
 
 
 async def _invoke_wait_for_retry_account(

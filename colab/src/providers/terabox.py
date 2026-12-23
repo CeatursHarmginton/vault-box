@@ -6,6 +6,7 @@ import json
 import mimetypes
 import re
 import time
+import uuid
 import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -13,7 +14,7 @@ from urllib.parse import urlparse, urlunparse
 
 import httpx
 
-from .base import BaseProvider, ProviderFailure, dict_lock, is_verify_error, owner_store, safe_name, stream_download, track_client
+from .base import BaseProvider, ProviderFailure, _loop_store, dict_lock, is_verify_error, owner_store, safe_name, stream_download, track_client
 from ..config import TERABOX_UPLOAD_CONCURRENCY
 from ..jobs.progress import JobCancelled, JobState
 
@@ -26,9 +27,81 @@ LOCATE_TTL = 600.0
 UPLOAD_CONCURRENCY = TERABOX_UPLOAD_CONCURRENCY
 JS_PAT = (r"fn%28%22([0-9A-Fa-f]+)%22%29", r'"jsToken"\s*:\s*"([0-9A-Fa-f]+)"', r"jsToken['\"]?\s*[:=]\s*['\"]([0-9A-Fa-f]+)['\"]")
 BD_PAT = (r'"bdstoken"\s*:\s*"([0-9a-f]{32})"', r"bdstoken['\"]?\s*[:=]\s*['\"]([0-9a-f]{32})['\"]")
-TOKEN_EXPIRED = {"4000020", "4000023", "450016"}
+TOKEN_EXPIRED = {"4000020", "4000023", "450016", "460030"}
 DLINK_SUFFIXES = ("terabox.com", "nephobox.com")
 DLINK_PREFIXES = ("dm", "kul")
+
+_LIVE_TERABOX_SESSIONS: dict[str, dict[str, Any]] = {}
+_LIVE_TERABOX_SEQ: dict[str, int] = {}
+
+
+def _terabox_account_key(credentials: dict[str, Any] | None) -> str:
+    if not isinstance(credentials, dict):
+        return ""
+    return str(credentials.get("account_id") or credentials.get("accountId") or "").strip()
+
+
+def _iter_active_terabox_jobs() -> list[Any]:
+    try:
+        from ..jobs.job_manager import job_manager
+        return list((getattr(job_manager, "jobs", None) or {}).values())
+    except Exception:
+        return []
+
+
+def sync_terabox_live_credentials(credentials: dict[str, Any]) -> bool:
+    """Update live TeraBox cookies/tokens from backend Auth-Sync and propagate to active sessions."""
+    if not isinstance(credentials, dict):
+        return False
+    acc_id = _terabox_account_key(credentials)
+    cookies = _cookie_dict(credentials)
+    jstoken = str(credentials.get("jstoken") or credentials.get("jsToken") or "").strip()
+    bdstoken = str(credentials.get("bdstoken") or "").strip()
+    region_host = str(credentials.get("region_host") or "").strip().rstrip("/")
+    if not cookies and not jstoken and not bdstoken:
+        return False
+    if acc_id:
+        entry = dict(_LIVE_TERABOX_SESSIONS.get(acc_id) or {})
+        if cookies:
+            merged_ck = dict(entry.get("cookies") or {})
+            merged_ck.update(cookies)
+            entry["cookies"] = merged_ck
+        if jstoken:
+            entry["jstoken"] = jstoken
+        if bdstoken:
+            entry["bdstoken"] = bdstoken
+        if region_host:
+            entry["region_host"] = region_host
+        entry["ts"] = time.time()
+        _LIVE_TERABOX_SESSIONS[acc_id] = entry
+        _LIVE_TERABOX_SEQ[acc_id] = _LIVE_TERABOX_SEQ.get(acc_id, 0) + 1
+    try:
+        store = _loop_store("terabox:session")
+        for pair in list(store.values()):
+            if not (isinstance(pair, tuple) and len(pair) == 2):
+                continue
+            cred_obj, slot = pair
+            if not isinstance(slot, dict):
+                continue
+            if acc_id and isinstance(cred_obj, dict) and _terabox_account_key(cred_obj) != acc_id:
+                continue
+            if isinstance(cred_obj, dict):
+                if cookies:
+                    merged = _cookie_dict(cred_obj)
+                    merged.update(cookies)
+                    cred_obj["cookies"] = merged
+                if jstoken:
+                    cred_obj["jstoken"] = jstoken
+                if bdstoken:
+                    cred_obj["bdstoken"] = bdstoken
+                if region_host:
+                    cred_obj["region_host"] = region_host
+            sess = slot.get("session")
+            if sess is not None and hasattr(sess, "apply_credentials"):
+                sess.apply_credentials(credentials)
+    except RuntimeError:
+        pass
+    return True
 
 def _dlink_candidates(dlink: str, entry: dict[str, Any] | None = None) -> list[str]:
     """The same dlink pointed at sibling CDN edges.
@@ -126,6 +199,41 @@ class TeraBoxSession:
             self._upload_client = track_client(client) if self._track_clients else client
         return client
 
+    def apply_credentials(self, credentials: dict[str, Any]) -> None:
+        if not isinstance(credentials, dict):
+            return
+        new_cookies = _cookie_dict(credentials)
+        if new_cookies:
+            self.cookies.update(new_cookies)
+        host = str(credentials.get("region_host") or "").strip().rstrip("/")
+        if host:
+            self.base = host
+        js = str(credentials.get("jstoken") or credentials.get("jsToken") or "").strip()
+        if js:
+            self.jstoken = js
+        bds = str(credentials.get("bdstoken") or "").strip()
+        if bds:
+            self.bdstoken = bds
+        for attr in ("_api_client", "_upload_client"):
+            client = getattr(self, attr, None)
+            if client is not None and not getattr(client, "is_closed", False):
+                for ck, cv in self.cookies.items():
+                    client.cookies.set(ck, cv)
+
+    def sync_to_credentials(self, credentials: dict[str, Any]) -> None:
+        if not isinstance(credentials, dict):
+            return
+        if self.cookies:
+            merged = _cookie_dict(credentials)
+            merged.update(self.cookies)
+            credentials["cookies"] = merged
+        if self.base:
+            credentials["region_host"] = self.base
+        if self.jstoken:
+            credentials["jstoken"] = self.jstoken
+        if self.bdstoken:
+            credentials["bdstoken"] = self.bdstoken
+
     async def aclose(self) -> None:
         for name in ("_api_client", "_upload_client"):
             client = getattr(self, name, None)
@@ -157,7 +265,9 @@ class TeraBoxSession:
         errno = data.get("errno", data.get("errcode"))
         if errno not in (None, 0, "0"):
             code = int(errno) if str(errno).lstrip("-").isdigit() else -1
-            if str(code) in TOKEN_EXPIRED and not _verified:
+            errmsg = str(data.get("errmsg") or data.get("msg") or "").strip()
+            is_dragdrop = code == 460030 or "dragdrop" in errmsg.lower()
+            if (str(code) in TOKEN_EXPIRED or is_dragdrop) and not _verified:
                 # What the web client does for "need verify"/token expiry: re-scrape jsToken
                 # from the logged-in page and replay the call once with the fresh token.
                 await self.bootstrap_tokens(force=True)
@@ -171,12 +281,11 @@ class TeraBoxSession:
                 raise ProviderFailure("PROVIDER_RATE_LIMITED", f"TeraBox rate limited ({context})", {"errno": code})
             if code == -9:
                 raise ProviderFailure("SOURCE_FILE_NOT_FOUND", f"TeraBox path not found ({context})")
-            if is_verify_error({"errno": code, "message": data.get("errmsg") or ""}):
+            if is_dragdrop or is_verify_error({"errno": code, "message": errmsg}):
                 # Verification still demanded after a token refresh: recoverable, so the caller
                 # retries on a delay instead of failing the whole job.
-                raise ProviderFailure("PROVIDER_NEEDS_VERIFY", f"TeraBox wants verification ({context})", {"errno": code, "body": data})
+                raise ProviderFailure("PROVIDER_NEEDS_VERIFY", f"TeraBox wants verification ({context}: errno={code}" + (f", {errmsg}" if errmsg else "") + ")", {"errno": code, "body": data})
             failure_code = "UPLOAD_FAILED" if any(token in context for token in ("upload", "precreate", "create folder", "rename", "filemanager")) else "DOWNLOAD_FAILED"
-            errmsg = str(data.get("errmsg") or data.get("msg") or "").strip()
             detail = f"errno={code}" + (f", {errmsg}" if errmsg else "")
             raise ProviderFailure(failure_code, f"TeraBox API error ({context}: {detail})", {"errno": code, "body": data})
         return data
@@ -228,6 +337,107 @@ class TeraBoxProvider(BaseProvider):
                 await s.ready()
                 store["session"] = s
             return s
+
+    async def _refresh_web_session(self, credentials: dict[str, Any]) -> bool:
+        """Refresh TeraBox web cookies/jsToken/bdstoken (local HTTP first, then backend Auth-Sync)."""
+        if not isinstance(credentials, dict):
+            return False
+        refresh_state = owner_store(f"{self.name}:web_refresh", credentials)
+        inflight = refresh_state.get("task")
+        if isinstance(inflight, asyncio.Task) and not inflight.done():
+            try:
+                return await asyncio.shield(inflight)
+            except Exception:
+                return False
+
+        async def _do_refresh() -> bool:
+            acc_id = _terabox_account_key(credentials)
+            old_ndus = str(_cookie_dict(credentials).get("ndus") or "")
+            old_js = str(credentials.get("jstoken") or credentials.get("jsToken") or "")
+
+            if acc_id:
+                live = _LIVE_TERABOX_SESSIONS.get(acc_id)
+                if isinstance(live, dict):
+                    live_ck = live.get("cookies") or {}
+                    live_js = str(live.get("jstoken") or "")
+                    if (live_ck.get("ndus") and live_ck.get("ndus") != old_ndus) or (live_js and live_js != old_js):
+                        store = owner_store(f"{self.name}:session", credentials)
+                        s = store.get("session")
+                        if s is not None:
+                            s.apply_credentials(live)
+                            s.sync_to_credentials(credentials)
+                        else:
+                            if live_ck:
+                                credentials["cookies"] = dict(live_ck)
+                            if live_js:
+                                credentials["jstoken"] = live_js
+                            if live.get("bdstoken"):
+                                credentials["bdstoken"] = live["bdstoken"]
+                            if live.get("region_host"):
+                                credentials["region_host"] = live["region_host"]
+                        return True
+
+            store = owner_store(f"{self.name}:session", credentials)
+            s = store.get("session")
+            if s is None:
+                s = TeraBoxSession(credentials, track_clients=True)
+                store["session"] = s
+            else:
+                s.apply_credentials(credentials)
+
+            local_ok = False
+            try:
+                await s.bootstrap_tokens(force=True)
+                await s.ready()
+                if s.cookies.get("ndus") and s.jstoken:
+                    s.sync_to_credentials(credentials)
+                    sync_terabox_live_credentials(credentials)
+                    local_ok = True
+            except Exception:
+                local_ok = False
+
+            if local_ok:
+                return True
+
+            if not acc_id:
+                return False
+
+            matching_jobs = [
+                j for j in _iter_active_terabox_jobs()
+                if str(getattr(j, "status", "")).lower() not in {"completed", "failed", "cancelled"}
+            ]
+            if not matching_jobs:
+                return False
+
+            start_seq = _LIVE_TERABOX_SEQ.get(acc_id, 0)
+            nonce = uuid.uuid4().hex[:12]
+            req_obj = {"provider": "terabox", "accountId": acc_id, "nonce": nonce, "ts": time.time()}
+            for j in matching_jobs:
+                j.auth_refresh_request = req_obj
+                j.updated_at = time.time()
+            try:
+                for _ in range(75):
+                    await asyncio.sleep(0.2)
+                    if _LIVE_TERABOX_SEQ.get(acc_id, 0) > start_seq:
+                        live = _LIVE_TERABOX_SESSIONS.get(acc_id)
+                        if isinstance(live, dict):
+                            s.apply_credentials(live)
+                            s.sync_to_credentials(credentials)
+                            return True
+            finally:
+                for j in matching_jobs:
+                    if isinstance(getattr(j, "auth_refresh_request", None), dict) and j.auth_refresh_request.get("nonce") == nonce:
+                        j.auth_refresh_request = None
+                        j.updated_at = time.time()
+            return False
+
+        task = asyncio.create_task(_do_refresh())
+        refresh_state["task"] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if refresh_state.get("task") is task:
+                refresh_state.pop("task", None)
 
     async def validate_credentials(self, credentials: dict[str, Any]) -> dict[str, Any]:
         s = TeraBoxSession(credentials)
@@ -631,13 +841,32 @@ class TeraBoxProvider(BaseProvider):
                 break
         if not uploaded:
             raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload parts failed: {last}")
-        created = await s.request_json("POST", f"{s.base}/api/create", context=f"upload create {remote_path}", params=s.params(a="commit"), data={
-            "path": remote_path, "size": str(size), "isdir": "0", "uploadid": str(upload_id), "target_path": parent, "block_list": json.dumps(hashes["chunks"]), "content-md5": hashes["file"], "slice-md5": hashes["slice"], "content-crc32": str(hashes["crc32"]), "rtype": rtype, "local_mtime": "0",
-        }, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
+        created: dict[str, Any] | None = None
+        for create_attempt in range(3):
+            try:
+                created = await s.request_json("POST", f"{s.base}/api/create", context=f"upload create {remote_path}", params=s.params(a="commit"), data={
+                    "path": remote_path, "size": str(size), "isdir": "0", "uploadid": str(upload_id), "target_path": parent, "block_list": json.dumps(hashes["chunks"]), "content-md5": hashes["file"], "slice-md5": hashes["slice"], "content-crc32": str(hashes["crc32"]), "rtype": rtype, "local_mtime": "0",
+                }, headers={**s.headers(), "Content-Type": "application/x-www-form-urlencoded"})
+                break
+            except ProviderFailure as exc:
+                err_no = (exc.details or {}).get("errno")
+                recoverable_auth = (
+                    exc.code in {"PROVIDER_NEEDS_VERIFY", "INVALID_PROVIDER_CREDENTIALS", "PROVIDER_TOKEN_EXPIRED"}
+                    or err_no == 460030
+                    or "dragdrop" in exc.message.lower()
+                )
+                if create_attempt < 2 and recoverable_auth:
+                    refreshed = await self._refresh_web_session(credentials)
+                    s = await self._session(credentials)
+                    if refreshed:
+                        s.apply_credentials(credentials)
+                    await asyncio.sleep(0.8 * (create_attempt + 1))
+                    continue
+                raise
         if isinstance(created, dict):
             created.setdefault("path", remote_path)
             created.setdefault("name", name)
-        return created
+        return created or {}
 
     async def replace_file(self, credentials: dict[str, Any], local_path: Path, source_ref: dict[str, Any], progress: JobState) -> dict[str, Any]:
         relay = source_ref.get("relay") if isinstance(source_ref.get("relay"), dict) else {}
