@@ -160,7 +160,7 @@ async def run_autotag_batch_job(
     include_preview = _opt_bool(live_opts, "autotag_include_preview", "autotagIncludePreview", default=True)
     include_storyboard = _opt_bool(live_opts, "autotag_include_storyboard", "autotagIncludeStoryboard", default=True)
     include_preview_clip = _opt_bool(live_opts, "autotag_include_preview_clip", "autotagIncludePreviewClip", default=False)
-    force_preview_clip = _opt_bool(live_opts, "autotag_force_preview_clip", "autotagForcePreviewClip", default=True) and include_preview_clip
+    force_preview_clip = _opt_bool(live_opts, "autotag_force_preview_clip", "autotagForcePreviewClip", default=False) and include_preview_clip
     preview_clip_audio = _opt_bool(live_opts, "autotag_preview_clip_audio", "autotagPreviewClipAudio", default=True) and include_preview_clip
     fill_missing = _opt_bool(live_opts, "autotag_fill_missing", "autotagFillMissing", default=False)
     upgrade_outdated = _opt_bool(live_opts, "autotag_upgrade_outdated", "autotagUpgradeOutdated", default=False)
