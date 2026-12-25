@@ -76,6 +76,14 @@ _NUDENET_640M_URL = "https://github.com/notAI-tech/NudeNet/releases/download/v3.
 _MOBILECLIP_REPO = "felixhrdyn/mobileclip2-s0-onnx"
 
 _CONTEXT_TAG_PROMPTS: list[tuple[str, str]] = [
+    ("Closeup Pussy", "close up view of naked female pussy vulva spread"),
+    ("Fingering/Spread", "naked woman fingering pussy or spreading legs on camera"),
+    ("Blowjob", "woman sucking penis blowjob deepthroat oral sex close up"),
+    ("Titfuck", "woman squeezing penis between naked breasts titfuck paizuri"),
+    ("Breast/Tit", "naked woman showing large breasts tits close up"),
+    ("Cowgirl", "woman riding on top in cowgirl sexual position"),
+    ("Doggy", "couple in doggy style sexual position from behind"),
+    ("Missionary", "couple in missionary sexual position facing each other"),
     ("Sex/Action", "two adults having explicit sexual intercourse close up"),
     ("Oral", "person performing oral intimacy close up"),
     ("Solo/Toy", "naked person masturbating or using adult toy on camera"),
@@ -464,24 +472,42 @@ def _analyze_clip_context_and_boost(
     probs = probs / np.maximum(np.sum(probs), 1e-8)
 
     prob_map = dict(zip(tag_names, probs.tolist()))
-    intense_prob = float(prob_map.get("Sex/Action", 0.0) + prob_map.get("Oral", 0.0) + prob_map.get("Solo/Toy", 0.0))
+    pussy_focus_prob = float(prob_map.get("Closeup Pussy", 0.0) + prob_map.get("Fingering/Spread", 0.0))
+    blowjob_prob = float(prob_map.get("Blowjob", 0.0))
+    tit_focus_prob = float(prob_map.get("Titfuck", 0.0) + prob_map.get("Breast/Tit", 0.0))
+    pose_prob = float(prob_map.get("Cowgirl", 0.0) + prob_map.get("Doggy", 0.0) + prob_map.get("Missionary", 0.0))
+    intense_prob = float(
+        prob_map.get("Sex/Action", 0.0)
+        + prob_map.get("Oral", 0.0)
+        + blowjob_prob
+        + prob_map.get("Solo/Toy", 0.0)
+        + pussy_focus_prob
+        + float(prob_map.get("Titfuck", 0.0))
+        + pose_prob
+    )
     idle_prob = float(prob_map.get("Chatting/Idle", 0.0))
     tease_prob = float(prob_map.get("Striptease", 0.0))
 
     score_delta = 0.0
-    if intense_prob >= 0.42:
+    if pussy_focus_prob >= 0.24:
+        score_delta = 1.65
+    elif blowjob_prob >= 0.22:
+        score_delta = 1.55
+    elif tit_focus_prob >= 0.26:
+        score_delta = 1.4
+    elif pose_prob >= 0.26 or intense_prob >= 0.40:
         score_delta = 1.25
     elif idle_prob >= 0.36 and intense_prob < 0.16:
         score_delta = -1.35
     elif tease_prob >= 0.32:
-        score_delta = 0.35
+        score_delta = 0.45
 
     ranked = sorted(zip(tag_names, probs.tolist(), sims.tolist()), key=lambda x: x[1], reverse=True)
     picked: list[str] = []
-    for name, prob, raw_sim in ranked[:4]:
+    for name, prob, raw_sim in ranked[:5]:
         if name == "Chatting/Idle":
             continue
-        if prob >= 0.18 or raw_sim >= 0.25:
+        if prob >= 0.16 or raw_sim >= 0.24:
             picked.append(name)
         if len(picked) >= 3:
             break
@@ -844,18 +870,18 @@ def _iter_ffmpeg_rgb_frames(
 
 
 _EXPLICIT_HIGH_LABELS = {
-    "FEMALE_GENITALIA_EXPOSED": 4.2,
-    "MALE_GENITALIA_EXPOSED": 4.0,
-    "ANUS_EXPOSED": 3.8,
+    "FEMALE_GENITALIA_EXPOSED": 4.9,
+    "FEMALE_BREAST_EXPOSED": 3.6,
+    "ANUS_EXPOSED": 3.3,
+    "MALE_GENITALIA_EXPOSED": 2.4,
 }
 _EXPLICIT_MID_LABELS = {
-    "FEMALE_BREAST_EXPOSED": 2.3,
-    "BUTTOCKS_EXPOSED": 2.1,
+    "BUTTOCKS_EXPOSED": 2.4,
 }
 _SOFT_LABELS = {
-    "FEMALE_GENITALIA_COVERED": 1.1,
-    "FEMALE_BREAST_COVERED": 0.9,
-    "BUTTOCKS_COVERED": 0.9,
+    "FEMALE_GENITALIA_COVERED": 1.35,
+    "FEMALE_BREAST_COVERED": 1.25,
+    "BUTTOCKS_COVERED": 0.95,
     "BELLY_EXPOSED": 0.6,
     "ARMPITS_EXPOSED": 0.3,
 }
@@ -967,6 +993,8 @@ def _compute_frame_visual_record(
     soft_sum = 0.0
     max_explicit_area = 0.0
     has_face = False
+    has_pussy = False
+    has_tit = False
     raw_labels: list[str] = []
     friendly_tags: set[str] = set()
 
@@ -987,6 +1015,10 @@ def _compute_frame_visual_record(
             # Guard against low-confidence skin-fold false positives on real cams
             if conf < 0.36:
                 continue
+            if cls == "FEMALE_GENITALIA_EXPOSED":
+                has_pussy = True
+            elif cls == "FEMALE_BREAST_EXPOSED":
+                has_tit = True
             high_sum += _EXPLICIT_HIGH_LABELS[cls] * conf * area_boost
             max_explicit_area = max(max_explicit_area, area_ratio)
             raw_labels.append(cls)
@@ -1008,7 +1040,7 @@ def _compute_frame_visual_record(
     if max_explicit_area >= 0.14:
         friendly_tags.add("Closeup")
 
-    combo_bonus = 0.65 if (high_sum > 0 and mid_sum >= 0.8) else 0.0
+    combo_bonus = 0.65 if ((has_pussy and has_tit) or (high_sum > 0 and mid_sum >= 0.8)) else 0.0
     visual_explicit = min(5.9, high_sum * 0.98 + min(2.4, mid_sum * 0.85) + min(1.0, soft_sum * 0.5) + combo_bonus)
     motion_pts = motion_score * 2.5 if (high_sum > 0 or mid_sum > 0.6) else motion_score * 0.75
     face_pts = 0.55 if (has_face and (high_sum > 0 or mid_sum > 0.5)) else 0.0
