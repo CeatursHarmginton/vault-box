@@ -37,7 +37,14 @@ AUTOTAG_COMPANION_SLOT = "autotag.json"
 AUTOTAG_SHEET_SLOT = "autotag.sheet.bin"
 AUTOTAG_STORYBOARD_SLOT = "autotag.storyboard.bin"
 AUTOTAG_PREVIEW_CLIP_SLOT = "autotag.preview_clip.mp4"
-AUTOTAG_PIPELINE_VERSION = "cpu_meta_v5"
+AUTOTAG_PIPELINE_VERSION = "cpu_meta_v6"
+AUTOTAG_FEATURE_VERSIONS: dict[str, int] = {
+    "rating": 2,
+    "tags": 2,
+    "preview": 1,
+    "storyboard": 1,
+    "previewClip": 1,
+}
 
 _VBSHEET_MAGIC = b"VBSHEET1"
 _VBSHEET_KEY = hashlib.sha256(b"VaultBox-AI-Metadata-Sheet-v1").digest()
@@ -1416,14 +1423,52 @@ def _encode_storyboard_sheet(
     }, b64_sb
 
 
+def extract_feature_versions(
+    data: dict[str, Any] | None,
+    *,
+    has_rating: bool | None = None,
+    has_tags: bool | None = None,
+    has_preview: bool | None = None,
+    has_storyboard: bool | None = None,
+    has_preview_clip: bool | None = None,
+) -> dict[str, int]:
+    """Resolve per-feature versions from autotag.json with backward-compatible inference for older files."""
+    if not isinstance(data, dict) or not data:
+        return {k: 0 for k in AUTOTAG_FEATURE_VERSIONS}
+    raw_fv = data.get("featureVersions") if isinstance(data.get("featureVersions"), dict) else {}
+    pipeline_str = str(data.get("pipeline") or "").strip().lower()
+    is_v6_plus = pipeline_str >= "cpu_meta_v6"
+    pc = data.get("previewClip") if isinstance(data.get("previewClip"), dict) else {}
+
+    out: dict[str, int] = {}
+    presence = {
+        "rating": has_rating,
+        "tags": has_tags,
+        "preview": has_preview,
+        "storyboard": has_storyboard,
+        "previewClip": has_preview_clip,
+    }
+    for feat in AUTOTAG_FEATURE_VERSIONS:
+        val = int(raw_fv.get(feat) or 0)
+        if val <= 0 and presence.get(feat):
+            if feat in ("rating", "tags"):
+                val = 2 if is_v6_plus else 1
+            elif feat == "previewClip":
+                val = max(1, int(pc.get("qualityVersion") or 1)) if int(pc.get("qualityVersion") or 0) >= 2 else 1
+            else:
+                val = 1
+        out[feat] = val
+    return out
+
+
 def inspect_autotag_completeness(
     data: dict[str, Any] | None,
     *,
     has_sheet_file: bool = False,
     has_sb_file: bool = False,
     has_preview_clip_file: bool = False,
-) -> dict[str, bool]:
-    """Return which AI Metadata components are present in an existing autotag.json + companion bins."""
+) -> dict[str, Any]:
+    """Return which AI Metadata components are present and up-to-date in an existing autotag.json + companion bins."""
     if not isinstance(data, dict):
         return {
             "duration": False,
@@ -1434,6 +1479,8 @@ def inspect_autotag_completeness(
             "previewClip": False,
             "previewClipUpgraded": False,
             "previewClipHasAudio": False,
+            "featureVersions": {k: 0 for k in AUTOTAG_FEATURE_VERSIONS},
+            "upToDate": {k: False for k in AUTOTAG_FEATURE_VERSIONS},
         }
     feats = data.get("features") if isinstance(data.get("features"), dict) else {}
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
@@ -1465,6 +1512,21 @@ def inspect_autotag_completeness(
         has_preview_clip and (int(pc.get("qualityVersion") or 0) >= 2 or int(pc.get("fps") or 0) >= 15)
     )
     has_preview_clip_audio = bool(has_preview_clip and pc.get("hasAudio"))
+    fv = extract_feature_versions(
+        data,
+        has_rating=has_rating,
+        has_tags=has_tags,
+        has_preview=has_preview,
+        has_storyboard=has_storyboard,
+        has_preview_clip=has_preview_clip,
+    )
+    up_to_date = {
+        "rating": bool(has_rating and fv.get("rating", 0) >= AUTOTAG_FEATURE_VERSIONS["rating"]),
+        "tags": bool(has_tags and fv.get("tags", 0) >= AUTOTAG_FEATURE_VERSIONS["tags"]),
+        "preview": bool(has_preview and fv.get("preview", 0) >= AUTOTAG_FEATURE_VERSIONS["preview"]),
+        "storyboard": bool(has_storyboard and fv.get("storyboard", 0) >= AUTOTAG_FEATURE_VERSIONS["storyboard"]),
+        "previewClip": bool(has_preview_clip and fv.get("previewClip", 0) >= AUTOTAG_FEATURE_VERSIONS["previewClip"]),
+    }
     return {
         "duration": has_duration,
         "rating": has_rating,
@@ -1474,6 +1536,8 @@ def inspect_autotag_completeness(
         "previewClip": has_preview_clip,
         "previewClipUpgraded": is_preview_clip_upgraded,
         "previewClipHasAudio": has_preview_clip_audio,
+        "featureVersions": fv,
+        "upToDate": up_to_date,
     }
 
 
@@ -1496,6 +1560,23 @@ def merge_autotag_payloads(
     merged["version"] = int(new_data.get("version") or merged.get("version") or 2)
     merged["pipeline"] = str(new_data.get("pipeline") or merged.get("pipeline") or AUTOTAG_PIPELINE_VERSION)
     merged["analyzedAt"] = int(new_data.get("analyzedAt") or int(time.time()))
+
+    old_feats = merged.get("features") if isinstance(merged.get("features"), dict) else {}
+    old_comp = inspect_autotag_completeness(
+        existing,
+        has_sheet_file=bool(old_feats.get("preview") or isinstance(existing.get("keyFrames"), dict)),
+        has_sb_file=bool(old_feats.get("storyboard") or isinstance(existing.get("storyboard"), dict)),
+        has_preview_clip_file=bool(old_feats.get("previewClip") or isinstance(existing.get("previewClip"), dict)),
+    )
+    old_fv = old_comp.get("featureVersions") or {}
+    new_fv = new_data.get("featureVersions") if isinstance(new_data.get("featureVersions"), dict) else {}
+    merged["featureVersions"] = {
+        "rating": int(new_fv.get("rating") or AUTOTAG_FEATURE_VERSIONS["rating"]) if generated_rating else int(old_fv.get("rating") or 0),
+        "tags": int(new_fv.get("tags") or AUTOTAG_FEATURE_VERSIONS["tags"]) if generated_tags else int(old_fv.get("tags") or 0),
+        "preview": int(new_fv.get("preview") or AUTOTAG_FEATURE_VERSIONS["preview"]) if generated_preview else int(old_fv.get("preview") or 0),
+        "storyboard": int(new_fv.get("storyboard") or AUTOTAG_FEATURE_VERSIONS["storyboard"]) if generated_storyboard else int(old_fv.get("storyboard") or 0),
+        "previewClip": int(new_fv.get("previewClip") or AUTOTAG_FEATURE_VERSIONS["previewClip"]) if generated_preview_clip else int(old_fv.get("previewClip") or 0),
+    }
 
     new_dur = int(new_data.get("durationMs") or 0)
     old_dur = int(merged.get("durationMs") or 0)
@@ -2026,6 +2107,13 @@ def _fast_extract_preview_and_storyboard_only(
             "storyboard": bool(include_storyboard and storyboard_meta),
             "previewClip": bool(include_preview_clip and preview_clip_meta),
         },
+        "featureVersions": {
+            "rating": 0,
+            "tags": 0,
+            "preview": AUTOTAG_FEATURE_VERSIONS["preview"] if (include_preview and key_frames_meta) else 0,
+            "storyboard": AUTOTAG_FEATURE_VERSIONS["storyboard"] if (include_storyboard and storyboard_meta) else 0,
+            "previewClip": AUTOTAG_FEATURE_VERSIONS["previewClip"] if (include_preview_clip and preview_clip_meta) else 0,
+        },
     }
     if key_frames_meta:
         out["keyFrames"] = key_frames_meta
@@ -2437,6 +2525,13 @@ def analyze_video_autotag_sync(
             "preview": bool(include_preview and key_frames_meta),
             "storyboard": bool(include_storyboard and storyboard_meta),
             "previewClip": bool(include_preview_clip and preview_clip_meta),
+        },
+        "featureVersions": {
+            "rating": AUTOTAG_FEATURE_VERSIONS["rating"] if include_rating else 0,
+            "tags": AUTOTAG_FEATURE_VERSIONS["tags"] if include_tags else 0,
+            "preview": AUTOTAG_FEATURE_VERSIONS["preview"] if (include_preview and key_frames_meta) else 0,
+            "storyboard": AUTOTAG_FEATURE_VERSIONS["storyboard"] if (include_storyboard and storyboard_meta) else 0,
+            "previewClip": AUTOTAG_FEATURE_VERSIONS["previewClip"] if (include_preview_clip and preview_clip_meta) else 0,
         },
     }
     if visual_sig:

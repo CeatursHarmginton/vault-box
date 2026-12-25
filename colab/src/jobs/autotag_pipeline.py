@@ -10,6 +10,7 @@ from typing import Any
 
 from ..ai_autotag import (
     AUTOTAG_COMPANION_SLOT,
+    AUTOTAG_FEATURE_VERSIONS,
     AUTOTAG_PREVIEW_CLIP_SLOT,
     AUTOTAG_SHEET_SLOT,
     AUTOTAG_STORYBOARD_SLOT,
@@ -162,6 +163,7 @@ async def run_autotag_batch_job(
     force_preview_clip = _opt_bool(live_opts, "autotag_force_preview_clip", "autotagForcePreviewClip", default=True) and include_preview_clip
     preview_clip_audio = _opt_bool(live_opts, "autotag_preview_clip_audio", "autotagPreviewClipAudio", default=False) and include_preview_clip
     fill_missing = _opt_bool(live_opts, "autotag_fill_missing", "autotagFillMissing", default=False)
+    upgrade_outdated = _opt_bool(live_opts, "autotag_upgrade_outdated", "autotagUpgradeOutdated", default=False)
     if not (include_rating or include_tags or include_preview or include_storyboard or include_preview_clip):
         raise ValueError("Phải chọn ít nhất 1 thành phần AI Metadata (AI Rating, Tags, Preview Frame, Storyboard hoặc Preview Clip).")
     auto_cut = _opt_bool(live_opts, "autotag_auto_cut", "autotagAutoCut", default=False)
@@ -486,7 +488,7 @@ async def run_autotag_batch_job(
                             skip_where = "Drive Pool" if pool_hit else "VAULTDATA"
                             should_skip_now = True
                             skip_reason_txt = f"Đã có autotag.json trong {skip_where}"
-                            if fill_missing or force_preview_clip:
+                            if fill_missing or upgrade_outdated or force_preview_clip:
                                 should_skip_now = False
                                 has_sheet_file = _pool_has_slot(AUTOTAG_SHEET_SLOT)
                                 if not has_sheet_file:
@@ -518,17 +520,25 @@ async def run_autotag_batch_job(
                                 )
                                 hint_complete = False
                                 if isinstance(hint_entry, dict):
+                                    hint_fv = hint_entry.get("featureVersions") if isinstance(hint_entry.get("featureVersions"), dict) else {}
+                                    def _hint_ok(feat: str, present_flag: bool) -> bool:
+                                        if not present_flag:
+                                            return False
+                                        if upgrade_outdated and int(hint_fv.get(feat) or 0) < int(AUTOTAG_FEATURE_VERSIONS.get(feat, 1)):
+                                            return False
+                                        return True
+
                                     hint_complete = (
-                                        (not include_rating or bool(hint_entry.get("rating")))
-                                        and (not include_tags or bool(hint_entry.get("tags")))
-                                        and (not include_preview or (bool(hint_entry.get("preview")) and has_sheet_file))
-                                        and (not include_storyboard or (bool(hint_entry.get("storyboard")) and has_sb_file))
-                                        and (not include_preview_clip or (not force_preview_clip and bool(hint_entry.get("previewClip")) and (not preview_clip_audio or bool(hint_entry.get("previewClipHasAudio"))) and has_pclip_file))
+                                        (not include_rating or _hint_ok("rating", bool(hint_entry.get("rating"))))
+                                        and (not include_tags or _hint_ok("tags", bool(hint_entry.get("tags"))))
+                                        and (not include_preview or (_hint_ok("preview", bool(hint_entry.get("preview"))) and has_sheet_file))
+                                        and (not include_storyboard or (_hint_ok("storyboard", bool(hint_entry.get("storyboard"))) and has_sb_file))
+                                        and (not include_preview_clip or (not force_preview_clip and _hint_ok("previewClip", bool(hint_entry.get("previewClip"))) and (not preview_clip_audio or bool(hint_entry.get("previewClipHasAudio"))) and has_pclip_file))
                                         and bool(hint_entry.get("duration"))
                                     )
                                 if hint_complete:
                                     should_skip_now = True
-                                    skip_reason_txt = f"Đã đủ AI Metadata ({skip_where} + Index)"
+                                    skip_reason_txt = f"Đã đủ & mới nhất AI Metadata ({skip_where} + Index)"
                                 else:
                                     json_dl_dest = item_tmp / "__existing_autotag.json"
                                     loaded_json: dict[str, Any] | None = None
@@ -592,15 +602,30 @@ async def run_autotag_batch_job(
                                             has_sb_file=has_sb_file,
                                             has_preview_clip_file=has_pclip_file,
                                         )
-                                        need_rating = bool(include_rating and (not fill_missing or not comp_state["rating"]))
-                                        need_tags = bool(include_tags and (not fill_missing or not comp_state["tags"]))
-                                        need_preview = bool(include_preview and (not fill_missing or not comp_state["preview"]))
-                                        need_storyboard = bool(include_storyboard and (not fill_missing or not comp_state["storyboard"]))
+                                        up_to_date = comp_state.get("upToDate") if isinstance(comp_state.get("upToDate"), dict) else {}
+                                        use_selective = bool(fill_missing or upgrade_outdated)
+                                        need_rating = bool(
+                                            include_rating
+                                            and (not use_selective or not comp_state["rating"] or (upgrade_outdated and not up_to_date.get("rating")))
+                                        )
+                                        need_tags = bool(
+                                            include_tags
+                                            and (not use_selective or not comp_state["tags"] or (upgrade_outdated and not up_to_date.get("tags")))
+                                        )
+                                        need_preview = bool(
+                                            include_preview
+                                            and (not use_selective or not comp_state["preview"] or (upgrade_outdated and not up_to_date.get("preview")))
+                                        )
+                                        need_storyboard = bool(
+                                            include_storyboard
+                                            and (not use_selective or not comp_state["storyboard"] or (upgrade_outdated and not up_to_date.get("storyboard")))
+                                        )
                                         need_preview_clip = bool(
                                             include_preview_clip
                                             and (
-                                                not fill_missing
+                                                not use_selective
                                                 or not comp_state.get("previewClip")
+                                                or (upgrade_outdated and not up_to_date.get("previewClip"))
                                                 or (force_preview_clip and not comp_state.get("previewClipUpgraded"))
                                                 or (preview_clip_audio and not comp_state.get("previewClipHasAudio"))
                                             )
@@ -617,7 +642,7 @@ async def run_autotag_batch_job(
                                                     need_tags = True
                                             else:
                                                 should_skip_now = True
-                                                skip_reason_txt = f"Đã đủ AI Metadata ({skip_where})"
+                                                skip_reason_txt = f"Đã ở version mới nhất ({skip_where})"
                                     else:
                                         need_rating = include_rating
                                         need_tags = include_tags
