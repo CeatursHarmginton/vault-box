@@ -43,7 +43,7 @@ AUTOTAG_FEATURE_VERSIONS: dict[str, int] = {
     "tags": 2,
     "preview": 1,
     "storyboard": 1,
-    "previewClip": 1,
+    "previewClip": 2,
 }
 
 _VBSHEET_MAGIC = b"VBSHEET1"
@@ -1702,12 +1702,12 @@ def _select_preview_clip_cuts(
 
     if include_audio:
         n_cuts = 4 if dur_s >= 20.0 else 3
-        seg_dur = 2.5
-        min_gap = max(3.5, (dur_s * 0.72) / max(1, n_cuts))
+        seg_dur = 3.5
+        min_gap = max(4.2, (dur_s * 0.72) / max(1, n_cuts))
     else:
         n_cuts = 5 if dur_s >= 20.0 else 4
-        seg_dur = 1.8
-        min_gap = max(2.8, (dur_s * 0.72) / max(1, n_cuts))
+        seg_dur = 2.6
+        min_gap = max(3.2, (dur_s * 0.72) / max(1, n_cuts))
     max_start = max(0.0, dur_s - seg_dur)
 
     chosen_starts: list[float] = []
