@@ -57,6 +57,8 @@ def main() -> None:
     os.environ.setdefault("VAULTBOX_WEB_MODE", "1")
     os.environ.setdefault("VAULTBOX_REQUIRE_AUTH", "1")
 
+    limit_concurrency = str(int(os.environ.get("VAULTBOX_LIMIT_CONCURRENCY", "256")))
+    timeout_keep_alive = str(int(os.environ.get("VAULTBOX_KEEP_ALIVE_SECONDS", "30")))
     uvicorn_cmd = [
         sys.executable,
         "-m",
@@ -66,6 +68,12 @@ def main() -> None:
         "0.0.0.0",
         "--port",
         str(PORT),
+        "--limit-concurrency",
+        limit_concurrency,
+        "--backlog",
+        "2048",
+        "--timeout-keep-alive",
+        timeout_keep_alive,
         "--no-access-log",
         "--log-level",
         "warning",
