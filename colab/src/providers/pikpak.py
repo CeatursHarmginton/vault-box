@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -1578,7 +1579,7 @@ class PikPakProvider(BaseProvider):
                                 async with self._relay_dl_sem(entry.relay_account_id):
                                     return await self._download_urls(urls, dest, progress, active_file_ref)
                         except Exception as dl_exc:
-                            if dl_exc.__class__.__name__ == "JobCancelled":
+                            if dl_exc.__class__.__name__ == "JobCancelled" or (isinstance(dl_exc, OSError) and getattr(dl_exc, "errno", None) == errno.ENAMETOOLONG):
                                 raise
                             det = (dl_exc.details or {}) if isinstance(getattr(dl_exc, "details", None), dict) else {}
                             if det.get("pikpak_throttled") and entry.relay_account_id:
@@ -1628,7 +1629,7 @@ class PikPakProvider(BaseProvider):
                 async with self._relay_dl_sem(relay_acc_id):
                     return await self._download_urls(urls, dest, progress, active_file_ref)
             except Exception as exc:
-                if exc.__class__.__name__ == "JobCancelled":
+                if exc.__class__.__name__ == "JobCancelled" or (isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENAMETOOLONG):
                     raise
                 last_exc = exc
                 err_code = str(((exc.details or {}) if isinstance(getattr(exc, "details", None), dict) else {}).get("error_code") or "").lower()
@@ -1729,7 +1730,7 @@ class PikPakProvider(BaseProvider):
             try:
                 return await self._download_via_relay(credentials, file_ref, local_path, progress, relay_cfg)
             except Exception as exc:
-                if exc.__class__.__name__ == "JobCancelled":
+                if exc.__class__.__name__ == "JobCancelled" or (isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENAMETOOLONG):
                     raise
                 self._mark_relay_bypassed(progress, fid)
                 if local_path.suffix:

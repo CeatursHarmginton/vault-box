@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import errno
+import hashlib
 import json
 import re
 import shutil
@@ -469,6 +471,8 @@ async def stream_download(
                 progress.log(f"[RETRY] Download stalled, resuming: {dest.name}")
                 await asyncio.sleep(min(2 ** attempt, 8))
             except Exception as exc:
+                if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENAMETOOLONG:
+                    raise
                 last_exc = exc
                 if attempt == 4:
                     raise
@@ -573,12 +577,28 @@ def strip_emoji(name: str) -> str:
     cleaned = re.sub(r'[0-9#*]\uFE0F?\u20E3', '', str(name or ''))
     return EMOJI_PATTERN.sub('', cleaned)
 
-def safe_name(name: str, is_dir: bool = False) -> str:
+MAX_FILENAME_BYTES = 200
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+def safe_name(name: str, is_dir: bool = False, max_bytes: int = MAX_FILENAME_BYTES) -> str:
     clean = strip_emoji(str(name or ('folder' if is_dir else 'file')))
     clean = ''.join(c for c in clean if c not in '<>:"/\\|?*')
     if is_dir:
         clean = re.sub(r'\s+', ' ', clean).strip().strip('.')
-        return clean or 'folder'
+        clean = clean or 'folder'
+        if max_bytes > 0 and len(clean.encode('utf-8')) > max_bytes:
+            digest = hashlib.sha1(clean.encode('utf-8')).hexdigest()[:8]
+            budget = max(1, max_bytes - len(f'_{digest}'.encode('utf-8')))
+            truncated = _truncate_utf8_bytes(clean, budget).strip().rstrip('.')
+            return f'{truncated}_{digest}' if truncated else digest[:max_bytes]
+        return clean
 
     idx = clean.rfind('.')
     if idx > 0:
@@ -594,10 +614,29 @@ def safe_name(name: str, is_dir: bool = False) -> str:
     if not stem and not ext:
         return 'file'
     if not stem:
-        if ext.startswith('.'):
-            return f'file{ext}'
-        return ext
-    return f'{stem}{ext}'
+        res = f'file{ext}' if ext.startswith('.') else ext
+    else:
+        res = f'{stem}{ext}'
+
+    if max_bytes > 0 and len(res.encode('utf-8')) > max_bytes:
+        digest = hashlib.sha1(res.encode('utf-8')).hexdigest()[:8]
+        if len(ext.encode('utf-8')) > 32:
+            stem_for_trunc = res
+            eff_ext = ''
+        else:
+            stem_for_trunc = stem or 'file'
+            eff_ext = ext if ext.startswith('.') or not stem else ''
+            if not stem and not ext.startswith('.'):
+                stem_for_trunc = ext
+                eff_ext = ''
+        suffix = f'_{digest}{eff_ext}'
+        budget = max(1, max_bytes - len(suffix.encode('utf-8')))
+        truncated = _truncate_utf8_bytes(stem_for_trunc, budget).strip().rstrip('.')
+        if truncated:
+            return f'{truncated}{suffix}'
+        fallback = f'{digest}{eff_ext}'
+        return fallback if len(fallback.encode('utf-8')) <= max_bytes else _truncate_utf8_bytes(fallback, max_bytes)
+    return res
 
 _safe_name = safe_name
 

@@ -2579,7 +2579,12 @@ async def _run_file_pipeline_batches(
         pipe_in.mkdir(parents=True, exist_ok=True)
 
         if "/" in rel_path:
-            save_parent = pipe_in / PurePosixPath(rel_path).parent
+            parent_parts = [
+                safe_name(p, is_dir=True)
+                for p in PurePosixPath(rel_path).parent.parts
+                if p and p not in (".", "..", "/")
+            ]
+            save_parent = pipe_in.joinpath(*parent_parts) if parent_parts else pipe_in
             save_parent.mkdir(parents=True, exist_ok=True)
             dl_dest = save_parent
         else:
