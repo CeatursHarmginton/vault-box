@@ -9555,6 +9555,42 @@ def test_colab_transfer_records_vaultdata_companion_copy_for_files_and_folders(t
     assert co_dir["dst"]["file_id"] == "gd_up_clip.mp4"
 
 
+def test_pornhub_viewkey_filename_resolution(tmp_path, monkeypatch):
+    from src.providers.links import LinksProvider, extract_pornhub_viewkey, is_placeholder_link_name
+
+    url = "https://fr.pornhub.com/view_video.php?viewkey=6b26c7cc22228"
+    assert extract_pornhub_viewkey(url) == "6b26c7cc22228"
+    assert extract_pornhub_viewkey("https://www.pornhub.com/view_video.php?viewkey=ph63abc123&pkey=1") == "ph63abc123"
+    assert extract_pornhub_viewkey("https://example.com/view_video.php?viewkey=123") == ""
+    assert is_placeholder_link_name("view_video.php", url) is True
+    assert is_placeholder_link_name("view_video.php.mp4", url) is True
+
+    provider = LinksProvider()
+
+    meta_item = asyncio.run(provider.resolve_item_metadata({}, {"id": url, "name": "view_video.php"}))
+    assert meta_item["name"] == "6b26c7cc22228.mp4"
+
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", classmethod(lambda cls: asyncio.sleep(0)))
+    captured = {}
+
+    async def fake_ytdlp(self, dl_url, dest_dir, name, progress, headers=None, cookies=None, proxy=None, can_retry=False):
+        captured["url"] = dl_url
+        captured["name"] = name
+        out = dest_dir / (name or "fallback.mp4")
+        out.write_bytes(b"mp4data")
+        return [out]
+
+    monkeypatch.setattr(LinksProvider, "_download_ytdlp", fake_ytdlp)
+
+    job = JobState("ph-viewkey-dl", {"options": {}})
+    file_ref = {"id": url, "name": "view_video.php"}
+    res = asyncio.run(provider.download_file({}, file_ref, tmp_path, job))
+    assert captured["name"] == "6b26c7cc22228.mp4"
+    assert res.name == "6b26c7cc22228.mp4"
+    assert file_ref["name"] == "6b26c7cc22228.mp4"
+
+
+
 
 
 

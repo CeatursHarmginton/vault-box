@@ -71,12 +71,33 @@ _PLACEHOLDER_LINK_NAME_RE = re.compile(
 )
 
 
+def extract_pornhub_viewkey(url: str | None) -> str:
+    """Extract the ``viewkey`` video ID from a Pornhub video URL, or return empty string."""
+    raw = str(url or "").strip()
+    if not raw or "pornhub.com" not in raw.lower():
+        return ""
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.netloc or "").lower().split(":")[0]
+        if host != "pornhub.com" and not host.endswith(".pornhub.com"):
+            return ""
+        qs = parse_qs(parsed.query or "")
+        vk = str((qs.get("viewkey") or [""])[0] or "").strip()
+        if not vk:
+            return ""
+        return re.sub(r"[^a-zA-Z0-9_-]", "", vk)
+    except Exception:
+        return ""
+
+
 def is_placeholder_link_name(name: str | None, url: str = "") -> bool:
     """Return True if ``name`` is empty or an auto-generated link ID placeholder rather than a real title."""
     s = str(name or "").strip()
     if not s:
         return True
     if s.startswith(("http://", "https://")) or "#" in s:
+        return True
+    if extract_pornhub_viewkey(url) and s.lower() in ("view_video.php", "view_video.php.mp4"):
         return True
     if _PLACEHOLDER_LINK_NAME_RE.match(s):
         return True
@@ -1871,6 +1892,9 @@ class LinksProvider(BaseProvider):
         can_retry: bool = False,
     ) -> list[Path]:
         dest_dir.mkdir(parents=True, exist_ok=True)
+        ph_viewkey = extract_pornhub_viewkey(url)
+        if ph_viewkey and (not name or is_placeholder_link_name(name, url)):
+            name = f"{ph_viewkey}.mp4"
         raw_clean = name or safe_name(unquote(Path(urlparse(url).path).name) or "stream.mp4")
         if not raw_clean.lower().endswith((".mp4", ".mkv", ".webm", ".ts")):
             raw_clean += ".mp4"
@@ -2535,6 +2559,13 @@ class LinksProvider(BaseProvider):
         cur_name = str(item.get("name") or "").strip()
         ltype = self._classify_link(url)
         is_placeholder = is_placeholder_link_name(cur_name, url)
+
+        ph_viewkey = extract_pornhub_viewkey(url) or extract_pornhub_viewkey(
+            item.get("page_url") or (item.get("meta") or {}).get("page_url")
+        )
+        if ph_viewkey and is_placeholder:
+            item["name"] = f"{ph_viewkey}.mp4"
+            return item
 
         if ltype == "yandex_disk":
             yd_parsed = self._parse_yandex_disk_url(url)
@@ -7545,7 +7576,15 @@ class LinksProvider(BaseProvider):
             page_url = re.sub(r'https?://[a-zA-Z0-9_-]+\.pornhub\.com', 'https://www.pornhub.com', page_url)
 
         page_title = meta_dict.get("page_title") or file_ref.get("page_title")
-        if page_title and (not raw_name or any(raw_name.startswith(p) for p in ("1080P_", "720P_", "480P_", "360P_", "master", "index", "chunklist", "stream_download_"))):
+        ph_viewkey = extract_pornhub_viewkey(url) or extract_pornhub_viewkey(page_url)
+        is_generic_video_name = (
+            not raw_name
+            or is_placeholder_link_name(raw_name, url)
+            or any(raw_name.startswith(p) for p in ("1080P_", "720P_", "480P_", "360P_", "master", "index", "chunklist", "stream_download_"))
+        )
+        if ph_viewkey and is_generic_video_name:
+            raw_name = f"{ph_viewkey}.mp4"
+        elif page_title and is_generic_video_name:
             raw_name = f"{safe_name(page_title)}.mp4"
 
         name = safe_name(raw_name) if raw_name else None
