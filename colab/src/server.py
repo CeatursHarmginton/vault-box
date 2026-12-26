@@ -146,6 +146,7 @@ def get_server_features() -> dict[str, Any]:
         "aiChangeView": bool(is_change_view_installed()),
         "aiAutoTag": bool(is_autotag_installed()),
         "aiAutoTagCapable": True,
+        "streamerProfiles": True,
         "videoEditor": ve_rt.to_dict(),
         "hasGpu": has_gpu,
         "gpuName": str(up_st.get("gpuName") or ""),
@@ -221,6 +222,46 @@ async def drive_mount() -> dict[str, Any]:
     else:
         drive_mount_state.update({"status": "idle", "message": "Run the Mount Google Drive cell in the Colab launcher, then check again."})
     return await drive_mount_status()
+
+@app.get("/streamer-profiles", dependencies=[Depends(require_token)])
+async def api_list_streamer_profiles() -> dict[str, Any]:
+    from .utils.streamer_profile import list_streamer_profiles
+    return {"profiles": list_streamer_profiles()}
+
+@app.get("/streamer-profiles/{profile_id}", dependencies=[Depends(require_token)])
+async def api_get_streamer_profile(profile_id: str) -> dict[str, Any]:
+    from .utils.streamer_profile import get_streamer_profile
+    prof = get_streamer_profile(profile_id)
+    if not prof:
+        raise HTTPException(status_code=404, detail={"code": "PROFILE_NOT_FOUND", "message": "Streamer profile not found"})
+    return {"profile": prof}
+
+@app.post("/streamer-profiles/build", dependencies=[Depends(require_token)])
+async def api_build_streamer_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    from .utils.streamer_profile import build_streamer_profile_from_videos
+    profile_name = str(payload.get("profile_name") or payload.get("name") or "").strip()
+    if not profile_name:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_PROFILE_NAME", "message": "profile_name is required"})
+    video_paths = payload.get("video_paths") or []
+    if not isinstance(video_paths, list) or not video_paths:
+        raise HTTPException(status_code=400, detail={"code": "NO_REFERENCE_VIDEOS", "message": "video_paths must be a non-empty list"})
+    manifest = await asyncio.to_thread(
+        build_streamer_profile_from_videos,
+        profile_name,
+        [Path(str(p)) for p in video_paths],
+        profile_id=payload.get("profile_id"),
+        max_samples_per_video=int(payload.get("max_samples_per_video") or 24),
+        min_sharpness=float(payload.get("min_sharpness") or 25.0),
+    )
+    return {"profile": manifest}
+
+@app.delete("/streamer-profiles/{profile_id}", dependencies=[Depends(require_token)])
+async def api_delete_streamer_profile(profile_id: str) -> dict[str, Any]:
+    from .utils.streamer_profile import delete_streamer_profile
+    deleted = delete_streamer_profile(profile_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail={"code": "PROFILE_NOT_FOUND", "message": "Streamer profile not found"})
+    return {"deleted": True, "profile_id": profile_id}
 
 @app.post("/providers/{provider}/validate", dependencies=[Depends(require_token)])
 async def validate_provider(provider: str, payload: dict[str, Any]) -> dict[str, Any]:

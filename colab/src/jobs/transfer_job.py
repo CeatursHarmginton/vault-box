@@ -802,6 +802,42 @@ async def run_transfer(job: JobState) -> None:
                 return
         has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in pending_items)
         has_mixed_source_scope = len({_item_scope(source, item) for item in pending_items}) > 1
+        if str(options.get("optimize_mode") or "").strip().lower() == "build_streamer_profile" or bool(options.get("build_streamer_profile")):
+            from ..utils.streamer_profile import build_streamer_profile_from_videos
+            profile_name = str(options.get("streamer_profile_name") or options.get("profile_name") or "Streamer Profile").strip()
+            profile_id = options.get("streamer_profile_id") or options.get("profile_id")
+            job.set(status="running", step="downloading", total_files=len(pending_items), files_to_download=len(pending_items))
+            dl_dir = dirs["download"] / "profile_refs"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            downloaded_paths: list[Path] = []
+            for idx, item in enumerate(pending_items, start=1):
+                job.check_cancelled()
+                item_name = _item_name(item) or f"ref_{idx}.mp4"
+                local_dest = dl_dir / safe_name(item_name)
+                job.set(current_file=item_name, files_downloaded=idx - 1)
+                job.log(f"[Profile] Downloading reference clip {idx}/{len(pending_items)}: {item_name}")
+                item_creds = item.get("credentials") if isinstance(item.get("credentials"), dict) else (source.get("credentials") or {})
+                await src.download_file(item_creds, item, local_dest, progress=job)
+                if local_dest.is_file():
+                    downloaded_paths.append(local_dest)
+                job.set(files_downloaded=idx)
+            if not downloaded_paths:
+                raise ProviderFailure("NO_REFERENCE_VIDEOS", "No reference clips could be downloaded to build Streamer Profile.")
+            job.set(step="optimizing", current_file=profile_name)
+            manifest = await asyncio.to_thread(
+                build_streamer_profile_from_videos,
+                profile_name,
+                downloaded_paths,
+                profile_id=profile_id,
+                max_samples_per_video=int(options.get("profile_max_samples") or 24),
+                min_sharpness=float(options.get("profile_min_sharpness") or 25.0),
+                log_fn=job.log,
+            )
+            shutil.rmtree(dl_dir, ignore_errors=True)
+            job.set(status="completed", step="completed", streamer_profile=manifest)
+            job.log(f"Done: Built Streamer Profile '{manifest.get('name')}' (id={manifest.get('profile_id')})")
+            return
+
         if str(options.get("optimize_mode") or "").strip().lower() == "autotag" or bool(options.get("autotag")):
             from .autotag_pipeline import run_autotag_batch_job
             await run_autotag_batch_job(job, dirs, source, target, options, src, dst)

@@ -1964,6 +1964,17 @@ def parse_upscale_options(options: dict[str, Any] | None) -> dict[str, Any]:
     preview_timestamps = str(opts.get("preview_timestamps") or opts.get("previewTimestamps") or "").strip()
     preview_side_by_side = _bool("preview_side_by_side", "previewSideBySide", True)
     preview_pause_confirm = _bool("preview_pause_confirm", "previewPauseConfirm", True)
+    streamer_profile_id = str(
+        opts.get("streamer_profile_id")
+        or opts.get("streamerProfileId")
+        or ""
+    ).strip()
+    if streamer_profile_id.lower() in {"none", "off", "null"}:
+        streamer_profile_id = ""
+    reference_strength = _float("reference_strength", "referenceStrength", 0.65, 0.0, 1.0)
+    color_match_strength = _float("color_match_strength", "colorMatchStrength", 0.35, 0.0, 1.0)
+    temporal_smooth = _float("temporal_smooth", "temporalSmooth", 0.25, 0.0, 0.75)
+    extreme_lora_recovery = _bool("extreme_lora_recovery", "extremeLoraRecovery", False)
 
     return {
         "model_preset": model_preset,
@@ -1995,6 +2006,11 @@ def parse_upscale_options(options: dict[str, Any] | None) -> dict[str, Any]:
         "preview_timestamps": preview_timestamps,
         "preview_side_by_side": preview_side_by_side,
         "preview_pause_confirm": preview_pause_confirm,
+        "streamer_profile_id": streamer_profile_id,
+        "reference_strength": reference_strength,
+        "color_match_strength": color_match_strength,
+        "temporal_smooth": temporal_smooth,
+        "extreme_lora_recovery": extreme_lora_recovery,
     }
 
 
@@ -2858,6 +2874,43 @@ def process_single_video(
         )
     out_w, out_h = compute_target_dims(in_w, in_h, model.scale, target_resolution)
 
+    from .streamer_profile import (
+        apply_color_profile_alignment,
+        apply_temporal_frame_blend,
+        load_streamer_profile_runtime,
+        restore_faces_with_profile_identity,
+    )
+
+    profile_rt = load_streamer_profile_runtime(cfg.get("streamer_profile_id"))
+    prev_sr_frame = None
+    ref_strength = float(cfg.get("reference_strength", 0.65))
+    color_strength = float(cfg.get("color_match_strength", 0.35))
+    temporal_strength = float(cfg.get("temporal_smooth", 0.25))
+    if profile_rt is not None:
+        p_name = (profile_rt.get("manifest") or {}).get("name") or profile_rt.get("profile_id")
+        log_fn(
+            f"[PROFILE] Using Streamer Reference '{p_name}' "
+            f"(ref={ref_strength:.2f}, color={color_strength:.2f}, temporal={temporal_strength:.2f})"
+        )
+
+    def _apply_ref_postprocess(sr_tensor: Any) -> Any:
+        nonlocal prev_sr_frame
+        out_t = sr_tensor
+        if temporal_strength > 1e-4:
+            out_t, prev_sr_frame = apply_temporal_frame_blend(
+                out_t, prev_sr_frame, strength=temporal_strength
+            )
+        if profile_rt is not None:
+            if color_strength > 1e-4:
+                out_t = apply_color_profile_alignment(
+                    out_t, profile_rt.get("color_profile"), strength=color_strength
+                )
+            if ref_strength > 1e-4:
+                out_t = restore_faces_with_profile_identity(
+                    out_t, profile_rt, reference_strength=ref_strength
+                )
+        return out_t
+
     use_channels_last = False
     # Skip NHWC `channels_last` on Transformer/window-attention models (`Nomos8kSC`, `DAT2`, `HAT-L`),
     # whose internal rearrange/permute blocks force repeated NHWC <-> NCHW contiguous copies on every layer.
@@ -3506,6 +3559,7 @@ def process_single_video(
                         del inp
                         sr_resized = resize_sr_gpu(sr, out_h, out_w)
                         del sr
+                        sr_resized = _apply_ref_postprocess(sr_resized)
                         yuv_dev = rgb_to_yuv420p_bt709(sr_resized)
                         del sr_resized
                         yuv_cpu = yuv_dev.cpu()
@@ -3562,6 +3616,7 @@ def process_single_video(
                         del inp
                         sr_resized = resize_sr_gpu(sr, out_h, out_w)
                         del sr
+                        sr_resized = _apply_ref_postprocess(sr_resized)
                         yuv_gpu = rgb_to_yuv420p_bt709(sr_resized)
                         del sr_resized
 
@@ -4372,6 +4427,43 @@ def process_single_image(
 
     out_w, out_h = compute_target_dims(in_w, in_h, model.scale, target_resolution)
 
+    from .streamer_profile import (
+        apply_color_profile_alignment,
+        apply_temporal_frame_blend,
+        load_streamer_profile_runtime,
+        restore_faces_with_profile_identity,
+    )
+
+    profile_rt = load_streamer_profile_runtime(cfg.get("streamer_profile_id"))
+    prev_sr_frame = None
+    ref_strength = float(cfg.get("reference_strength", 0.65))
+    color_strength = float(cfg.get("color_match_strength", 0.35))
+    temporal_strength = float(cfg.get("temporal_smooth", 0.25))
+    if profile_rt is not None:
+        p_name = (profile_rt.get("manifest") or {}).get("name") or profile_rt.get("profile_id")
+        log_fn(
+            f"[PROFILE] Using Streamer Reference '{p_name}' "
+            f"(ref={ref_strength:.2f}, color={color_strength:.2f}, temporal={temporal_strength:.2f})"
+        )
+
+    def _apply_ref_postprocess(sr_tensor: Any) -> Any:
+        nonlocal prev_sr_frame
+        out_t = sr_tensor
+        if temporal_strength > 1e-4:
+            out_t, prev_sr_frame = apply_temporal_frame_blend(
+                out_t, prev_sr_frame, strength=temporal_strength
+            )
+        if profile_rt is not None:
+            if color_strength > 1e-4:
+                out_t = apply_color_profile_alignment(
+                    out_t, profile_rt.get("color_profile"), strength=color_strength
+                )
+            if ref_strength > 1e-4:
+                out_t = restore_faces_with_profile_identity(
+                    out_t, profile_rt, reference_strength=ref_strength
+                )
+        return out_t
+
     arr = np.array(work_img, dtype=np.uint8)
     rgb_arr = arr[:, :, :3]
     alpha_arr = arr[:, :, 3] if has_alpha else None
@@ -4441,6 +4533,21 @@ def process_single_image(
 
         sr_resized = resize_sr_gpu(sr, out_h, out_w)
         del sr
+        if cfg.get("streamer_profile_id"):
+            from .streamer_profile import (
+                apply_color_profile_alignment,
+                load_streamer_profile_runtime,
+                restore_faces_with_profile_identity,
+            )
+
+            img_prof = load_streamer_profile_runtime(cfg.get("streamer_profile_id"))
+            if img_prof is not None:
+                sr_resized = apply_color_profile_alignment(
+                    sr_resized, img_prof.get("color_profile"), strength=float(cfg.get("color_match_strength", 0.35))
+                )
+                sr_resized = restore_faces_with_profile_identity(
+                    sr_resized, img_prof, reference_strength=float(cfg.get("reference_strength", 0.65))
+                )
         sr_out = sr_resized.float() if sr_resized.dtype == torch.bfloat16 else sr_resized
         out_rgb_u8 = (
             sr_out.clamp(0.0, 1.0)
