@@ -1690,6 +1690,124 @@ class LinksProvider(BaseProvider):
                 progress.log(f"[Audio-Guard] Audio clock healing notice: {exc}")
             return False
 
+    @staticmethod
+    def _mp4_needs_standard_remux(video_path: Path) -> tuple[bool, str]:
+        """Return (needs_remux, reason) for fragmented MP4 (fMP4) or non-faststart MP4."""
+        if video_path.suffix.lower() not in (".mp4", ".m4v", ".mov"):
+            return False, ""
+        try:
+            file_size = video_path.stat().st_size
+            if file_size < 16:
+                return False, ""
+            with video_path.open("rb") as fh:
+                offset = 0
+                saw_mdat = False
+                saw_moov = False
+                boxes_seen = 0
+                while offset + 8 <= file_size and boxes_seen < 64:
+                    fh.seek(offset)
+                    header = fh.read(16)
+                    if len(header) < 8:
+                        break
+                    box_size = int.from_bytes(header[:4], "big")
+                    box_type = header[4:8]
+                    hdr_len = 8
+                    if box_size == 1:
+                        if len(header) < 16:
+                            break
+                        box_size = int.from_bytes(header[8:16], "big")
+                        hdr_len = 16
+                    elif box_size == 0:
+                        box_size = file_size - offset
+                    if box_size < hdr_len or offset + box_size > file_size:
+                        break
+                    if box_type in (b"moof", b"sidx", b"mfra"):
+                        return True, "fragmented_mp4"
+                    if box_type == b"mdat":
+                        saw_mdat = True
+                    elif box_type == b"moov":
+                        saw_moov = True
+                        if saw_mdat:
+                            return True, "moov_after_mdat"
+                        if box_size <= 8 * 1024 * 1024:
+                            fh.seek(offset + hdr_len)
+                            moov_bytes = fh.read(box_size - hdr_len)
+                            pos = 0
+                            while pos + 8 <= len(moov_bytes):
+                                sub_size = int.from_bytes(moov_bytes[pos:pos + 4], "big")
+                                sub_type = moov_bytes[pos + 4:pos + 8]
+                                if sub_type == b"mvex":
+                                    return True, "fragmented_mp4"
+                                if sub_size < 8:
+                                    break
+                                pos += sub_size
+                    boxes_seen += 1
+                    offset += box_size
+                    if saw_moov and saw_mdat:
+                        break
+                if saw_mdat and not saw_moov:
+                    return True, "moov_after_mdat"
+        except Exception:
+            return False, ""
+        return False, ""
+
+    async def _ensure_standard_faststart_mp4(
+        self,
+        video_path: Path,
+        progress: JobState | None = None,
+        file_ref: dict[str, Any] | None = None,
+    ) -> bool:
+        """Remux fragmented or non-faststart MP4 to standard faststart MP4 without re-encoding."""
+        if not video_path.is_file() or not shutil.which("ffmpeg"):
+            return False
+        needs_remux, reason = self._mp4_needs_standard_remux(video_path)
+        if not needs_remux:
+            return False
+        ext = video_path.suffix.lower() or ".mp4"
+        tmp_out = video_path.with_name(f".faststart_{uuid.uuid4().hex[:8]}{ext}")
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(video_path),
+            "-map", "0:v?", "-map", "0:a?",
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(tmp_out),
+        ]
+        try:
+            orig_size = video_path.stat().st_size
+            if progress:
+                progress.log(f"[Faststart] Detected {reason}; remuxing {video_path.name} to standard MP4 (-c copy +faststart)...")
+            res = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if res.returncode != 0 or not tmp_out.is_file():
+                tmp_out.unlink(missing_ok=True)
+                err_hint = (res.stderr or "").strip()[:160]
+                if progress and err_hint:
+                    progress.log(f"[Faststart] Remux skipped ({err_hint}).")
+                return False
+            new_size = tmp_out.stat().st_size
+            if new_size < max(512, int(orig_size * 0.5)):
+                tmp_out.unlink(missing_ok=True)
+                if progress:
+                    progress.log("[Faststart] Remuxed file unexpectedly small; keeping original.")
+                return False
+            os.replace(tmp_out, video_path)
+            if isinstance(file_ref, dict) and file_ref.get("size"):
+                file_ref["size"] = new_size
+            if progress:
+                progress.log(f"[Faststart] Converted {video_path.name} to standard faststart MP4 ({new_size / 1048576:.1f} MB).")
+            return True
+        except Exception as exc:
+            tmp_out.unlink(missing_ok=True)
+            if progress:
+                progress.log(f"[Faststart] Remux notice: {str(exc)[:120]}")
+            return False
+
     async def _download_stream_nm3u8dl(
         self,
         url: str,
@@ -7879,6 +7997,7 @@ class LinksProvider(BaseProvider):
         self._validate_downloaded_files([result])
         if expected_size and not (isinstance(file_ref, dict) and file_ref.get("_salvaged")) and result.stat().st_size < expected_size:
             raise ProviderFailure("DOWNLOAD_INCOMPLETE", f"Downloaded {result.stat().st_size} bytes, expected {expected_size}")
+        await self._ensure_standard_faststart_mp4(result, progress, file_ref=file_ref)
         if is_placeholder_link_name(file_ref.get("name"), url):
             file_ref["name"] = result.name
         return result

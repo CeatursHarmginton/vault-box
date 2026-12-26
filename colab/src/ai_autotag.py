@@ -37,9 +37,9 @@ AUTOTAG_COMPANION_SLOT = "autotag.json"
 AUTOTAG_SHEET_SLOT = "autotag.sheet.bin"
 AUTOTAG_STORYBOARD_SLOT = "autotag.storyboard.bin"
 AUTOTAG_PREVIEW_CLIP_SLOT = "autotag.preview_clip.mp4"
-AUTOTAG_PIPELINE_VERSION = "cpu_meta_v6"
+AUTOTAG_PIPELINE_VERSION = "cpu_meta_v7"
 AUTOTAG_FEATURE_VERSIONS: dict[str, int] = {
-    "rating": 2,
+    "rating": 3,
     "tags": 2,
     "preview": 1,
     "storyboard": 1,
@@ -102,6 +102,8 @@ _CONTEXT_TAG_PROMPTS: list[tuple[str, str]] = [
     ("Couple", "two adults together intimately"),
     ("Solo", "single person posing alone on camera"),
     ("Chatting/Idle", "clothed person sitting talking to webcam or empty room"),
+    ("Brand/Intro", "channel logo intro title card text graphic bumper watermark screen"),
+    ("Outro/Credits", "end screen subscribe credits text banner"),
 ]
 
 _INSTALL_LOCK = threading.Lock()
@@ -493,6 +495,7 @@ def _analyze_clip_context_and_boost(
         + pose_prob
     )
     idle_prob = float(prob_map.get("Chatting/Idle", 0.0))
+    brand_prob = float(prob_map.get("Brand/Intro", 0.0) + prob_map.get("Outro/Credits", 0.0))
     tease_prob = float(prob_map.get("Striptease", 0.0))
 
     score_delta = 0.0
@@ -504,6 +507,8 @@ def _analyze_clip_context_and_boost(
         score_delta = 1.4
     elif pose_prob >= 0.26 or intense_prob >= 0.40:
         score_delta = 1.25
+    elif brand_prob >= 0.26 and intense_prob < 0.16:
+        score_delta = -3.5
     elif idle_prob >= 0.36 and intense_prob < 0.16:
         score_delta = -1.35
     elif tease_prob >= 0.32:
@@ -512,7 +517,7 @@ def _analyze_clip_context_and_boost(
     ranked = sorted(zip(tag_names, probs.tolist(), sims.tolist()), key=lambda x: x[1], reverse=True)
     picked: list[str] = []
     for name, prob, raw_sim in ranked[:5]:
-        if name == "Chatting/Idle":
+        if name in ("Chatting/Idle", "Brand/Intro", "Outro/Credits"):
             continue
         if prob >= 0.16 or raw_sim >= 0.24:
             picked.append(name)
@@ -1224,7 +1229,8 @@ def _merge_frames_to_segments(
         seg_cat = grp["category"]
         # Active MobileCLIP semantic calibration + context tagging (even catches occluded action or clothed false positives)
         seg_dur_ms = end_ms - start_ms
-        if use_clip and seg_cat != "static_outro" and (avg_score >= 1.5 or peak_score >= 3.2) and (seg_dur_ms >= 3500 or peak_score >= 3.5):
+        is_edge_seg = bool(start_ms < 30000 or (duration_ms > 0 and end_ms > duration_ms - 30000))
+        if use_clip and seg_cat != "static_outro" and (avg_score >= 1.5 or peak_score >= 3.2 or is_edge_seg) and (seg_dur_ms >= 2500 or peak_score >= 3.5):
             rep_rgbs = []
             mid_item = items[len(items) // 2]
             peak_item = items[peak_rel_idx]
@@ -1239,7 +1245,11 @@ def _merge_frames_to_segments(
             if score_delta != 0.0:
                 avg_score = round(float(np.clip(avg_score + score_delta, 0.0, 10.0)), 1)
                 peak_score = round(float(np.clip(peak_score + score_delta, 0.0, 10.0)), 1)
-                if score_delta > 0.5 and avg_score >= 7.6:
+                if score_delta <= -2.5:
+                    avg_score = min(avg_score, 1.2)
+                    peak_score = min(peak_score, 1.5)
+                    seg_cat = "static_outro"
+                elif score_delta > 0.5 and avg_score >= 7.6:
                     seg_cat = "action_climax"
                 elif score_delta > 0.5 and avg_score >= 5.6 and seg_cat in ("talk_intro", "tease_soft", "foreplay"):
                     seg_cat = "action_main"
@@ -1437,6 +1447,7 @@ def extract_feature_versions(
         return {k: 0 for k in AUTOTAG_FEATURE_VERSIONS}
     raw_fv = data.get("featureVersions") if isinstance(data.get("featureVersions"), dict) else {}
     pipeline_str = str(data.get("pipeline") or "").strip().lower()
+    is_v7_plus = pipeline_str >= "cpu_meta_v7"
     is_v6_plus = pipeline_str >= "cpu_meta_v6"
     pc = data.get("previewClip") if isinstance(data.get("previewClip"), dict) else {}
 
@@ -1451,7 +1462,9 @@ def extract_feature_versions(
     for feat in AUTOTAG_FEATURE_VERSIONS:
         val = int(raw_fv.get(feat) or 0)
         if val <= 0 and presence.get(feat):
-            if feat in ("rating", "tags"):
+            if feat == "rating":
+                val = 3 if is_v7_plus else (2 if is_v6_plus else 1)
+            elif feat == "tags":
                 val = 2 if is_v6_plus else 1
             elif feat == "previewClip":
                 val = max(1, int(pc.get("qualityVersion") or 1)) if int(pc.get("qualityVersion") or 0) >= 2 else 1
@@ -1712,6 +1725,8 @@ def _select_preview_clip_cuts(
 
     chosen_starts: list[float] = []
     valid_segs: list[tuple[float, float]] = []
+    fallback_segs: list[tuple[float, float]] = []
+    outro_ranges_s: list[tuple[float, float]] = []
     for seg in (segments or []):
         if not isinstance(seg, dict):
             continue
@@ -1722,7 +1737,14 @@ def _select_preview_clip_cuts(
         center_s = ((s_ms + e_ms) / 2000.0) - (seg_dur * 0.5)
         t0 = max(0.0, min(max_start, center_s))
         sc = float(seg.get("score") or 0.0)
+        fallback_segs.append((sc, t0))
+        if str(seg.get("category") or "") == "static_outro":
+            outro_ranges_s.append((s_ms / 1000.0, e_ms / 1000.0))
+            continue
         valid_segs.append((sc, t0))
+    if not valid_segs:
+        valid_segs = fallback_segs
+        outro_ranges_s = []
 
     if valid_segs:
         valid_segs.sort(key=lambda x: (-x[0], x[1]))
@@ -1744,13 +1766,27 @@ def _select_preview_clip_cuts(
         span_start = dur_s * 0.06
         span_end = max(span_start + seg_dur, dur_s * 0.92 - seg_dur)
         fill_gap = max(1.3, seg_dur + 0.2)
-        for i in range(n_cuts * 2):
+        def _hits_outro(ts: float) -> bool:
+            te = ts + seg_dur
+            return any(min(te, oe) > max(ts, os) + 0.4 for os, oe in outro_ranges_s)
+
+        for i in range(n_cuts * 3):
             if len(chosen_starts) >= n_cuts:
                 break
-            frac = i / max(1, (n_cuts * 2) - 1)
+            frac = i / max(1, (n_cuts * 3) - 1)
             t0 = max(0.0, min(max_start, span_start + frac * (span_end - span_start)))
+            if _hits_outro(t0):
+                continue
             if all(abs(t0 - ex) >= fill_gap for ex in chosen_starts):
                 chosen_starts.append(t0)
+        if not chosen_starts:
+            for i in range(n_cuts * 2):
+                if len(chosen_starts) >= n_cuts:
+                    break
+                frac = i / max(1, (n_cuts * 2) - 1)
+                t0 = max(0.0, min(max_start, span_start + frac * (span_end - span_start)))
+                if all(abs(t0 - ex) >= fill_gap for ex in chosen_starts):
+                    chosen_starts.append(t0)
 
     chosen_starts.sort()
     return [(round(t0, 3), seg_dur) for t0 in chosen_starts]
@@ -2692,6 +2728,8 @@ def _select_diverse_keyframe_candidates(
         sc = float(rec.get("score") or 0.0)
         lap = float(aux.get("lap_var") or 0.0)
         cat, seg_tags = _find_seg_meta(t_ms)
+        if cat == "static_outro":
+            continue
         rank_score = sc * 1.4 + min(1.5, lap / 140.0) + (0.4 if cat in ("action_climax", "action_main") else 0.0)
         cands.append({
             "timeMs": t_ms,
