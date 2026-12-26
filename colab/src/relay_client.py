@@ -7,7 +7,14 @@ import time
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from .config import COLAB_RELAY_ROOM_ID, COLAB_RELAY_TOKEN, COLAB_RELAY_URL, ENV_NAME, PUBLIC_URL
+from .config import (
+    COLAB_RELAY_FALLBACK_URL,
+    COLAB_RELAY_ROOM_ID,
+    COLAB_RELAY_TOKEN,
+    COLAB_RELAY_URL,
+    ENV_NAME,
+    PUBLIC_URL,
+)
 from .jobs.job_manager import JobManager
 from .ai_subtitles import (
     ColabAISetupRequest,
@@ -31,22 +38,71 @@ NO_VIEWER_LOG_FLUSH_THRESHOLD = 150
 STABLE_CONNECTION_SECONDS = 15.0
 ACTIVE_JOB_KEEPALIVE_SECONDS = 45.0
 
-def _ws_url() -> str:
-    raw = (COLAB_RELAY_URL or "").strip().rstrip("/")
+def _normalize_relay_url(raw_url: str | None) -> str:
+    raw = (raw_url or "").strip().rstrip("/")
     if not raw:
         return ""
     if "://" not in raw:
         raw = "https://" + raw
     parsed = urlsplit(raw)
+    if not parsed.netloc:
+        return ""
+    scheme = parsed.scheme if parsed.scheme in {"http", "https"} else "https"
+    return urlunsplit((scheme, parsed.netloc, "", "", "")).rstrip("/")
+
+
+def _configured_relay_urls() -> list[str]:
+    urls: list[str] = []
+    for raw in (COLAB_RELAY_URL, COLAB_RELAY_FALLBACK_URL):
+        norm = _normalize_relay_url(raw)
+        if norm and norm not in urls:
+            urls.append(norm)
+    return urls
+
+
+def _is_relay_fallback_trigger(exc: BaseException) -> bool:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    if status in {500, 502, 503, 504}:
+        return True
+    if status is not None and 400 <= int(status) < 500:
+        return False
+    msg = str(exc or "").lower()
+    if any(code in msg for code in ("http 500", "http 502", "http 503", "http 504")):
+        return True
+    if any(
+        kw in msg
+        for kw in (
+            "exceeded allowed",
+            "durable objects",
+            "free tier",
+            "too many requests",
+            "worker exceeded",
+            "overloaded",
+            "timed out",
+            "timeout",
+            "connection refused",
+            "connection reset",
+        )
+    ):
+        return True
+    return isinstance(exc, (OSError, TimeoutError, asyncio.TimeoutError))
+
+
+def _ws_url(base_url: str | None = None) -> str:
+    raw = _normalize_relay_url(base_url if base_url is not None else COLAB_RELAY_URL)
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
     scheme = "wss" if parsed.scheme == "https" else "ws"
     return urlunsplit((scheme, parsed.netloc, "/api/colab-relay/ws", f"room={quote(COLAB_RELAY_ROOM_ID)}&role=colab&token={quote(COLAB_RELAY_TOKEN)}", ""))
 
-def _ingest_url() -> str:
-    raw = (COLAB_RELAY_URL or "").strip().rstrip("/")
+
+def _ingest_url(base_url: str | None = None) -> str:
+    raw = _normalize_relay_url(base_url if base_url is not None else COLAB_RELAY_URL)
     if not raw or not COLAB_RELAY_ROOM_ID or not COLAB_RELAY_TOKEN:
         return ""
-    if "://" not in raw:
-        raw = "https://" + raw
     parsed = urlsplit(raw)
     scheme = parsed.scheme if parsed.scheme in {"http", "https"} else "https"
     return urlunsplit((scheme, parsed.netloc, "/api/colab-relay/ingest", f"room={quote(COLAB_RELAY_ROOM_ID)}&token={quote(COLAB_RELAY_TOKEN)}", ""))
@@ -55,13 +111,14 @@ def _ingest_url() -> str:
 class _RelayRuntimeState:
     """Tracks viewer presence, adaptive HTTP batch interval, and shared HTTP client."""
 
-    def __init__(self, ws: Any, http_client: Any = None, on_commands: Any = None) -> None:
+    def __init__(self, ws: Any, base_url: str = "", http_client: Any = None, on_commands: Any = None) -> None:
         self.ws = ws
+        self.base_url = _normalize_relay_url(base_url or COLAB_RELAY_URL)
         self.http_client = http_client
         self.on_commands = on_commands
         self.viewer_active: bool = False
         self.batch_interval: float = NO_VIEWER_BATCH_INTERVAL_SECONDS
-        self.ingest_supported: bool = bool(_ingest_url())
+        self.ingest_supported: bool = bool(_ingest_url(self.base_url))
         self.viewer_wake_event: asyncio.Event = asyncio.Event()
         self.command_grace_until: float = 0.0
         self.last_activity_sent_at: float = time.monotonic()
@@ -96,7 +153,7 @@ class _RelayRuntimeState:
     async def send_events(self, events: list[dict[str, Any]]) -> None:
         if not events:
             return
-        ingest_url = _ingest_url() if self.ingest_supported else ""
+        ingest_url = _ingest_url(self.base_url) if self.ingest_supported else ""
         if ingest_url and self.http_client is not None:
             try:
                 resp = await self.http_client.post(
@@ -136,7 +193,7 @@ class _RelayRuntimeState:
 
 
 def start_colab_relay(manager: JobManager) -> asyncio.Task | None:
-    if not (_ws_url() and COLAB_RELAY_ROOM_ID and COLAB_RELAY_TOKEN):
+    if not (_configured_relay_urls() and COLAB_RELAY_ROOM_ID and COLAB_RELAY_TOKEN):
         return None
     return asyncio.create_task(_relay_loop(manager))
 
@@ -351,13 +408,18 @@ async def _relay_loop(manager: JobManager) -> None:
     monitors: dict[str, asyncio.Task] = {}
     claiming_jobs: set[str] = set()
     heartbeat_task: asyncio.Task | None = None
+    candidates = _configured_relay_urls()
+    if not candidates:
+        return
+    active_idx = 0
     backoff = 2.0
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as http_client:
         while True:
             connected_at = 0.0
+            current_base = candidates[active_idx]
             try:
                 async with websockets.connect(
-                    _ws_url(),
+                    _ws_url(current_base),
                     ping_interval=20,
                     ping_timeout=10,
                     close_timeout=2,
@@ -371,7 +433,7 @@ async def _relay_loop(manager: JobManager) -> None:
                             if isinstance(cmd, dict):
                                 await _handle_colab_control_message(ws, manager, monitors, claiming_jobs, relay_state, cmd)
 
-                    relay_state = _RelayRuntimeState(ws, http_client=http_client, on_commands=_dispatch_pending)
+                    relay_state = _RelayRuntimeState(ws, base_url=current_base, http_client=http_client, on_commands=_dispatch_pending)
 
                     from .server import get_server_features
                     srv_features = get_server_features()
@@ -451,11 +513,23 @@ async def _relay_loop(manager: JobManager) -> None:
                 _stop_monitors(monitors)
                 raise
             except Exception as exc:
-                print(f"Cloudflare relay disconnected: {exc}", flush=True)
                 if heartbeat_task and not heartbeat_task.done():
                     heartbeat_task.cancel()
                 if connected_at and (time.monotonic() - connected_at) >= STABLE_CONNECTION_SECONDS:
                     backoff = 2.0
+                if len(candidates) > 1 and _is_relay_fallback_trigger(exc):
+                    next_idx = (active_idx + 1) % len(candidates)
+                    print(
+                        f"Cloudflare relay disconnected ({exc}); switching relay -> {candidates[next_idx]}",
+                        flush=True,
+                    )
+                    active_idx = next_idx
+                    # Switch immediately on first failover from primary without long backoff
+                    if not connected_at and next_idx > 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                else:
+                    print(f"Cloudflare relay disconnected: {exc}", flush=True)
                 jitter = random.uniform(0.0, min(1.5, backoff * 0.25))
                 await asyncio.sleep(backoff + jitter)
                 backoff = min(backoff * 2.0, 30.0)

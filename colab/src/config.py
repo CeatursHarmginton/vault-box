@@ -88,7 +88,16 @@ UPLOAD_FILE_CONCURRENCY = int(os.environ.get("COLAB_UPLOAD_FILE_CONCURRENCY", "8
 PIKPAK_UPLOAD_CONCURRENCY = int(os.environ.get("COLAB_PIKPAK_UPLOAD_CONCURRENCY", "16"))
 TERABOX_UPLOAD_CONCURRENCY = int(os.environ.get("COLAB_TERABOX_UPLOAD_CONCURRENCY", "32"))
 DOWNLOAD_THREADS = int(os.environ.get("COLAB_DOWNLOAD_THREADS", "32"))
+DEFAULT_COLAB_RELAY_PRIMARY_URL = "https://vaultbox-colab-relay.lefantasusdelimei.workers.dev"
+DEFAULT_COLAB_RELAY_FALLBACK_URL = "https://vaultbox-colab-relay.misskon-album-tracker.workers.dev"
 COLAB_RELAY_URL = os.environ.get("COLAB_RELAY_URL", "")
+_raw_fallback_relay = os.environ.get("COLAB_RELAY_FALLBACK_URL")
+if _raw_fallback_relay is not None:
+    COLAB_RELAY_FALLBACK_URL = _raw_fallback_relay
+elif COLAB_RELAY_URL.strip().rstrip("/") == DEFAULT_COLAB_RELAY_PRIMARY_URL:
+    COLAB_RELAY_FALLBACK_URL = DEFAULT_COLAB_RELAY_FALLBACK_URL
+else:
+    COLAB_RELAY_FALLBACK_URL = ""
 COLAB_RELAY_ROOM_ID = os.environ.get("COLAB_RELAY_ROOM_ID", "")
 COLAB_RELAY_TOKEN = os.environ.get("COLAB_RELAY_TOKEN", "")
 
