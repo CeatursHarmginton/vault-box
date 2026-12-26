@@ -633,6 +633,7 @@ class LinksProvider(BaseProvider):
         if any(k in low for k in (
             "error_wrong_ip", "wrong_ip", "ip not allowed", "ip blocked", "403 forbidden",
             "http error 403", "429 too many", "http error 429", "too many requests",
+            "redirection detected",
         )):
             return True
         return False
@@ -7824,39 +7825,47 @@ class LinksProvider(BaseProvider):
                         progress.log(f"[Fallback] Page URL not supported by yt-dlp extractor; skipping redundant proxy retry.")
                     else:
                         progress.log(f"[Fallback] Page URL yt-dlp failed ({page_exc}); checking proxy fallback...")
-                        if "pornhub.com" not in clean_page_url:
-                            tor_px = await self._ensure_tor_proxy(progress)
-                            if tor_px:
-                                try:
-                                    downloaded = await self._download_ytdlp(
-                                        clean_page_url, dest_dir, name, progress,
-                                        headers=None, cookies=cookies, proxy=self._isolated_proxy(tor_px, uuid.uuid4().hex[:8]),
-                                    )
-                                except Exception as ytdlp_px_exc:
-                                    progress.log(f"[Fallback] Page URL yt-dlp via proxy failed: {ytdlp_px_exc}")
-                                    downloaded = None
+                        tor_px = await self._ensure_tor_proxy(progress)
+                        if tor_px:
+                            try:
+                                downloaded = await self._download_ytdlp(
+                                    clean_page_url, dest_dir, name, progress,
+                                    headers=None, cookies=cookies, proxy=self._isolated_proxy(tor_px, uuid.uuid4().hex[:8]),
+                                )
+                            except Exception as ytdlp_px_exc:
+                                progress.log(f"[Fallback] Page URL yt-dlp via proxy failed: {ytdlp_px_exc}")
+                                downloaded = None
 
             # Fallback 2: If still blocked and not downloaded, retry with SOCKS5 Proxy
             # Fail-fast ("tự dừng"): If a raw direct/stream URL failed with an IP-bound token error (like error_wrong_ip)
             # and has no page resolver, retrying the same browser-bound URL via a Tor exit IP will also fail with wrong_ip.
-            if not downloaded and is_blocked and "pornhub.com" not in url and "pornhub.com" not in (page_url or ""):
+            if not downloaded and is_blocked:
                 if is_token_ip_bound and link_type in ("direct", "stream", "doodstream", "mxdrop"):
                     progress.log("[IP-Guard] Stopped redundant proxy retry on raw IP-bound token URL.")
                 else:
                     progress.log(f"[Proxy] Download blocked ({exc.message}). Activating TCP SOCKS5 proxy and retrying...")
                     base_proxy = await self._ensure_tor_proxy(progress)
                     if base_proxy:
-                        proxy = self._isolated_proxy(base_proxy, uuid.uuid4().hex[:8])
-                        progress.log(f"[Proxy] Retrying via isolated circuit {proxy}...")
-                        try:
-                            downloaded = await self._dispatch_download(
-                                link_type, is_stream, url, urls, dest_dir, name, progress,
-                                headers=headers, cookies=cookies, dec_key=dec_key, file_ref=file_ref, proxy=proxy,
-                                page_url=page_url,
-                            )
-                        except Exception as stream_proxy_exc:
-                            progress.log(f"[Proxy] Retry via proxy failed: {stream_proxy_exc}")
-                            downloaded = None
+                        is_ph_ctx = "pornhub.com" in url.lower() or "pornhub.com" in (page_url or "").lower()
+                        max_proxy_tries = 3 if is_ph_ctx else 1
+                        for px_try in range(max_proxy_tries):
+                            if px_try > 0:
+                                await self._rotate_tor_newnym(progress, proxy_hint=base_proxy)
+                            proxy = self._isolated_proxy(base_proxy, uuid.uuid4().hex[:8])
+                            progress.log(f"[Proxy] Retrying via isolated circuit {proxy}...")
+                            try:
+                                downloaded = await self._dispatch_download(
+                                    link_type, is_stream, url, urls, dest_dir, name, progress,
+                                    headers=headers, cookies=cookies, dec_key=dec_key, file_ref=file_ref, proxy=proxy,
+                                    page_url=page_url,
+                                )
+                                if downloaded:
+                                    break
+                            except Exception as stream_proxy_exc:
+                                if stream_proxy_exc.__class__.__name__ == "JobCancelled":
+                                    raise
+                                progress.log(f"[Proxy] Retry via proxy failed: {stream_proxy_exc}")
+                                downloaded = None
                     else:
                         progress.log("[Proxy] Proxy unavailable.")
 

@@ -9590,6 +9590,45 @@ def test_pornhub_viewkey_filename_resolution(tmp_path, monkeypatch):
     assert file_ref["name"] == "6b26c7cc22228.mp4"
 
 
+def test_pornhub_redirection_detected_falls_back_to_tor_proxy(tmp_path, monkeypatch):
+    from src.providers.base import ProviderFailure
+    from src.providers.links import LinksProvider
+
+    provider = LinksProvider()
+    monkeypatch.setattr(LinksProvider, "_ensure_deps", classmethod(lambda cls: asyncio.sleep(0)))
+    monkeypatch.setattr(LinksProvider, "_ensure_tor_proxy", classmethod(lambda cls, progress=None: asyncio.sleep(0, result="socks5://127.0.0.1:9050")))
+    newnym_calls = []
+
+    async def fake_newnym(self, progress=None, proxy_hint=None):
+        newnym_calls.append(proxy_hint)
+        return True
+
+    monkeypatch.setattr(LinksProvider, "_rotate_tor_newnym", fake_newnym)
+
+    attempts = []
+
+    async def fake_ytdlp(self, dl_url, dest_dir, name, progress, headers=None, cookies=None, proxy=None, can_retry=False):
+        attempts.append(proxy)
+        if proxy is None or len(attempts) == 2:
+            raise ProviderFailure("DOWNLOAD_FAILED", "yt-dlp failed (exit code 1): ERROR: [PornHub] 6b26c7cc22228: Redirection detected; the video may be deleted or require login")
+        out = dest_dir / (name or "6b26c7cc22228.mp4")
+        out.write_bytes(b"mp4data")
+        return [out]
+
+    monkeypatch.setattr(LinksProvider, "_download_ytdlp", fake_ytdlp)
+
+    job = JobState("ph-tor-fallback", {"options": {}})
+    file_ref = {"id": "https://fr.pornhub.com/view_video.php?viewkey=6b26c7cc22228", "name": "6b26c7cc22228.mp4"}
+    res = asyncio.run(provider.download_file({}, file_ref, tmp_path, job))
+    assert res.name == "6b26c7cc22228.mp4"
+    assert len(attempts) == 3
+    assert attempts[0] is None
+    assert attempts[1] is not None and "127.0.0.1:9050" in attempts[1]
+    assert attempts[2] is not None and "127.0.0.1:9050" in attempts[2]
+    assert len(newnym_calls) == 1
+
+
+
 
 
 
