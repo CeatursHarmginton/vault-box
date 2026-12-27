@@ -803,19 +803,49 @@ async def run_transfer(job: JobState) -> None:
         has_folder_batch = any((item.get("type") == "folder" or item.get("is_folder")) for item in pending_items)
         has_mixed_source_scope = len({_item_scope(source, item) for item in pending_items}) > 1
         if str(options.get("optimize_mode") or "").strip().lower() == "build_streamer_profile" or bool(options.get("build_streamer_profile")):
-            from ..utils.streamer_profile import build_streamer_profile_from_videos
+            from ..utils.streamer_profile import (
+                build_streamer_profile_from_videos,
+                pack_streamer_profile_zip,
+                update_streamer_profile_manifest,
+            )
+            from .vd_pool_utils import (
+                should_route_item_to_pool,
+                upload_companion_with_pool,
+                vd_pool_item_identity,
+            )
+
             profile_name = str(options.get("streamer_profile_name") or options.get("profile_name") or "Streamer Profile").strip()
             profile_id = options.get("streamer_profile_id") or options.get("profile_id")
-            job.set(status="running", step="downloading", total_files=len(pending_items), files_to_download=len(pending_items))
+            ref_exts = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m4v", ".flv", ".png", ".jpg", ".jpeg", ".webp"}
+            expanded_refs: list[dict[str, Any]] = []
+            anchor_item = pending_items[0] if pending_items else {}
+            anchor_is_dir = bool(anchor_item.get("is_folder") or anchor_item.get("isdir") or anchor_item.get("type") == "folder")
+            for item in pending_items:
+                item_creds = item.get("credentials") if isinstance(item.get("credentials"), dict) else (source.get("credentials") or {})
+                is_dir = bool(item.get("is_folder") or item.get("isdir") or item.get("type") == "folder")
+                if is_dir:
+                    job.log(f"[Profile] Scanning reference folder: {_item_name(item) or item.get('id')}")
+                    sub_files = await _expand_folder_files(src, item_creds, item, job=job)
+                    for sf in sub_files:
+                        sf_name = _item_name(sf) or ""
+                        if Path(sf_name).suffix.lower() in ref_exts:
+                            expanded_refs.append(sf)
+                else:
+                    expanded_refs.append(item)
+            max_ref_clips = max(1, min(12, int(options.get("profile_max_clips") or 8)))
+            ref_candidates = expanded_refs[:max_ref_clips]
+            if not ref_candidates:
+                raise ProviderFailure("NO_REFERENCE_VIDEOS", "No video/image files found in the selected reference items.")
+            job.set(status="running", step="downloading", total_files=len(ref_candidates), files_to_download=len(ref_candidates))
             dl_dir = dirs["download"] / "profile_refs"
             dl_dir.mkdir(parents=True, exist_ok=True)
             downloaded_paths: list[Path] = []
-            for idx, item in enumerate(pending_items, start=1):
+            for idx, item in enumerate(ref_candidates, start=1):
                 job.check_cancelled()
                 item_name = _item_name(item) or f"ref_{idx}.mp4"
                 local_dest = dl_dir / safe_name(item_name)
                 job.set(current_file=item_name, files_downloaded=idx - 1)
-                job.log(f"[Profile] Downloading reference clip {idx}/{len(pending_items)}: {item_name}")
+                job.log(f"[Profile] Downloading reference clip {idx}/{len(ref_candidates)}: {item_name}")
                 item_creds = item.get("credentials") if isinstance(item.get("credentials"), dict) else (source.get("credentials") or {})
                 await src.download_file(item_creds, item, local_dest, progress=job)
                 if local_dest.is_file():
@@ -831,11 +861,101 @@ async def run_transfer(job: JobState) -> None:
                 profile_id=profile_id,
                 max_samples_per_video=int(options.get("profile_max_samples") or 24),
                 min_sharpness=float(options.get("profile_min_sharpness") or 25.0),
+                append=bool(options.get("profile_append", True)),
                 log_fn=job.log,
             )
             shutil.rmtree(dl_dir, ignore_errors=True)
+
+            # Persist Streamer Profile bundle into origin VAULTDATA/ (or fallback to Drive Pool if full/readonly)
+            pid = str(manifest.get("profile_id") or "")
+            bundle_name = f"{pid}__streamer_profile.zip"
+            bundle_zip = dirs["output"] / bundle_name
+            pack_streamer_profile_zip(pid, bundle_zip)
+            bundle_bytes = bundle_zip.read_bytes()
+
+            cur_opts = _live_options(job, options)
+            vd_pool_cfg = cur_opts.get("_vd_pool") or {}
+            src_prov = str(source.get("provider") or "").lower()
+            src_acct = str(source.get("accountId") or source.get("account_id") or "")
+            src_creds = source.get("credentials") or {}
+            if anchor_is_dir:
+                vd_parent_id = str(anchor_item.get("id") or anchor_item.get("path") or "/")
+            else:
+                vd_parent_id = str(
+                    anchor_item.get("real_parent_id")
+                    or anchor_item.get("parent_id")
+                    or ("root" if src_prov == "drive" else "/")
+                )
+            upload_ref = {"id": vd_parent_id, "relative_path": f"VAULTDATA/{bundle_name}"}
+            pool_ident = vd_pool_item_identity(
+                anchor_item,
+                source,
+                target,
+                {"id": vd_parent_id, "path": vd_parent_id},
+                bundle_name,
+                slot=f"streamer_profile.{pid}.zip",
+            )
+            use_drive_pool = should_route_item_to_pool(
+                vd_pool_cfg,
+                pool_ident["prov"],
+                pool_ident["acct"],
+                category="streamer_profile",
+                size_bytes=len(bundle_bytes),
+            )
+            vd_locks: dict[str, asyncio.Lock] = {}
+            vd_ready: set[str] = set()
+            job.set(step="uploading", current_file=bundle_name)
+            try:
+                uploaded_to_pool, pool_rec = await upload_companion_with_pool(
+                    job=job,
+                    local_path=bundle_zip,
+                    content_bytes=bundle_bytes,
+                    pool_ident=pool_ident,
+                    category="streamer_profile",
+                    mime_type="application/zip",
+                    vd_pool_cfg=vd_pool_cfg,
+                    use_drive_pool=use_drive_pool,
+                    active_dst=src,
+                    creds=src_creds,
+                    upload_ref=upload_ref,
+                    vd_dir_key=f"{src_prov}:{src_acct}:{vd_parent_id}/VAULTDATA",
+                    vd_dir_locks=vd_locks,
+                    vd_dir_ready=vd_ready,
+                    log_prefix=f"[Profile] {bundle_name}",
+                )
+                storage_loc = "pool" if uploaded_to_pool else "vaultdata"
+                updated = update_streamer_profile_manifest(
+                    pid,
+                    {
+                        "storage_location": storage_loc,
+                        "vaultdata_bundle": bundle_name,
+                        "vaultdata_parent_id": vd_parent_id,
+                        **({"pool_record": pool_rec} if pool_rec else {}),
+                    },
+                )
+                if updated:
+                    manifest = updated
+                opt_entry: dict[str, Any] = {
+                    "name": bundle_name,
+                    "output_name": f"DrivePool/{pool_ident['shard']}/{pool_ident['pool_filename']}" if uploaded_to_pool else f"VAULTDATA/{bundle_name}",
+                    "optimized_size": len(bundle_bytes),
+                    "mode": "streamer_profile",
+                    "status": "DrivePool" if uploaded_to_pool else "VAULTDATA",
+                    "storage_location": storage_loc,
+                }
+                if pool_rec:
+                    opt_entry["pool_record"] = pool_rec
+                job.optimized_files = [*(getattr(job, "optimized_files", None) or []), opt_entry]
+                job.log(
+                    f"[Profile] Saved '{bundle_name}' to {'Drive Pool (fallback/offload)' if uploaded_to_pool else 'origin VAULTDATA/'}"
+                )
+            except Exception as up_exc:
+                job.log(f"[Profile] Warning: Could not upload profile bundle to VAULTDATA/Pool ({up_exc}); kept in local Colab/Drive cache.")
+            finally:
+                bundle_zip.unlink(missing_ok=True)
+
             job.set(status="completed", step="completed", streamer_profile=manifest)
-            job.log(f"Done: Built Streamer Profile '{manifest.get('name')}' (id={manifest.get('profile_id')})")
+            job.log(f"Done: Built Streamer Profile '{manifest.get('name')}' (id={pid})")
             return
 
         if str(options.get("optimize_mode") or "").strip().lower() == "autotag" or bool(options.get("autotag")):

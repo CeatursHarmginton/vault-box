@@ -118,6 +118,82 @@ def delete_streamer_profile(profile_id: str, profiles_dir: Path | str | None = N
     return True
 
 
+def update_streamer_profile_manifest(
+    profile_id: str,
+    updates: dict[str, Any],
+    profiles_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Update fields in an existing Streamer Profile manifest.json."""
+    pid = sanitize_profile_id(profile_id)
+    root = get_streamer_profiles_dir(profiles_dir)
+    manifest_path = root / pid / PROFILE_MANIFEST_NAME
+    manifest = _read_json(manifest_path)
+    if not manifest:
+        return None
+    manifest.update(updates)
+    manifest["updated_at"] = time.time()
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest
+
+
+def pack_streamer_profile_zip(
+    profile_id: str,
+    out_zip_path: Path | str,
+    profiles_dir: Path | str | None = None,
+) -> Path:
+    """Archive a Streamer Profile directory into a single portable .zip bundle for VAULTDATA/DrivePool."""
+    import zipfile
+
+    pid = sanitize_profile_id(profile_id)
+    root = get_streamer_profiles_dir(profiles_dir)
+    pdir = root / pid
+    if not pdir.is_dir():
+        raise FileNotFoundError(f"Streamer profile '{pid}' not found at {pdir}")
+    out_path = Path(out_zip_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(pdir.rglob("*")):
+            if file_path.is_file():
+                arcname = file_path.relative_to(pdir).as_posix()
+                zf.write(file_path, arcname=arcname)
+    return out_path
+
+
+def unpack_streamer_profile_zip(
+    zip_path: Path | str,
+    profile_id: str | None = None,
+    profiles_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Restore a Streamer Profile .zip bundle from VAULTDATA/DrivePool into local cache."""
+    import zipfile
+
+    zp = Path(zip_path)
+    if not zp.is_file():
+        raise FileNotFoundError(f"Profile bundle not found: {zp}")
+
+    with zipfile.ZipFile(zp, "r") as zf:
+        manifest_bytes = zf.read(PROFILE_MANIFEST_NAME)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        pid = sanitize_profile_id(profile_id or manifest.get("profile_id") or zp.stem.split("__")[0])
+        root = get_streamer_profiles_dir(profiles_dir)
+        pdir = root / pid
+        pdir.mkdir(parents=True, exist_ok=True)
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            rel = Path(member.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            dest = pdir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zf.read(member.filename))
+        manifest["profile_id"] = pid
+        (pdir / PROFILE_MANIFEST_NAME).write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return manifest
+
+
 def _compute_laplacian_sharpness(rgb_u8: Any) -> float:
     """Estimate frame sharpness via 2D discrete Laplacian variance (pure numpy)."""
     import numpy as np
@@ -269,6 +345,58 @@ def _detect_faces_and_embeddings(
     return results
 
 
+def create_empty_streamer_profile(
+    profile_name: str,
+    *,
+    note: str = "",
+    profile_id: str | None = None,
+    profiles_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create an empty Streamer Profile manifest so users can incrementally add reference clips."""
+    clean_name = str(profile_name or "").strip()
+    if not clean_name:
+        raise ValueError("profile_name is required")
+    pid = sanitize_profile_id(profile_id or clean_name)
+    root = get_streamer_profiles_dir(profiles_dir)
+    pdir = root / pid
+    face_bank_dir = pdir / PROFILE_FACE_BANK_DIR
+    pdir.mkdir(parents=True, exist_ok=True)
+    face_bank_dir.mkdir(parents=True, exist_ok=True)
+
+    existing = _read_json(pdir / PROFILE_MANIFEST_NAME)
+    if existing:
+        if note and not existing.get("note"):
+            existing["note"] = str(note).strip()
+            existing["updated_at"] = time.time()
+            (pdir / PROFILE_MANIFEST_NAME).write_text(
+                json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        return existing
+
+    now_ts = time.time()
+    manifest = {
+        "profile_id": pid,
+        "name": clean_name,
+        "note": str(note or "").strip(),
+        "created_at": now_ts,
+        "updated_at": now_ts,
+        "source_videos": [],
+        "sampled_frames": 0,
+        "kept_sharp_frames": 0,
+        "face_bank_count": 0,
+        "face_angles": {"center": 0, "left": 0, "right": 0},
+        "embedding_backend": "none",
+        "avg_sharpness": 0.0,
+        "has_color_profile": False,
+        "has_embeddings": False,
+        "has_lora_adapter": False,
+    }
+    (pdir / PROFILE_MANIFEST_NAME).write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return manifest
+
+
 def build_streamer_profile_from_videos(
     profile_name: str,
     video_paths: list[Path | str],
@@ -278,10 +406,11 @@ def build_streamer_profile_from_videos(
     max_samples_per_video: int = 24,
     min_sharpness: float = 25.0,
     max_face_bank: int = 24,
+    append: bool = True,
     log_fn: Callable[[str], None] | None = None,
     progress_fn: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Phase 1: Build a reusable Streamer Reference Profile from high-quality clips."""
+    """Phase 1: Build or incrementally append to a Streamer Reference Profile."""
     import numpy as np
     from PIL import Image
 
@@ -293,9 +422,20 @@ def build_streamer_profile_from_videos(
     pdir.mkdir(parents=True, exist_ok=True)
     face_bank_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clear previous face bank if rebuilding the same profile ID
-    for old_png in face_bank_dir.glob("*.png"):
-        old_png.unlink(missing_ok=True)
+    existing_manifest = _read_json(pdir / PROFILE_MANIFEST_NAME) or {}
+    existing_color = _read_json(pdir / PROFILE_COLOR_NAME) if append else None
+    existing_embs = None
+    if append and (pdir / PROFILE_EMBEDDINGS_NAME).is_file():
+        try:
+            loaded_embs = np.load(pdir / PROFILE_EMBEDDINGS_NAME)
+            if loaded_embs.ndim == 2 and loaded_embs.shape[0] > 0:
+                existing_embs = loaded_embs.astype(np.float32)
+        except Exception:
+            existing_embs = None
+
+    if not append:
+        for old_png in face_bank_dir.glob("*.png"):
+            old_png.unlink(missing_ok=True)
 
     insight_app = None
     try:
@@ -355,6 +495,21 @@ def build_streamer_profile_from_videos(
         "luma_p95": round(float(np.mean(luma_p95s)), 5),
         "sample_count": len(sharp_kept),
     }
+    if append and existing_color and int(existing_color.get("sample_count") or 0) > 0:
+        old_n = int(existing_color.get("sample_count") or 0)
+        new_n = len(sharp_kept)
+        tot_n = max(1, old_n + new_n)
+        w_old, w_new = old_n / tot_n, new_n / tot_n
+        old_mean = existing_color.get("rgb_mean") or color_profile["rgb_mean"]
+        old_std = existing_color.get("rgb_std") or color_profile["rgb_std"]
+        color_profile = {
+            "rgb_mean": [round(float(old_mean[c]) * w_old + float(color_profile["rgb_mean"][c]) * w_new, 5) for c in range(3)],
+            "rgb_std": [round(max(0.02, float(old_std[c]) * w_old + float(color_profile["rgb_std"][c]) * w_new), 5) for c in range(3)],
+            "luma_p5": round(float(existing_color.get("luma_p5", color_profile["luma_p5"])) * w_old + color_profile["luma_p5"] * w_new, 5),
+            "luma_p50": round(float(existing_color.get("luma_p50", color_profile["luma_p50"])) * w_old + color_profile["luma_p50"] * w_new, 5),
+            "luma_p95": round(float(existing_color.get("luma_p95", color_profile["luma_p95"])) * w_old + color_profile["luma_p95"] * w_new, 5),
+            "sample_count": tot_n,
+        }
     (pdir / PROFILE_COLOR_NAME).write_text(json.dumps(color_profile, indent=2), encoding="utf-8")
 
     # Extract Face Identity Embeddings & diverse Face Bank
@@ -382,39 +537,53 @@ def build_streamer_profile_from_videos(
                 }
             )
 
+    existing_pngs = sorted(face_bank_dir.glob("*.png")) if append else []
+    face_offset = len(existing_pngs)
+    remaining_slots = max(0, max_face_bank - face_offset) if append else max_face_bank
     face_candidates.sort(key=lambda item: item["sharpness"], reverse=True)
-    selected_faces = face_candidates[:max_face_bank]
+    selected_faces = face_candidates[:remaining_slots] if remaining_slots > 0 else []
 
     saved_embeddings: list[Any] = []
-    angle_counts: dict[str, int] = {"center": 0, "left": 0, "right": 0}
+    angle_counts: dict[str, int] = dict(existing_manifest.get("face_angles") or {"center": 0, "left": 0, "right": 0}) if append else {"center": 0, "left": 0, "right": 0}
     for f_idx, fc in enumerate(selected_faces):
-        out_name = f"face_{f_idx:03d}_{fc['bucket']}.png"
+        out_name = f"face_{face_offset + f_idx:03d}_{fc['bucket']}.png"
         Image.fromarray(fc["crop"]).save(face_bank_dir / out_name, format="PNG")
         saved_embeddings.append(fc["embedding"])
         angle_counts[fc["bucket"]] = angle_counts.get(fc["bucket"], 0) + 1
 
     if saved_embeddings:
-        emb_matrix = np.stack(saved_embeddings, axis=0).astype(np.float32)
+        new_emb_matrix = np.stack(saved_embeddings, axis=0).astype(np.float32)
+        if existing_embs is not None and existing_embs.shape[1] == new_emb_matrix.shape[1]:
+            emb_matrix = np.concatenate([existing_embs, new_emb_matrix], axis=0)[:max_face_bank]
+        else:
+            emb_matrix = new_emb_matrix
         np.save(pdir / PROFILE_EMBEDDINGS_NAME, emb_matrix)
+    elif existing_embs is not None:
+        np.save(pdir / PROFILE_EMBEDDINGS_NAME, existing_embs)
     else:
         np.save(pdir / PROFILE_EMBEDDINGS_NAME, np.zeros((0, 128), dtype=np.float32))
 
     now_ts = time.time()
-    existing_manifest = _read_json(pdir / PROFILE_MANIFEST_NAME) or {}
+    prev_sources = list(existing_manifest.get("source_videos") or []) if append else []
+    merged_sources = list(dict.fromkeys([*prev_sources, *(vp.name for vp in valid_paths)]))
+    total_face_count = len(list(face_bank_dir.glob("*.png")))
+    total_sampled = (int(existing_manifest.get("sampled_frames") or 0) if append else 0) + len(sampled_frames)
+    total_sharp = (int(existing_manifest.get("kept_sharp_frames") or 0) if append else 0) + len(sharp_kept)
     manifest = {
         "profile_id": pid,
-        "name": str(profile_name or pid).strip() or pid,
+        "name": str(existing_manifest.get("name") or profile_name or pid).strip() or pid,
+        "note": str(existing_manifest.get("note") or ""),
         "created_at": float(existing_manifest.get("created_at") or now_ts),
         "updated_at": now_ts,
-        "source_videos": [vp.name for vp in valid_paths],
-        "sampled_frames": len(sampled_frames),
-        "kept_sharp_frames": len(sharp_kept),
-        "face_bank_count": len(selected_faces),
+        "source_videos": merged_sources,
+        "sampled_frames": total_sampled,
+        "kept_sharp_frames": total_sharp,
+        "face_bank_count": total_face_count,
         "face_angles": angle_counts,
         "embedding_backend": "insightface" if insight_app is not None else "opencv_fallback",
         "avg_sharpness": round(float(np.mean([s for s, _ in sharp_kept])), 2),
         "has_color_profile": True,
-        "has_embeddings": len(saved_embeddings) > 0,
+        "has_embeddings": (total_face_count > 0) or (existing_embs is not None),
         "has_lora_adapter": (pdir / PROFILE_LORA_NAME).is_file(),
     }
     (pdir / PROFILE_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

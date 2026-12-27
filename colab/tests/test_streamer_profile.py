@@ -60,6 +60,67 @@ def test_streamer_profile_crud_and_build(tmp_path: Path):
     assert streamer_profile.list_streamer_profiles(profiles_dir=profiles_dir) == []
 
 
+def test_empty_profile_creation_and_incremental_append(tmp_path: Path):
+    profiles_dir = tmp_path / "profiles"
+    empty = streamer_profile.create_empty_streamer_profile(
+        "Streamer Incremental",
+        note="Cam 1080p",
+        profiles_dir=profiles_dir,
+    )
+    pid = empty["profile_id"]
+    assert pid == "streamer_incremental"
+    assert empty["face_bank_count"] == 0
+    assert empty["has_color_profile"] is False
+
+    ref1 = tmp_path / "part1.png"
+    ref2 = tmp_path / "part2.png"
+    _make_sample_image(ref1, (100, 80, 70))
+    _make_sample_image(ref2, (160, 140, 130))
+
+    m1 = streamer_profile.build_streamer_profile_from_videos(
+        "Streamer Incremental", [ref1], profile_id=pid, profiles_dir=profiles_dir, append=True
+    )
+    assert m1["source_videos"] == ["part1.png"]
+    m2 = streamer_profile.build_streamer_profile_from_videos(
+        "Streamer Incremental", [ref2], profile_id=pid, profiles_dir=profiles_dir, append=True
+    )
+    assert m2["source_videos"] == ["part1.png", "part2.png"]
+    assert m2["kept_sharp_frames"] >= m1["kept_sharp_frames"]
+
+
+def test_streamer_profile_zip_pack_unpack_and_vaultdata_pool_injection(tmp_path: Path):
+    profiles_dir = tmp_path / "profiles"
+    ref1 = tmp_path / "clip_ref.png"
+    _make_sample_image(ref1, (140, 110, 95))
+    manifest = streamer_profile.build_streamer_profile_from_videos(
+        "Streamer VaultData",
+        [ref1],
+        profiles_dir=profiles_dir,
+        max_samples_per_video=2,
+    )
+    pid = manifest["profile_id"]
+    updated = streamer_profile.update_streamer_profile_manifest(
+        pid,
+        {"storage_location": "vaultdata", "vaultdata_bundle": f"{pid}__streamer_profile.zip"},
+        profiles_dir=profiles_dir,
+    )
+    assert updated is not None and updated["storage_location"] == "vaultdata"
+
+    bundle_zip = tmp_path / f"{pid}__streamer_profile.zip"
+    streamer_profile.pack_streamer_profile_zip(pid, bundle_zip, profiles_dir=profiles_dir)
+    assert bundle_zip.is_file() and bundle_zip.stat().st_size > 0
+
+    restored_dir = tmp_path / "restored_profiles"
+    restored = streamer_profile.unpack_streamer_profile_zip(bundle_zip, profiles_dir=restored_dir)
+    assert restored["profile_id"] == pid
+    assert (restored_dir / pid / "color_profile.json").is_file()
+    assert (restored_dir / pid / "manifest.json").is_file()
+
+    # Verify backend _inject_vaultdata_pool_for_spatial recognizes build_streamer_profile
+    client_py = (REPO_ROOT / "backend" / "app" / "colab" / "client.py").read_text(encoding="utf-8")
+    assert "build_streamer_profile" in client_py
+
+
 def test_temporal_blend_and_color_alignment():
     torch = pytest.importorskip("torch")
 

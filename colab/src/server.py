@@ -236,6 +236,20 @@ async def api_get_streamer_profile(profile_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail={"code": "PROFILE_NOT_FOUND", "message": "Streamer profile not found"})
     return {"profile": prof}
 
+@app.post("/streamer-profiles/create", dependencies=[Depends(require_token)])
+async def api_create_streamer_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    from .utils.streamer_profile import create_empty_streamer_profile
+    profile_name = str(payload.get("profile_name") or payload.get("name") or "").strip()
+    if not profile_name:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_PROFILE_NAME", "message": "profile_name is required"})
+    manifest = create_empty_streamer_profile(
+        profile_name,
+        note=str(payload.get("note") or ""),
+        profile_id=payload.get("profile_id"),
+    )
+    return {"profile": manifest}
+
+
 @app.post("/streamer-profiles/build", dependencies=[Depends(require_token)])
 async def api_build_streamer_profile(payload: dict[str, Any]) -> dict[str, Any]:
     from .utils.streamer_profile import build_streamer_profile_from_videos
