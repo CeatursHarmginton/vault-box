@@ -558,6 +558,7 @@ async def run_video_edit_job(job: JobState) -> None:
                         include_preview=True,
                         include_storyboard=True,
                         include_preview_clip=True,
+                        include_preview_clip_audio=True,
                         existing_segments=remapped_ai_meta.get("segments") if isinstance(remapped_ai_meta.get("segments"), list) else None,
                     )
                     sheet_b64 = fast_out.pop("_sheetBytesBase64", "")
