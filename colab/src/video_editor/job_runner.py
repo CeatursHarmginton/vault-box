@@ -404,61 +404,60 @@ async def run_video_edit_job(job: JobState) -> None:
         out_filename = safe_name(raw_out_name)
         temp_render_path = dirs["output"] / out_filename
 
-        # ── Phase 1: Smart Source Preparation ────────────────────────────────
-        job.set(status="running", step="downloading", current_file=out_filename)
-        prepared = await prepare_editor_inputs(job, dirs, edit_spec, runtime)
-        job.set_phase_progress(pct=100.0, phase="download")
+        # ── Phase 1: Smart Source Preparation (skip if staged output already exists for upload retry) ──
+        resume_upload_only = bool(options.get("retryUploadOnly")) and (
+            temp_render_path.is_file() or (JOBS_DIR / job.job_id / "exports" / out_filename).is_file()
+        )
+        if resume_upload_only:
+            staged_cand = JOBS_DIR / job.job_id / "exports" / out_filename
+            if not temp_render_path.is_file() and staged_cand.is_file():
+                temp_render_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(staged_cand, temp_render_path)
+            final_size = temp_render_path.stat().st_size
+            job.set_phase_progress(pct=100.0, phase="download")
+            job.set_phase_progress(pct=100.0, phase="convert")
+            job.log(f"[Retry Upload] Reusing rendered '{out_filename}' ({final_size / (1024**2):.2f} MB) without re-rendering!")
+        else:
+            job.set(status="running", step="downloading", current_file=out_filename)
+            prepared = await prepare_editor_inputs(job, dirs, edit_spec, runtime)
+            job.set_phase_progress(pct=100.0, phase="download")
 
-        # ── Phase 2: Adaptive Multi-Runtime Video Render ─────────────────────
-        job.check_cancelled()
-        job.set(status="running", step="converting", current_file=out_filename)
-        total_dur_ms = compute_timeline_duration_ms(edit_spec)
-        total_dur_sec = max(0.1, total_dur_ms / 1000.0)
+            # ── Phase 2: Adaptive Multi-Runtime Video Render ─────────────────────
+            job.check_cancelled()
+            job.set(status="running", step="converting", current_file=out_filename)
+            total_dur_ms = compute_timeline_duration_ms(edit_spec)
+            total_dur_sec = max(0.1, total_dur_ms / 1000.0)
 
-        strategy = select_render_strategy(edit_spec, runtime, prepared.media_probes)
-        job.log(f"[Strategy] Selected pipeline '{strategy}' for {total_dur_sec:.1f}s timeline -> {out_filename}")
-        job.set_upscale_progress({
-            "renderPct": 0.0,
-            "strategy": strategy,
-            "runtimeTier": runtime.tier,
-            "runtimeLabel": runtime.summary_label,
-        })
+            strategy = select_render_strategy(edit_spec, runtime, prepared.media_probes)
+            job.log(f"[Strategy] Selected pipeline '{strategy}' for {total_dur_sec:.1f}s timeline -> {out_filename}")
+            job.set_upscale_progress({
+                "renderPct": 0.0,
+                "strategy": strategy,
+                "runtimeTier": runtime.tier,
+                "runtimeLabel": runtime.summary_label,
+            })
 
-        render_t0 = time.monotonic()
-        ok = False
-        last_err = ""
+            render_t0 = time.monotonic()
+            ok = False
+            last_err = ""
 
-        if strategy == "stream_copy":
-            ok, last_err = await _execute_stream_copy_pipeline(
-                job, edit_spec, prepared, dirs["work"], temp_render_path, total_dur_sec
-            )
-            if not ok:
-                job.log(f"[Fallback] Lossless Stream Copy could not be used ({last_err[:160]}). Switching to full hardware/CPU render...")
-                temp_render_path.unlink(missing_ok=True)
+            if strategy == "stream_copy":
+                ok, last_err = await _execute_stream_copy_pipeline(
+                    job, edit_spec, prepared, dirs["work"], temp_render_path, total_dur_sec
+                )
+                if not ok:
+                    job.log(f"[Fallback] Lossless Stream Copy could not be used ({last_err[:160]}). Switching to full hardware/CPU render...")
+                    temp_render_path.unlink(missing_ok=True)
 
-        if not ok and strategy == "parallel_chunked":
-            ok, last_err = await _execute_parallel_chunked_pipeline(
-                job, edit_spec, prepared, dirs["work"], temp_render_path, runtime, total_dur_ms
-            )
-            if not ok:
-                job.log(f"[Fallback] Parallel chunked render failed ({last_err[:160]}). Retrying single-pass render...")
-                temp_render_path.unlink(missing_ok=True)
+            if not ok and strategy == "parallel_chunked":
+                ok, last_err = await _execute_parallel_chunked_pipeline(
+                    job, edit_spec, prepared, dirs["work"], temp_render_path, runtime, total_dur_ms
+                )
+                if not ok:
+                    job.log(f"[Fallback] Parallel chunked render failed ({last_err[:160]}). Retrying single-pass render...")
+                    temp_render_path.unlink(missing_ok=True)
 
-        if not ok and runtime.has_nvenc and str(output_cfg.get("runtimePreference") or "auto").lower() != "cpu_only":
-            ok, last_err = await _execute_single_pass_pipeline(
-                job,
-                edit_spec,
-                prepared,
-                temp_render_path,
-                runtime,
-                total_dur_sec,
-                force_cpu=False,
-                allow_cuda_decode=runtime.cuda_hwaccel,
-                label="Hardware NVENC + CUDA",
-            )
-            if not ok and runtime.cuda_hwaccel:
-                job.log(f"[Fallback] CUDA hardware decode encountered stream issue ({last_err[:140]}). Retrying CPU Decode + NVENC...")
-                temp_render_path.unlink(missing_ok=True)
+            if not ok and runtime.has_nvenc and str(output_cfg.get("runtimePreference") or "auto").lower() != "cpu_only":
                 ok, last_err = await _execute_single_pass_pipeline(
                     job,
                     edit_spec,
@@ -467,110 +466,123 @@ async def run_video_edit_job(job: JobState) -> None:
                     runtime,
                     total_dur_sec,
                     force_cpu=False,
-                    allow_cuda_decode=False,
-                    label="CPU Decode + Hardware NVENC",
+                    allow_cuda_decode=runtime.cuda_hwaccel,
+                    label="Hardware NVENC + CUDA",
                 )
-            if not ok:
-                job.log(f"[Fallback] NVENC pipeline failed ({last_err[:140]}). Falling back to universal CPU encoder...")
-                temp_render_path.unlink(missing_ok=True)
+                if not ok and runtime.cuda_hwaccel:
+                    job.log(f"[Fallback] CUDA hardware decode encountered stream issue ({last_err[:140]}). Retrying CPU Decode + NVENC...")
+                    temp_render_path.unlink(missing_ok=True)
+                    ok, last_err = await _execute_single_pass_pipeline(
+                        job,
+                        edit_spec,
+                        prepared,
+                        temp_render_path,
+                        runtime,
+                        total_dur_sec,
+                        force_cpu=False,
+                        allow_cuda_decode=False,
+                        label="CPU Decode + Hardware NVENC",
+                    )
+                if not ok:
+                    job.log(f"[Fallback] NVENC pipeline failed ({last_err[:140]}). Falling back to universal CPU encoder...")
+                    temp_render_path.unlink(missing_ok=True)
 
-        if not ok:
-            ok, last_err = await _execute_single_pass_pipeline(
-                job,
-                edit_spec,
-                prepared,
-                temp_render_path,
-                runtime,
-                total_dur_sec,
-                force_cpu=True,
-                allow_cuda_decode=False,
-                label="Optimized CPU Render",
+            if not ok:
+                ok, last_err = await _execute_single_pass_pipeline(
+                    job,
+                    edit_spec,
+                    prepared,
+                    temp_render_path,
+                    runtime,
+                    total_dur_sec,
+                    force_cpu=True,
+                    allow_cuda_decode=False,
+                    label="Optimized CPU Render",
+                )
+
+            if not ok or not temp_render_path.is_file():
+                raise ProviderFailure("RENDER_FAILED", f"Video render failed: {last_err or 'unknown FFmpeg error'}")
+
+            render_elapsed = max(0.1, time.monotonic() - render_t0)
+            final_size = temp_render_path.stat().st_size
+            job.set_phase_progress(pct=100.0, phase="convert")
+            job.set_upscale_progress({
+                "renderPct": 100.0,
+                "etaSeconds": 0,
+                "stagedExportFilename": out_filename,
+                "stagedExportSize": final_size,
+            })
+            job.converted_files.append({
+                "category": "video",
+                "source_name": "timeline",
+                "output_name": out_filename,
+                "target_format": fmt,
+                "converted_size": final_size,
+                "render_seconds": round(render_elapsed, 2),
+                "runtime_tier": runtime.tier,
+                "validated": True,
+            })
+            job.log(
+                f"[Render] Completed '{out_filename}' ({final_size / (1024**2):.2f} MB) in {render_elapsed:.1f}s ({total_dur_sec / render_elapsed:.2f}x realtime)!"
             )
 
-        if not ok or not temp_render_path.is_file():
-            raise ProviderFailure("RENDER_FAILED", f"Video render failed: {last_err or 'unknown FFmpeg error'}")
-
-        render_elapsed = max(0.1, time.monotonic() - render_t0)
-        final_size = temp_render_path.stat().st_size
-        job.set_phase_progress(pct=100.0, phase="convert")
-        job.set_upscale_progress({"renderPct": 100.0, "etaSeconds": 0})
-        job.converted_files.append({
-            "category": "video",
-            "source_name": "timeline",
-            "output_name": out_filename,
-            "target_format": fmt,
-            "converted_size": final_size,
-            "render_seconds": round(render_elapsed, 2),
-            "runtime_tier": runtime.tier,
-            "validated": True,
-        })
-        job.log(
-            f"[Render] Completed '{out_filename}' ({final_size / (1024**2):.2f} MB) in {render_elapsed:.1f}s ({total_dur_sec / render_elapsed:.2f}x realtime)!"
-        )
-
-        # Stage local-downloadable output copy if requested
-        keep_local_stage = bool(options.get("download_to_pc") or str(target.get("provider") or "").lower() == "local")
-        staged_output_file: Path | None = None
-        if keep_local_stage:
+            # Always keep a staged export copy on Colab so failed uploads can retry or be direct-downloaded
             export_stage_dir = JOBS_DIR / job.job_id / "exports"
             export_stage_dir.mkdir(parents=True, exist_ok=True)
-            staged_output_file = export_stage_dir / out_filename
+            staged_output_file: Path = export_stage_dir / out_filename
             if temp_render_path.resolve() != staged_output_file.resolve():
                 shutil.copy2(temp_render_path, staged_output_file)
-            job.set_upscale_progress({"stagedExportFilename": out_filename, "stagedExportSize": final_size})
 
-        # Fast-regenerate preview sheet, storyboard, and preview clip (no ONNX) when source had AI metadata
-        remapped_ai_meta = options.get("remappedAiMetadata")
-        staged_ai_meta = False
-        if isinstance(remapped_ai_meta, dict) and remapped_ai_meta:
-            try:
-                import base64
-                import json as _json
-                from ..ai_autotag import _fast_extract_preview_and_storyboard_only, encode_vbsheet_bytes
+            # Fast-regenerate preview sheet, storyboard, and preview clip (no ONNX) when source had AI metadata
+            remapped_ai_meta = options.get("remappedAiMetadata")
+            staged_ai_meta = False
+            if isinstance(remapped_ai_meta, dict) and remapped_ai_meta:
+                try:
+                    import base64
+                    import json as _json
+                    from ..ai_autotag import _fast_extract_preview_and_storyboard_only, encode_vbsheet_bytes
 
-                out_probe = _probe_media_json(temp_render_path) or {}
-                v_st = next(
-                    (s for s in (out_probe.get("streams") or []) if s.get("codec_type") == "video"),
-                    {},
-                )
-                out_dur_ms = int(round(float((out_probe.get("format") or {}).get("duration") or total_dur_sec) * 1000.0))
-                out_w = int(v_st.get("width") or (remapped_ai_meta.get("videoMeta") or {}).get("width") or 640)
-                out_h = int(v_st.get("height") or (remapped_ai_meta.get("videoMeta") or {}).get("height") or 360)
-                fast_out = await asyncio.to_thread(
-                    _fast_extract_preview_and_storyboard_only,
-                    str(temp_render_path),
-                    meta={"width": out_w, "height": out_h},
-                    duration_ms=max(1000, out_dur_ms),
-                    include_preview=True,
-                    include_storyboard=True,
-                    include_preview_clip=True,
-                    existing_segments=remapped_ai_meta.get("segments") if isinstance(remapped_ai_meta.get("segments"), list) else None,
-                )
-                export_stage_dir = JOBS_DIR / job.job_id / "exports"
-                export_stage_dir.mkdir(parents=True, exist_ok=True)
-                sheet_b64 = fast_out.pop("_sheetBytesBase64", "")
-                sb_b64 = fast_out.pop("_storyboardBytesBase64", "")
-                pclip_b64 = fast_out.pop("_previewClipBytesBase64", "")
-                if sheet_b64:
-                    (export_stage_dir / "_vb_edit_sheet.bin").write_bytes(encode_vbsheet_bytes(base64.b64decode(sheet_b64)))
-                if sb_b64:
-                    (export_stage_dir / "_vb_edit_storyboard.bin").write_bytes(encode_vbsheet_bytes(base64.b64decode(sb_b64)))
-                if pclip_b64:
-                    (export_stage_dir / "_vb_edit_preview_clip.mp4").write_bytes(base64.b64decode(pclip_b64))
-                (export_stage_dir / "_vb_edit_ai_meta.json").write_text(
-                    _json.dumps({
-                        "durationMs": fast_out.get("durationMs") or out_dur_ms,
-                        "videoMeta": fast_out.get("videoMeta") or {},
-                        "keyFrames": fast_out.get("keyFrames"),
-                        "storyboard": fast_out.get("storyboard"),
-                        "previewClip": fast_out.get("previewClip"),
-                    }, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-                staged_ai_meta = True
-                job.log("[AI Metadata] Preserved AI rating & fast-regenerated preview/storyboard/clip.")
-            except Exception as ai_exc:
-                job.log(f"[AI Metadata] Fast post-edit metadata extraction skipped: {ai_exc}")
+                    out_probe = _probe_media_json(temp_render_path) or {}
+                    v_st = next(
+                        (s for s in (out_probe.get("streams") or []) if s.get("codec_type") == "video"),
+                        {},
+                    )
+                    out_dur_ms = int(round(float((out_probe.get("format") or {}).get("duration") or total_dur_sec) * 1000.0))
+                    out_w = int(v_st.get("width") or (remapped_ai_meta.get("videoMeta") or {}).get("width") or 640)
+                    out_h = int(v_st.get("height") or (remapped_ai_meta.get("videoMeta") or {}).get("height") or 360)
+                    fast_out = await asyncio.to_thread(
+                        _fast_extract_preview_and_storyboard_only,
+                        str(temp_render_path),
+                        meta={"width": out_w, "height": out_h},
+                        duration_ms=max(1000, out_dur_ms),
+                        include_preview=True,
+                        include_storyboard=True,
+                        include_preview_clip=True,
+                        existing_segments=remapped_ai_meta.get("segments") if isinstance(remapped_ai_meta.get("segments"), list) else None,
+                    )
+                    sheet_b64 = fast_out.pop("_sheetBytesBase64", "")
+                    sb_b64 = fast_out.pop("_storyboardBytesBase64", "")
+                    pclip_b64 = fast_out.pop("_previewClipBytesBase64", "")
+                    if sheet_b64:
+                        (export_stage_dir / "_vb_edit_sheet.bin").write_bytes(encode_vbsheet_bytes(base64.b64decode(sheet_b64)))
+                    if sb_b64:
+                        (export_stage_dir / "_vb_edit_storyboard.bin").write_bytes(encode_vbsheet_bytes(base64.b64decode(sb_b64)))
+                    if pclip_b64:
+                        (export_stage_dir / "_vb_edit_preview_clip.mp4").write_bytes(base64.b64decode(pclip_b64))
+                    (export_stage_dir / "_vb_edit_ai_meta.json").write_text(
+                        _json.dumps({
+                            "durationMs": fast_out.get("durationMs") or out_dur_ms,
+                            "videoMeta": fast_out.get("videoMeta") or {},
+                            "keyFrames": fast_out.get("keyFrames"),
+                            "storyboard": fast_out.get("storyboard"),
+                            "previewClip": fast_out.get("previewClip"),
+                        }, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    staged_ai_meta = True
+                    job.log("[AI Metadata] Preserved AI rating & fast-regenerated preview/storyboard/clip.")
+                except Exception as ai_exc:
+                    job.log(f"[AI Metadata] Fast post-edit metadata extraction skipped: {ai_exc}")
 
         # ── Phase 3: Upload Result to Cloud Target (if configured) ───────────
         target_prov = str(target.get("provider") or "").strip().lower()

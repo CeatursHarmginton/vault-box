@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -350,8 +350,16 @@ async def transfer_preview_file(job_id: str, pack_id: str, filename: str) -> Fil
     return FileResponse(fpath, media_type="video/mp4", filename=fpath.name)
 
 
-@app.get("/transfer/export/{job_id}/{filename}", dependencies=[Depends(require_token)])
-async def transfer_export_file(job_id: str, filename: str) -> FileResponse:
+@app.get("/transfer/export/{job_id}/{filename}")
+async def transfer_export_file(
+    job_id: str,
+    filename: str,
+    request: Request,
+    token: str | None = None,
+) -> FileResponse:
+    supplied = str(token or request.headers.get("authorization", "").removeprefix("Bearer ").strip() or "").strip()
+    if SERVER_TOKEN and supplied != SERVER_TOKEN:
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "Invalid Colab token"})
     from .config import JOBS_DIR
     raw_jid = str(job_id or "").strip()
     raw_file = str(filename or "").strip()
@@ -361,8 +369,14 @@ async def transfer_export_file(job_id: str, filename: str) -> FileResponse:
     root = (JOBS_DIR / raw_jid / "exports").resolve()
     target = (root / raw_file).resolve()
     if not target.is_relative_to(root) or not target.is_file():
-        raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "Export file not found"})
-    return FileResponse(target, filename=target.name)
+        # Fallback to output/ if staged export wasn't created
+        out_root = (JOBS_DIR / raw_jid / "output").resolve()
+        out_target = (out_root / raw_file).resolve()
+        if out_target.is_relative_to(out_root) and out_target.is_file():
+            target = out_target
+        else:
+            raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "Export file not found"})
+    return FileResponse(target, filename=target.name, content_disposition_type="attachment")
 
 
 @app.post("/transfer/confirm/{job_id}", dependencies=[Depends(require_token)])

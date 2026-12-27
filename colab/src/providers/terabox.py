@@ -752,15 +752,17 @@ class TeraBoxProvider(BaseProvider):
 
     async def _upload_part(self, client: httpx.AsyncClient, s: TeraBoxSession, host: str, local_path: Path, remote_path: str, upload_id: str, idx: int, part_size: int, mime: str) -> None:
         data = await asyncio.to_thread(_read_part, local_path, idx, part_size)
+        base_host = urlparse(s.base)
+        origin = f"{base_host.scheme}://{base_host.netloc}" if base_host.netloc else s.base
         resp = await client.post(
             f"{host}/rest/2.0/pcs/superfile2",
             params={**CONST, "method": "upload", "path": remote_path, "uploadid": upload_id, "partseq": str(idx)},
             files={"file": ("blob", data, mime)},
-            headers={"Origin": s.base, "Referer": f"{s.base}/"},
+            headers={"Origin": origin, "Referer": f"{origin}/", "Accept": "*/*"},
         )
         s.cookies.update({k: v for k, v in resp.cookies.items() if v})
         if resp.status_code >= 400:
-            raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload part {idx} failed HTTP {resp.status_code}", {"body": resp.text[:200]})
+            raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload part {idx} failed HTTP {resp.status_code}", {"status": resp.status_code, "body": resp.text[:200]})
         try:
             payload = resp.json()
         except Exception as exc:
@@ -790,7 +792,12 @@ class TeraBoxProvider(BaseProvider):
                     except ProviderFailure as exc:
                         last = exc
                         if attempt < 3:
-                            await asyncio.sleep(0.5 * (attempt + 1))
+                            if exc.details.get("status") in (401, 403) and hasattr(s, "bootstrap_tokens"):
+                                try:
+                                    await s.bootstrap_tokens(force=True)
+                                except Exception:
+                                    pass
+                            await asyncio.sleep((1.0 if exc.details.get("status") == 403 else 0.5) * (attempt + 1))
                 raise last or ProviderFailure("UPLOAD_FAILED", f"TeraBox upload part {idx} failed")
 
         await asyncio.gather(*(run(i, part_size) for i, part_size in enumerate(part_sizes)))
@@ -814,6 +821,15 @@ class TeraBoxProvider(BaseProvider):
         ladder = tuple(dict.fromkeys((thread_count, UPLOAD_CONCURRENCY, 16, 8, 4, 2, 1))) if part_count > 1 else (thread_count,)
 
         hosts_base = await self._upload_hosts(s)
+        fallback_hosts = [
+            "https://c-jp.terabox.com",
+            "https://c-us.terabox.com",
+            "https://dm1-cdata.terabox.com",
+            "https://dm2-cdata.terabox.com",
+        ]
+        for fb_h in fallback_hosts:
+            if fb_h not in hosts_base:
+                hosts_base.append(fb_h)
         for upload_round in range(2):
             pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
             upload_id = pre.get("uploadid") or pre.get("upload_id")
