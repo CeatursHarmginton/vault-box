@@ -88,6 +88,34 @@ def test_empty_profile_creation_and_incremental_append(tmp_path: Path):
     assert m2["kept_sharp_frames"] >= m1["kept_sharp_frames"]
 
 
+def test_angle_balanced_face_bank_and_presampled_frames(tmp_path: Path):
+    # 10 center (high sharp), 2 left, 2 right -> quota=2 per bucket for max_face_bank=6
+    candidates = [
+        *[{"sharpness": 100.0 - i, "bucket": "center", "id": f"c{i}"} for i in range(10)],
+        *[{"sharpness": 40.0 - i, "bucket": "left", "id": f"l{i}"} for i in range(2)],
+        *[{"sharpness": 35.0 - i, "bucket": "right", "id": f"r{i}"} for i in range(2)],
+    ]
+    picked = streamer_profile.select_angle_balanced_faces(candidates, max_face_bank=6)
+    assert len(picked) == 6
+    buckets = [x["bucket"] for x in picked]
+    assert buckets.count("center") == 2
+    assert buckets.count("left") == 2
+    assert buckets.count("right") == 2
+
+    # Pre-sampled remote frames can build a profile with 0 local video files
+    profiles_dir = tmp_path / "profiles"
+    fake_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+    fake_frame[10:50:3, 10:50:3] = (230, 210, 200)
+    manifest = streamer_profile.build_streamer_profile_from_videos(
+        "Streamer Remote",
+        [],
+        profiles_dir=profiles_dir,
+        pre_sampled_items=[("vod_3h.mp4", [fake_frame, fake_frame, fake_frame])],
+    )
+    assert manifest["source_videos"] == ["vod_3h.mp4"]
+    assert manifest["kept_sharp_frames"] == 3
+
+
 def test_streamer_profile_zip_pack_unpack_and_vaultdata_pool_injection(tmp_path: Path):
     profiles_dir = tmp_path / "profiles"
     ref1 = tmp_path / "clip_ref.png"

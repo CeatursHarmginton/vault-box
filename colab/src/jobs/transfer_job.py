@@ -806,6 +806,7 @@ async def run_transfer(job: JobState) -> None:
             from ..utils.streamer_profile import (
                 build_streamer_profile_from_videos,
                 pack_streamer_profile_zip,
+                sample_remote_stream_frames,
                 update_streamer_profile_manifest,
             )
             from .vd_pool_utils import (
@@ -817,6 +818,7 @@ async def run_transfer(job: JobState) -> None:
             profile_name = str(options.get("streamer_profile_name") or options.get("profile_name") or "Streamer Profile").strip()
             profile_id = options.get("streamer_profile_id") or options.get("profile_id")
             ref_exts = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m4v", ".flv", ".png", ".jpg", ".jpeg", ".webp"}
+            video_only_exts = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m4v", ".flv"}
             expanded_refs: list[dict[str, Any]] = []
             anchor_item = pending_items[0] if pending_items else {}
             anchor_is_dir = bool(anchor_item.get("is_folder") or anchor_item.get("isdir") or anchor_item.get("type") == "folder")
@@ -836,32 +838,105 @@ async def run_transfer(job: JobState) -> None:
             ref_candidates = expanded_refs[:max_ref_clips]
             if not ref_candidates:
                 raise ProviderFailure("NO_REFERENCE_VIDEOS", "No video/image files found in the selected reference items.")
+
+            max_samples_per_vid = max(8, min(96, int(options.get("profile_max_samples") or 48)))
+            max_face_bank = max(12, min(96, int(options.get("profile_max_face_bank") or 48)))
             job.set(status="running", step="downloading", total_files=len(ref_candidates), files_to_download=len(ref_candidates))
             dl_dir = dirs["download"] / "profile_refs"
             dl_dir.mkdir(parents=True, exist_ok=True)
             downloaded_paths: list[Path] = []
+            pre_sampled_items: list[tuple[str, list[Any]]] = []
+
+            async def _resolve_stream_url(item_obj: dict[str, Any], creds_obj: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
+                prov_name = str(source.get("provider") or "").strip().lower()
+                try:
+                    if prov_name == "drive" and hasattr(src, "_web_session"):
+                        fid = str(item_obj.get("id") or item_obj.get("path") or "").strip()
+                        if fid.startswith("id:"):
+                            fid = fid[3:]
+                        if not fid:
+                            return None, {}
+                        if src._web_session(creds_obj):
+                            info = await src._web_download_info(creds_obj, fid)
+                            hdrs = dict(src._web_headers(creds_obj, auth=False) or {})
+                            ck_jar = src._cookie_jar(creds_obj) or {}
+                            if ck_jar:
+                                hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in ck_jar.items())
+                            return info.get("url"), hdrs
+                        if not src._use_mount(creds_obj):
+                            url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true"
+                            return url, dict(src._headers(creds_obj) or {})
+                    elif prov_name == "pikpak" and hasattr(src, "_file_info"):
+                        from ..providers.pikpak import PikPakSession
+                        fid = str(item_obj.get("id") or "").strip()
+                        if fid:
+                            ps = PikPakSession(creds_obj)
+                            info = await src._file_info(ps, fid)
+                            urls = src._extract_download_urls(info)
+                            if urls:
+                                return str(urls[0]), {}
+                    elif prov_name == "terabox" and hasattr(src, "_session"):
+                        s = await src._session(creds_obj)
+                        tpath = (await src._resolve_file_paths(creds_obj, item_obj))[0]
+                        meta = await src._dlink(s, tpath)
+                        dlink = meta.get("dlink")
+                        if dlink:
+                            return str(dlink), {
+                                "User-Agent": "Mozilla/5.0",
+                                "Referer": f"{s.base}/",
+                                "Cookie": "; ".join(f"{k}={v}" for k, v in s.cookies.items()),
+                            }
+                    elif prov_name == "links":
+                        raw_url = str(item_obj.get("url") or item_obj.get("id") or "").strip()
+                        if raw_url.startswith(("http://", "https://")):
+                            return raw_url, {}
+                except Exception:
+                    return None, {}
+                return None, {}
+
             for idx, item in enumerate(ref_candidates, start=1):
                 job.check_cancelled()
                 item_name = _item_name(item) or f"ref_{idx}.mp4"
-                local_dest = dl_dir / safe_name(item_name)
                 job.set(current_file=item_name, files_downloaded=idx - 1)
-                job.log(f"[Profile] Downloading reference clip {idx}/{len(ref_candidates)}: {item_name}")
                 item_creds = item.get("credentials") if isinstance(item.get("credentials"), dict) else (source.get("credentials") or {})
-                await src.download_file(item_creds, item, local_dest, progress=job)
-                if local_dest.is_file():
-                    downloaded_paths.append(local_dest)
+
+                used_remote_seek = False
+                if Path(item_name).suffix.lower() in video_only_exts:
+                    stream_url, stream_hdrs = await _resolve_stream_url(item, item_creds)
+                    if stream_url:
+                        job.log(f"[Profile] Fast remote-seek sampling {idx}/{len(ref_candidates)}: {item_name}")
+                        remote_frames = await asyncio.to_thread(
+                            sample_remote_stream_frames,
+                            stream_url,
+                            headers=stream_hdrs,
+                            max_samples=max_samples_per_vid,
+                            log_fn=job.log,
+                        )
+                        if remote_frames:
+                            pre_sampled_items.append((item_name, remote_frames))
+                            used_remote_seek = True
+
+                if not used_remote_seek:
+                    local_dest = dl_dir / safe_name(item_name)
+                    job.log(f"[Profile] Downloading reference clip {idx}/{len(ref_candidates)}: {item_name}")
+                    await src.download_file(item_creds, item, local_dest, progress=job)
+                    if local_dest.is_file():
+                        downloaded_paths.append(local_dest)
                 job.set(files_downloaded=idx)
-            if not downloaded_paths:
-                raise ProviderFailure("NO_REFERENCE_VIDEOS", "No reference clips could be downloaded to build Streamer Profile.")
+
+            if not downloaded_paths and not pre_sampled_items:
+                raise ProviderFailure("NO_REFERENCE_VIDEOS", "No reference clips could be sampled or downloaded to build Streamer Profile.")
             job.set(step="optimizing", current_file=profile_name)
             manifest = await asyncio.to_thread(
                 build_streamer_profile_from_videos,
                 profile_name,
                 downloaded_paths,
                 profile_id=profile_id,
-                max_samples_per_video=int(options.get("profile_max_samples") or 24),
+                max_samples_per_video=max_samples_per_vid,
                 min_sharpness=float(options.get("profile_min_sharpness") or 25.0),
+                max_face_bank=max_face_bank,
                 append=bool(options.get("profile_append", True)),
+                pre_sampled_items=pre_sampled_items,
                 log_fn=job.log,
             )
             shutil.rmtree(dl_dir, ignore_errors=True)

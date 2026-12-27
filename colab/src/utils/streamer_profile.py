@@ -262,6 +262,138 @@ def _sample_video_frames(
     return frames
 
 
+def _format_ffmpeg_headers(headers: dict[str, str] | None) -> str:
+    if not headers:
+        return ""
+    lines = []
+    for k, v in headers.items():
+        clean_k = str(k or "").replace("\r", "").replace("\n", "").strip()
+        clean_v = str(v or "").replace("\r", "").replace("\n", "").strip()
+        if clean_k and clean_v:
+            lines.append(f"{clean_k}: {clean_v}")
+    return ("\r\n".join(lines) + "\r\n") if lines else ""
+
+
+def sample_remote_stream_frames(
+    stream_url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    max_samples: int = 48,
+    timeout_sec: int = 20,
+    log_fn: Callable[[str], None] | None = None,
+) -> list[Any]:
+    """Sample evenly spaced RGB frames from a remote HTTP video via ffmpeg fast range-seek.
+
+    Avoids downloading multi-GB VODs to local disk. Returns [] if the remote source
+    cannot be probed or seeked so callers can fall back to regular download.
+    """
+    import concurrent.futures
+    import io
+    import subprocess
+    import numpy as np
+    from PIL import Image
+
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffprobe or not ffmpeg or not stream_url:
+        return []
+
+    hdr_str = _format_ffmpeg_headers(headers)
+    probe_cmd = [ffprobe, "-v", "error"]
+    if hdr_str:
+        probe_cmd.extend(["-headers", hdr_str])
+    probe_cmd.extend([
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        stream_url,
+    ])
+    try:
+        res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=timeout_sec)
+        dur = float((res.stdout or "0").strip().splitlines()[0]) if res.returncode == 0 else 0.0
+    except Exception:
+        dur = 0.0
+
+    if dur <= 1.0:
+        return []
+
+    n = max(1, int(max_samples))
+    start_t = dur * 0.05
+    end_t = dur * 0.95
+    if n == 1:
+        timestamps = [dur * 0.5]
+    else:
+        step = (end_t - start_t) / (n - 1)
+        timestamps = [start_t + i * step for i in range(n)]
+
+    def _grab_at(ts: float) -> Any | None:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+        if hdr_str:
+            cmd.extend(["-headers", hdr_str])
+        cmd.extend([
+            "-ss", f"{ts:.3f}",
+            "-i", stream_url,
+            "-frames:v", "1",
+            "-f", "image2pipe",
+            "-vcodec", "png",
+            "pipe:1",
+        ])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout_sec)
+            if proc.returncode != 0 or not proc.stdout:
+                return None
+            with Image.open(io.BytesIO(proc.stdout)) as im:
+                return np.asarray(im.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            return None
+
+    frames: list[Any] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for fr in pool.map(_grab_at, timestamps):
+            if fr is not None:
+                frames.append(fr)
+
+    if log_fn and frames:
+        log_fn(f"[Profile] Remote-seek sampled {len(frames)}/{n} frames (duration={dur/60:.1f}m, 0 GB downloaded)")
+    return frames
+
+
+def select_angle_balanced_faces(
+    face_candidates: list[dict[str, Any]],
+    max_face_bank: int = 48,
+) -> list[dict[str, Any]]:
+    """Select sharpest faces balanced evenly across center, left, and right head angles."""
+    if max_face_bank <= 0 or not face_candidates:
+        return []
+
+    buckets: dict[str, list[dict[str, Any]]] = {"center": [], "left": [], "right": []}
+    for fc in face_candidates:
+        b = str(fc.get("bucket") or "center")
+        if b not in buckets:
+            b = "center"
+        buckets[b].append(fc)
+
+    for b_list in buckets.values():
+        b_list.sort(key=lambda item: float(item.get("sharpness") or 0.0), reverse=True)
+
+    quota = max(1, max_face_bank // 3)
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[int] = set()
+
+    for b_key in ("center", "left", "right"):
+        for fc in buckets[b_key][:quota]:
+            if len(selected) >= max_face_bank:
+                break
+            selected.append(fc)
+            selected_ids.add(id(fc))
+
+    if len(selected) < max_face_bank:
+        leftover = [fc for fc in face_candidates if id(fc) not in selected_ids]
+        leftover.sort(key=lambda item: float(item.get("sharpness") or 0.0), reverse=True)
+        selected.extend(leftover[: max_face_bank - len(selected)])
+
+    return selected
+
+
 def _fallback_face_embedding(face_rgb_u8: Any) -> Any:
     """Deterministic lightweight face descriptor when InsightFace is unavailable."""
     import numpy as np
@@ -403,10 +535,11 @@ def build_streamer_profile_from_videos(
     *,
     profile_id: str | None = None,
     profiles_dir: Path | str | None = None,
-    max_samples_per_video: int = 24,
+    max_samples_per_video: int = 48,
     min_sharpness: float = 25.0,
-    max_face_bank: int = 24,
+    max_face_bank: int = 48,
     append: bool = True,
+    pre_sampled_items: list[tuple[str, list[Any]]] | None = None,
     log_fn: Callable[[str], None] | None = None,
     progress_fn: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -447,15 +580,24 @@ def build_streamer_profile_from_videos(
         insight_app = None
 
     valid_paths = [Path(vp) for vp in video_paths if Path(vp).is_file()]
-    if not valid_paths:
-        raise FileNotFoundError("No valid reference video/image files found to build Streamer Profile.")
+    pre_items = [(str(name), list(frs)) for name, frs in (pre_sampled_items or []) if frs]
+    if not valid_paths and not pre_items:
+        raise FileNotFoundError("No valid reference video/image files or sampled frames found to build Streamer Profile.")
 
     sampled_frames: list[tuple[float, Any]] = []
+    source_names: list[str] = []
+    for s_name, raw_frames in pre_items:
+        source_names.append(s_name)
+        for fr in raw_frames:
+            sampled_frames.append((_compute_laplacian_sharpness(fr), fr))
+        log(f"[Profile] Using {len(raw_frames)} pre-sampled frames from {s_name}")
+
     total_vids = len(valid_paths)
     for v_idx, vp in enumerate(valid_paths, start=1):
         if progress_fn:
             progress_fn((v_idx - 1) / max(1, total_vids) * 0.45, f"Sampling {vp.name}")
         raw_frames = _sample_video_frames(vp, max_samples=max_samples_per_video)
+        source_names.append(vp.name)
         for fr in raw_frames:
             sharp = _compute_laplacian_sharpness(fr)
             sampled_frames.append((sharp, fr))
@@ -540,8 +682,7 @@ def build_streamer_profile_from_videos(
     existing_pngs = sorted(face_bank_dir.glob("*.png")) if append else []
     face_offset = len(existing_pngs)
     remaining_slots = max(0, max_face_bank - face_offset) if append else max_face_bank
-    face_candidates.sort(key=lambda item: item["sharpness"], reverse=True)
-    selected_faces = face_candidates[:remaining_slots] if remaining_slots > 0 else []
+    selected_faces = select_angle_balanced_faces(face_candidates, max_face_bank=remaining_slots) if remaining_slots > 0 else []
 
     saved_embeddings: list[Any] = []
     angle_counts: dict[str, int] = dict(existing_manifest.get("face_angles") or {"center": 0, "left": 0, "right": 0}) if append else {"center": 0, "left": 0, "right": 0}
@@ -565,7 +706,7 @@ def build_streamer_profile_from_videos(
 
     now_ts = time.time()
     prev_sources = list(existing_manifest.get("source_videos") or []) if append else []
-    merged_sources = list(dict.fromkeys([*prev_sources, *(vp.name for vp in valid_paths)]))
+    merged_sources = list(dict.fromkeys([*prev_sources, *source_names]))
     total_face_count = len(list(face_bank_dir.glob("*.png")))
     total_sampled = (int(existing_manifest.get("sampled_frames") or 0) if append else 0) + len(sampled_frames)
     total_sharp = (int(existing_manifest.get("kept_sharp_frames") or 0) if append else 0) + len(sharp_kept)
