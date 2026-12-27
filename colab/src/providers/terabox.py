@@ -839,6 +839,7 @@ class TeraBoxProvider(BaseProvider):
             uploaded = False
             round_hosts = hosts_base if upload_round == 0 or len(hosts_base) <= 1 else (hosts_base[1:] + hosts_base[:1])
             for index, host in enumerate(round_hosts):
+                progress.set(step="uploading", current_file=name)
                 if index:
                     # A different host will not accept the previous host's uploadid.
                     pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
@@ -854,6 +855,9 @@ class TeraBoxProvider(BaseProvider):
                         last = exc.message
                         if exc.code in ("INVALID_PROVIDER_CREDENTIALS", "PROVIDER_RATE_LIMITED"):
                             raise
+                        if exc.details.get("status") in (401, 403):
+                            # Host rejected this upload (401/403); switch host immediately instead of retrying all concurrency levels
+                            break
                     except Exception as exc:
                         last = str(exc)
                 if uploaded:
