@@ -72,7 +72,7 @@ def _load_badge_font(size_px: int) -> Any:
 
 
 def generate_speed_badge_png(speed: float, badge_dir: Path, video_height: int = 1080) -> Path | None:
-    """Render a 2x-supersampled cinematic glassmorphic speed badge PNG (e.g. '» 4x')."""
+    """Render a compact, 2x-supersampled cinematic fast-forward pill PNG (e.g. '2x ▶▶')."""
     try:
         from PIL import Image, ImageDraw, ImageFilter
     except ImportError:
@@ -81,7 +81,7 @@ def generate_speed_badge_png(speed: float, badge_dir: Path, video_height: int = 
     label = _format_speed_label(speed)
     safe_key = re.sub(r"[^a-zA-Z0-9_.-]+", "_", label)
     badge_dir.mkdir(parents=True, exist_ok=True)
-    out_path = badge_dir / f"speed_badge_{safe_key}_{int(video_height)}.png"
+    out_path = badge_dir / f"speed_badge_v3_{safe_key}_{int(video_height)}.png"
     if out_path.is_file() and out_path.stat().st_size > 0:
         return out_path
 
@@ -89,41 +89,42 @@ def generate_speed_badge_png(speed: float, badge_dir: Path, video_height: int = 
     ss = 2  # 2x supersampling for crisp anti-aliased edges
     s = scale * ss
 
-    font_size = max(18, int(round(30 * s)))
+    font_size = max(16, int(round(24 * s)))
     font = _load_badge_font(font_size)
 
     tmp_img = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     tmp_draw = ImageDraw.Draw(tmp_img)
     bbox = tmp_draw.textbbox((0, 0), label, font=font)
-    text_w = max(10, bbox[2] - bbox[0])
+    text_w = max(12, bbox[2] - bbox[0])
     text_h = max(14, bbox[3] - bbox[1])
 
-    pad_x = int(round(20 * s))
-    pad_y = int(round(12 * s))
-    bar_w = max(4, int(round(4 * s)))
-    bar_gap = int(round(11 * s))
-    chev_w = int(round(18 * s))
-    chev_gap = int(round(9 * s))
-    shadow_pad = int(round(14 * s))
+    pad_x = int(round(18 * s))
+    pad_y = int(round(9 * s))
+    tri_w = int(round(8.5 * s))
+    tri_h = int(round(12 * s))
+    tri_gap = int(round(2 * s))
+    icon_w = tri_w * 2 + tri_gap
+    icon_gap = int(round(8 * s))
+    shadow_pad = int(round(10 * s))
 
-    pill_w = pad_x + bar_w + bar_gap + chev_w + chev_gap + text_w + pad_x
-    pill_h = max(int(round(50 * s)), text_h + pad_y * 2)
-    radius = int(round(12 * s))
+    pill_w = pad_x + text_w + icon_gap + icon_w + pad_x
+    pill_h = max(int(round(40 * s)), text_h + pad_y * 2)
+    radius = pill_h // 2
 
     canvas_w = pill_w + shadow_pad * 2
     canvas_h = pill_h + shadow_pad * 2
 
-    # Drop shadow layer
+    # Subtle soft drop shadow
     shadow = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     s_draw = ImageDraw.Draw(shadow)
     s_draw.rounded_rectangle(
-        [shadow_pad, shadow_pad + int(round(4 * s)), shadow_pad + pill_w, shadow_pad + pill_h + int(round(4 * s))],
+        [shadow_pad, shadow_pad + int(round(2 * s)), shadow_pad + pill_w, shadow_pad + pill_h + int(round(2 * s))],
         radius=radius,
-        fill=(0, 0, 0, 150),
+        fill=(0, 0, 0, 105),
     )
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(2, int(round(6 * s)))))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(1, int(round(3.5 * s)))))
 
-    # Glassmorphic dark pill
+    # Compact translucent dark capsule
     pill = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     p_draw = ImageDraw.Draw(pill)
     px0, py0 = shadow_pad, shadow_pad
@@ -131,44 +132,29 @@ def generate_speed_badge_png(speed: float, badge_dir: Path, video_height: int = 
     p_draw.rounded_rectangle(
         [px0, py0, px1, py1],
         radius=radius,
-        fill=(12, 17, 28, 218),
-        outline=(255, 255, 255, 52),
-        width=max(1, int(round(1.5 * s))),
+        fill=(8, 10, 15, 162),
+        outline=(255, 255, 255, 38),
+        width=max(1, int(round(1.0 * s))),
     )
 
-    # Glowing vertical accent bar on the left
-    bx0 = px0 + pad_x
-    by0 = py0 + int(round(11 * s))
-    bx1 = bx0 + bar_w
-    by1 = py1 - int(round(11 * s))
-    glow = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-    g_draw = ImageDraw.Draw(glow)
-    g_draw.rounded_rectangle([bx0 - 2, by0 - 2, bx1 + 2, by1 + 2], radius=bar_w, fill=(56, 189, 248, 120))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(2, int(round(4 * s)))))
-    pill = Image.alpha_composite(pill, glow)
-    p_draw = ImageDraw.Draw(pill)
-    p_draw.rounded_rectangle([bx0, by0, bx1, by1], radius=max(2, bar_w // 2), fill=(56, 189, 248, 255))
-
-    # Crisp vector double-chevron (>>)
-    cx0 = bx1 + bar_gap
     cy_mid = (py0 + py1) / 2.0
-    ch_h = int(round(8 * s))
-    ch_w = int(round(6.5 * s))
-    stroke_w = max(2, int(round(2.6 * s)))
-    for offset in (0, int(round(8 * s))):
-        ox = cx0 + offset
-        pts = [
-            (ox, cy_mid - ch_h),
-            (ox + ch_w, cy_mid),
-            (ox, cy_mid + ch_h),
-        ]
-        p_draw.line(pts, fill=(56, 189, 248, 255), width=stroke_w, joint="curve")
 
-    # Crisp speed label text
-    tx = cx0 + chev_w + chev_gap - bbox[0]
+    # Speed text (e.g. "2x")
+    tx = px0 + pad_x - bbox[0]
     ty = cy_mid - (bbox[1] + bbox[3]) / 2.0
-    p_draw.text((tx, ty + max(1, int(round(1.5 * s)))), label, font=font, fill=(0, 0, 0, 140))
-    p_draw.text((tx, ty), label, font=font, fill=(248, 250, 252, 255))
+    p_draw.text((tx, ty), label, font=font, fill=(255, 255, 255, 246))
+
+    # Crisp solid double-triangle fast-forward icon (▶▶)
+    ix0 = px0 + pad_x + text_w + icon_gap
+    half_h = tri_h / 2.0
+    for idx_tri in (0, 1):
+        ox = ix0 + idx_tri * (tri_w + tri_gap)
+        pts = [
+            (ox, cy_mid - half_h),
+            (ox + tri_w, cy_mid),
+            (ox, cy_mid + half_h),
+        ]
+        p_draw.polygon(pts, fill=(255, 255, 255, 235))
 
     merged = Image.alpha_composite(shadow, pill)
     final_img = merged.resize((max(2, canvas_w // ss), max(2, canvas_h // ss)), Image.Resampling.LANCZOS)
@@ -465,7 +451,7 @@ def build_stream_copy_plan(
             want_badge = abs(speed - 1.0) > 0.005 and bool(clip.get("speedBadge", speed > 1.005))
             badge_png = generate_speed_badge_png(speed, badge_dir, video_height=target_h) if want_badge else None
             if badge_png is not None:
-                args.extend(["-i", str(badge_png)])
+                args.extend(["-loop", "1", "-t", f"{tl_dur_sec:.3f}", "-i", str(badge_png)])
 
             v_chain = [
                 f"setpts={(1.0 / speed):.4f}*(PTS-STARTPTS)" if abs(speed - 1.0) > 0.005 else "setpts=PTS-STARTPTS",
@@ -477,10 +463,14 @@ def build_stream_copy_plan(
             ]
             filter_parts: list[str] = []
             if badge_png is not None:
-                mx = max(14, int(round(28 * (target_h / 1080.0))))
-                my = max(14, int(round(24 * (target_h / 1080.0))))
+                mx = max(14, int(round(24 * (target_h / 1080.0))))
+                my = max(14, int(round(22 * (target_h / 1080.0))))
+                b_fade = ["format=rgba", "fade=t=in:st=0:d=0.22:alpha=1"]
+                if tl_dur_sec > 0.55:
+                    b_fade.append(f"fade=t=out:st={max(0.0, tl_dur_sec - 0.22):.3f}:d=0.22:alpha=1")
                 filter_parts.append(f"[0:v]{','.join(v_chain)}[v_pre]")
-                filter_parts.append(f"[v_pre][1:v]overlay=x=W-w-{mx}:y={my}:format=auto[vout]")
+                filter_parts.append(f"[1:v]{','.join(b_fade)}[b_anim]")
+                filter_parts.append(f"[v_pre][b_anim]overlay=x=W-w-{mx}:y={my}:shortest=1:format=auto[vout]")
             else:
                 filter_parts.append(f"[0:v]{','.join(v_chain)}[vout]")
 
@@ -775,12 +765,13 @@ def build_ffmpeg_render_args(
             if want_badge:
                 badge_png = generate_speed_badge_png(speed, badge_dir, video_height=target_h)
                 if badge_png is not None:
-                    args.extend(["-i", str(badge_png)])
+                    tl_dur_sec = max(0.05, float(clip.get("duration") or 0.0) / 1000.0)
+                    args.extend(["-loop", "1", "-t", f"{tl_dur_sec:.3f}", "-i", str(badge_png)])
                     badge_inputs[i] = next_input_idx
                     next_input_idx += 1
 
-        margin_x = max(14, int(round(28 * (target_h / 1080.0))))
-        margin_y = max(14, int(round(24 * (target_h / 1080.0))))
+        margin_x = max(14, int(round(24 * (target_h / 1080.0))))
+        margin_y = max(14, int(round(22 * (target_h / 1080.0))))
 
         filter_parts: list[str] = []
         for i, clip in enumerate(by_time):
@@ -813,9 +804,13 @@ def build_ffmpeg_render_args(
                 v_chain.append(f"fade=t=out:st={max(0.0, tl_dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}")
             if i in badge_inputs:
                 b_idx = badge_inputs[i]
+                b_fade = ["format=rgba", "fade=t=in:st=0:d=0.22:alpha=1"]
+                if tl_dur_sec > 0.55:
+                    b_fade.append(f"fade=t=out:st={max(0.0, tl_dur_sec - 0.22):.3f}:d=0.22:alpha=1")
                 filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v_pre{i}]")
+                filter_parts.append(f"[{b_idx}:v]{','.join(b_fade)}[b_anim{i}]")
                 filter_parts.append(
-                    f"[v_pre{i}][{b_idx}:v]overlay=x=W-w-{margin_x}:y={margin_y}:format=auto[v{i}]"
+                    f"[v_pre{i}][b_anim{i}]overlay=x=W-w-{margin_x}:y={margin_y}:shortest=1:format=auto[v{i}]"
                 )
             else:
                 filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v{i}]")
@@ -987,8 +982,8 @@ def build_ffmpeg_render_args(
             audio_mix_labels.append(f"[{a_lbl}]")
 
         badge_dir = output_path.parent / ".vbx_badge_cache"
-        badge_margin_x = max(14, int(round(28 * (target_h / 1080.0))))
-        badge_margin_y = max(14, int(round(24 * (target_h / 1080.0))))
+        badge_margin_x = max(14, int(round(24 * (target_h / 1080.0))))
+        badge_margin_y = max(14, int(round(22 * (target_h / 1080.0))))
         next_badge_input_idx = audio_offset + len(audios)
         for idx, clip in enumerate(visuals):
             mtype = str(clip.get("mediaType") or "video")
@@ -1001,13 +996,19 @@ def build_ffmpeg_render_args(
             badge_png = generate_speed_badge_png(speed, badge_dir, video_height=target_h)
             if badge_png is None:
                 continue
-            args.extend(["-i", str(badge_png)])
             start_sec = max(0.0, float(clip.get("startTime") or 0.0) / 1000.0)
             dur_sec = max(0.05, float(clip.get("duration") or 0.0) / 1000.0)
             end_sec = start_sec + dur_sec
+            args.extend(["-loop", "1", "-t", f"{dur_sec:.3f}", "-i", str(badge_png)])
+            b_fade = ["format=rgba", "fade=t=in:st=0:d=0.22:alpha=1"]
+            if dur_sec > 0.55:
+                b_fade.append(f"fade=t=out:st={max(0.0, dur_sec - 0.22):.3f}:d=0.22:alpha=1")
+            b_fade.append(f"setpts=PTS+{start_sec:.3f}/TB")
+            b_lbl = f"b_anim_{idx}"
+            filter_parts.append(f"[{next_badge_input_idx}:v]{','.join(b_fade)}[{b_lbl}]")
             next_canvas = f"base_sb_{idx}"
             filter_parts.append(
-                f"[{prev_canvas}][{next_badge_input_idx}:v]overlay=x=W-w-{badge_margin_x}:y={badge_margin_y}:eof_action=pass:enable='between(t,{start_sec:.3f},{end_sec:.3f})'[{next_canvas}]"
+                f"[{prev_canvas}][{b_lbl}]overlay=x=W-w-{badge_margin_x}:y={badge_margin_y}:eof_action=pass:enable='between(t,{start_sec:.3f},{end_sec:.3f})'[{next_canvas}]"
             )
             prev_canvas = next_canvas
             next_badge_input_idx += 1
