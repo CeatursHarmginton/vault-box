@@ -42,6 +42,140 @@ def _increase_bitrate(rate: str, factor: float) -> str:
     return f"{max(1, int(round(val * factor)))}{unit}"
 
 
+def _format_speed_label(speed: float) -> str:
+    spd = float(speed or 1.0)
+    if abs(spd - round(spd)) < 0.01:
+        return f"{int(round(spd))}x"
+    return f"{spd:.2f}".rstrip("0").rstrip(".") + "x"
+
+
+def _load_badge_font(size_px: int) -> Any:
+    from PIL import ImageFont
+
+    candidates = [
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/System/Library/Fonts/SFNSDisplay.ttf",
+    ]
+    for path in candidates:
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size_px)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size_px)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def generate_speed_badge_png(speed: float, badge_dir: Path, video_height: int = 1080) -> Path | None:
+    """Render a 2x-supersampled cinematic glassmorphic speed badge PNG (e.g. '» 4x')."""
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+    except ImportError:
+        return None
+
+    label = _format_speed_label(speed)
+    safe_key = re.sub(r"[^a-zA-Z0-9_.-]+", "_", label)
+    badge_dir.mkdir(parents=True, exist_ok=True)
+    out_path = badge_dir / f"speed_badge_{safe_key}_{int(video_height)}.png"
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+
+    scale = max(0.55, min(2.4, float(video_height or 1080) / 1080.0))
+    ss = 2  # 2x supersampling for crisp anti-aliased edges
+    s = scale * ss
+
+    font_size = max(18, int(round(30 * s)))
+    font = _load_badge_font(font_size)
+
+    tmp_img = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    tmp_draw = ImageDraw.Draw(tmp_img)
+    bbox = tmp_draw.textbbox((0, 0), label, font=font)
+    text_w = max(10, bbox[2] - bbox[0])
+    text_h = max(14, bbox[3] - bbox[1])
+
+    pad_x = int(round(20 * s))
+    pad_y = int(round(12 * s))
+    bar_w = max(4, int(round(4 * s)))
+    bar_gap = int(round(11 * s))
+    chev_w = int(round(18 * s))
+    chev_gap = int(round(9 * s))
+    shadow_pad = int(round(14 * s))
+
+    pill_w = pad_x + bar_w + bar_gap + chev_w + chev_gap + text_w + pad_x
+    pill_h = max(int(round(50 * s)), text_h + pad_y * 2)
+    radius = int(round(12 * s))
+
+    canvas_w = pill_w + shadow_pad * 2
+    canvas_h = pill_h + shadow_pad * 2
+
+    # Drop shadow layer
+    shadow = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    s_draw = ImageDraw.Draw(shadow)
+    s_draw.rounded_rectangle(
+        [shadow_pad, shadow_pad + int(round(4 * s)), shadow_pad + pill_w, shadow_pad + pill_h + int(round(4 * s))],
+        radius=radius,
+        fill=(0, 0, 0, 150),
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(2, int(round(6 * s)))))
+
+    # Glassmorphic dark pill
+    pill = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    p_draw = ImageDraw.Draw(pill)
+    px0, py0 = shadow_pad, shadow_pad
+    px1, py1 = shadow_pad + pill_w, shadow_pad + pill_h
+    p_draw.rounded_rectangle(
+        [px0, py0, px1, py1],
+        radius=radius,
+        fill=(12, 17, 28, 218),
+        outline=(255, 255, 255, 52),
+        width=max(1, int(round(1.5 * s))),
+    )
+
+    # Glowing vertical accent bar on the left
+    bx0 = px0 + pad_x
+    by0 = py0 + int(round(11 * s))
+    bx1 = bx0 + bar_w
+    by1 = py1 - int(round(11 * s))
+    glow = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    g_draw = ImageDraw.Draw(glow)
+    g_draw.rounded_rectangle([bx0 - 2, by0 - 2, bx1 + 2, by1 + 2], radius=bar_w, fill=(56, 189, 248, 120))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(2, int(round(4 * s)))))
+    pill = Image.alpha_composite(pill, glow)
+    p_draw = ImageDraw.Draw(pill)
+    p_draw.rounded_rectangle([bx0, by0, bx1, by1], radius=max(2, bar_w // 2), fill=(56, 189, 248, 255))
+
+    # Crisp vector double-chevron (>>)
+    cx0 = bx1 + bar_gap
+    cy_mid = (py0 + py1) / 2.0
+    ch_h = int(round(8 * s))
+    ch_w = int(round(6.5 * s))
+    stroke_w = max(2, int(round(2.6 * s)))
+    for offset in (0, int(round(8 * s))):
+        ox = cx0 + offset
+        pts = [
+            (ox, cy_mid - ch_h),
+            (ox + ch_w, cy_mid),
+            (ox, cy_mid + ch_h),
+        ]
+        p_draw.line(pts, fill=(56, 189, 248, 255), width=stroke_w, joint="curve")
+
+    # Crisp speed label text
+    tx = cx0 + chev_w + chev_gap - bbox[0]
+    ty = cy_mid - (bbox[1] + bbox[3]) / 2.0
+    p_draw.text((tx, ty + max(1, int(round(1.5 * s)))), label, font=font, fill=(0, 0, 0, 140))
+    p_draw.text((tx, ty), label, font=font, fill=(248, 250, 252, 255))
+
+    merged = Image.alpha_composite(shadow, pill)
+    final_img = merged.resize((max(2, canvas_w // ss), max(2, canvas_h // ss)), Image.Resampling.LANCZOS)
+    final_img.save(out_path, format="PNG")
+    return out_path
+
+
 def _build_atempo_chain(speed: float) -> list[str]:
     filters: list[str] = []
     rem = max(0.1, min(16.0, float(speed or 1.0)))
@@ -184,6 +318,23 @@ def compute_timeline_duration_ms(edit_spec: dict[str, Any]) -> float:
     return max(100.0, explicit, max_v, max_a)
 
 
+def _is_speed_only_or_unmodified(clip: dict[str, Any]) -> bool:
+    """True when clip has either no modifications or only speed/badge/audio-gain changes."""
+    if _has_non_default_transform(clip.get("transform")):
+        return False
+    if _build_crop_filter(clip.get("crop")) is not None:
+        return False
+    if _build_color_filters(clip.get("colorCorrection")):
+        return False
+    if float(clip.get("fadeInMs") or 0.0) > 20.0 or float(clip.get("fadeOutMs") or 0.0) > 20.0:
+        return False
+    return True
+
+
+def _has_any_speed_change(visuals: list[dict[str, Any]]) -> bool:
+    return any(abs(float(c.get("speed") or 1.0) - 1.0) > 0.005 for c in visuals)
+
+
 def select_render_strategy(
     edit_spec: dict[str, Any],
     runtime: RuntimeProfile,
@@ -191,7 +342,7 @@ def select_render_strategy(
 ) -> str:
     """
     Choose optimal execution pipeline:
-      - 'stream_copy': Lossless keyframe trim + concat (50x-200x realtime)
+      - 'stream_copy': Lossless keyframe trim + concat (or hybrid: stream-copy 1x clips + re-encode speed segments)
       - 'parallel_chunked': Multi-GPU (2x T4) or High-Core CPU/TPU VM split-and-stitch
       - 'sequential_concat': Single-track filter trim + concat
       - 'composited_multitrack': Full multi-layer RGBA compositor + audio mixer
@@ -208,11 +359,18 @@ def select_render_strategy(
             return "stream_copy"
 
     is_seq = _is_sequential_single_track(visuals, audios)
-    if render_mode == "auto" and is_seq and all(not _has_visual_modifications(c) for c in visuals):
+    if render_mode == "auto" and is_seq:
         out_scale = float(output_cfg.get("outputScale") or 100.0)
         preset = str(output_cfg.get("preset") or "original").lower()
-        if abs(out_scale - 100.0) < 0.5 and preset in ("original", "auto") and _probes_compatible_for_stream_copy(visuals, target_fmt, media_probes):
-            return "stream_copy"
+        all_unmodified = all(not _has_visual_modifications(c) for c in visuals)
+        hybrid_eligible = (
+            all(_is_speed_only_or_unmodified(c) for c in visuals)
+            and any(not _has_visual_modifications(c) for c in visuals)
+            and _has_any_speed_change(visuals)
+        )
+        if abs(out_scale - 100.0) < 0.5 and preset in ("original", "auto") and (all_unmodified or hybrid_eligible):
+            if _probes_compatible_for_stream_copy(visuals, target_fmt, media_probes):
+                return "stream_copy"
 
     total_dur_ms = compute_timeline_duration_ms(edit_spec)
     allow_parallel = bool(output_cfg.get("allowParallelChunks", True))
@@ -257,8 +415,10 @@ def build_stream_copy_plan(
     work_dir: Path,
     output_path: Path,
     asset_offsets_ms: dict[str, float] | None = None,
+    runtime: RuntimeProfile | None = None,
 ) -> StreamCopyPlan:
     output_cfg = edit_spec.get("output") or {}
+    canvas_cfg = edit_spec.get("canvas") or {}
     fmt = str(output_cfg.get("format") or "mp4").lower()
     visuals = [
         c for c in (edit_spec.get("visualClips") or [])
@@ -269,8 +429,10 @@ def build_stream_copy_plan(
         raise ValueError("Stream Copy requires at least one video clip on the timeline.")
 
     work_dir.mkdir(parents=True, exist_ok=True)
+    badge_dir = work_dir / "badges"
     trim_steps: list[StreamCopyStep] = []
     concat_entries: list[Path] = []
+    sample_rate = int(output_cfg.get("sampleRate") or canvas_cfg.get("sampleRate") or 48000)
 
     for idx, clip in enumerate(visuals):
         src_str = _resolve_clip_local_path(clip, asset_paths)
@@ -279,6 +441,75 @@ def build_stream_copy_plan(
         dur_ms = max(50.0, float(clip.get("duration") or 0.0))
         src_dur_ms = float(clip.get("sourceDuration") or 0.0)
         raw_in_ms = float(clip.get("inPoint") or 0.0)
+        speed = max(0.1, float(clip.get("speed") or 1.0))
+        vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
+        is_muted = bool(clip.get("muted")) or vol <= 0.001
+        needs_speed_reencode = abs(speed - 1.0) > 0.005 or is_muted or abs(vol - 1.0) > 0.01
+
+        if needs_speed_reencode:
+            # Hybrid segment re-encode: only this clip is re-encoded with setpts + pitch-preserving atempo (+ badge)
+            seg_path = work_dir / f"seg_speed_{idx:04d}.{fmt}"
+            src_trim_dur = (dur_ms * speed) / 1000.0
+            tl_dur_sec = dur_ms / 1000.0
+            target_w = _even_dim(clip.get("sourceWidth") or output_cfg.get("width") or canvas_cfg.get("width") or 1920, 1920)
+            target_h = _even_dim(clip.get("sourceHeight") or output_cfg.get("height") or canvas_cfg.get("height") or 1080, 1080)
+            clip_fps = int(round(float(clip.get("sourceFps") or output_cfg.get("fps") or canvas_cfg.get("fps") or 30)))
+            clip_fps = max(1, clip_fps)
+
+            args: list[str] = [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{eff_in_ms / 1000.0:.3f}",
+                "-t", f"{src_trim_dur:.3f}",
+                "-i", str(src_path),
+            ]
+            want_badge = abs(speed - 1.0) > 0.005 and bool(clip.get("speedBadge", speed > 1.005))
+            badge_png = generate_speed_badge_png(speed, badge_dir, video_height=target_h) if want_badge else None
+            if badge_png is not None:
+                args.extend(["-i", str(badge_png)])
+
+            v_chain = [
+                f"setpts={(1.0 / speed):.4f}*(PTS-STARTPTS)" if abs(speed - 1.0) > 0.005 else "setpts=PTS-STARTPTS",
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease",
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black",
+                "setsar=1",
+                f"fps={clip_fps}",
+                "format=yuv420p",
+            ]
+            filter_parts: list[str] = []
+            if badge_png is not None:
+                mx = max(14, int(round(28 * (target_h / 1080.0))))
+                my = max(14, int(round(24 * (target_h / 1080.0))))
+                filter_parts.append(f"[0:v]{','.join(v_chain)}[v_pre]")
+                filter_parts.append(f"[v_pre][1:v]overlay=x=W-w-{mx}:y={my}:format=auto[vout]")
+            else:
+                filter_parts.append(f"[0:v]{','.join(v_chain)}[vout]")
+
+            has_audio = bool(clip.get("hasAudio", True))
+            if has_audio and not is_muted:
+                a_chain = [
+                    "asetpts=PTS-STARTPTS",
+                    *_build_atempo_chain(speed),
+                ]
+                if abs(vol - 1.0) > 0.01:
+                    a_chain.append(f"volume={vol:.3f}")
+                a_chain.append(f"aformat=sample_fmts=fltp:sample_rates={sample_rate}:channel_layouts=stereo")
+                filter_parts.append(f"[0:a]{','.join(a_chain)}[aout]")
+            else:
+                filter_parts.append(
+                    f"anullsrc=channel_layout=stereo:sample_rate={sample_rate},atrim=duration={tl_dur_sec:.3f},asetpts=PTS-STARTPTS[aout]"
+                )
+
+            args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-map", "[aout]"])
+            if runtime is not None:
+                args.extend(_build_video_encoder_args(output_cfg, target_w, target_h, runtime))
+            else:
+                args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+            args.extend(["-r", str(clip_fps), "-pix_fmt", "yuv420p"])
+            args.extend(_build_audio_encoder_args(output_cfg, sample_rate))
+            args.extend(["-avoid_negative_ts", "make_zero", str(seg_path)])
+            trim_steps.append(StreamCopyStep(description=f"Speed segment #{idx + 1} ({speed}x)", args=args, temp_file=seg_path))
+            concat_entries.append(seg_path)
+            continue
 
         has_start_trim = eff_in_ms > 50.0
         has_end_trim = src_dur_ms > 0 and abs(dur_ms - (src_dur_ms - raw_in_ms)) > 120.0
@@ -309,7 +540,7 @@ def build_stream_copy_plan(
         if fmt == "webm":
             args.extend(["-c:a", "libopus", "-b:a", "160k"])
         else:
-            args.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+            args.extend(["-c:a", "aac", "-b:a", "192k", "-ar", str(sample_rate), "-ac", "2"])
         args.extend(["-avoid_negative_ts", "make_zero", str(seg_path)])
         trim_steps.append(StreamCopyStep(description=f"Trim clip #{idx + 1}", args=args, temp_file=seg_path))
         concat_entries.append(seg_path)
@@ -526,13 +757,30 @@ def build_ffmpeg_render_args(
 
     if _is_sequential_single_track(visuals, audios):
         by_time = sorted(visuals, key=lambda c: float(c.get("startTime") or 0.0))
-        for clip in by_time:
+        badge_dir = output_path.parent / ".vbx_badge_cache"
+        badge_inputs: dict[int, int] = {}
+        next_input_idx = len(by_time)
+
+        for i, clip in enumerate(by_time):
             in_path = _resolve_clip_local_path(clip, asset_paths)
             if use_hw_decode:
                 if gpu_index is not None:
                     args.extend(["-hwaccel_device", str(gpu_index)])
                 args.extend(["-hwaccel", "cuda"])
             args.extend(["-i", in_path])
+
+        for i, clip in enumerate(by_time):
+            speed = max(0.1, float(clip.get("speed") or 1.0))
+            want_badge = abs(speed - 1.0) > 0.005 and bool(clip.get("speedBadge", speed > 1.005))
+            if want_badge:
+                badge_png = generate_speed_badge_png(speed, badge_dir, video_height=target_h)
+                if badge_png is not None:
+                    args.extend(["-i", str(badge_png)])
+                    badge_inputs[i] = next_input_idx
+                    next_input_idx += 1
+
+        margin_x = max(14, int(round(28 * (target_h / 1080.0))))
+        margin_y = max(14, int(round(24 * (target_h / 1080.0))))
 
         filter_parts: list[str] = []
         for i, clip in enumerate(by_time):
@@ -563,7 +811,14 @@ def build_ffmpeg_render_args(
                 v_chain.append(f"fade=t=in:st=0:d={fade_in_sec:.3f}")
             if fade_out_sec > 0.02 and tl_dur_sec > fade_out_sec:
                 v_chain.append(f"fade=t=out:st={max(0.0, tl_dur_sec - fade_out_sec):.3f}:d={fade_out_sec:.3f}")
-            filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v{i}]")
+            if i in badge_inputs:
+                b_idx = badge_inputs[i]
+                filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v_pre{i}]")
+                filter_parts.append(
+                    f"[v_pre{i}][{b_idx}:v]overlay=x=W-w-{margin_x}:y={margin_y}:format=auto[v{i}]"
+                )
+            else:
+                filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v{i}]")
 
             has_audio = bool(clip.get("hasAudio", True))
             vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
@@ -730,6 +985,32 @@ def build_ffmpeg_render_args(
             a_lbl = f"ta{idx}"
             filter_parts.append(f"[{in_idx}:a]{','.join(a_chain)}[{a_lbl}]")
             audio_mix_labels.append(f"[{a_lbl}]")
+
+        badge_dir = output_path.parent / ".vbx_badge_cache"
+        badge_margin_x = max(14, int(round(28 * (target_h / 1080.0))))
+        badge_margin_y = max(14, int(round(24 * (target_h / 1080.0))))
+        next_badge_input_idx = audio_offset + len(audios)
+        for idx, clip in enumerate(visuals):
+            mtype = str(clip.get("mediaType") or "video")
+            if mtype != "video":
+                continue
+            speed = max(0.1, float(clip.get("speed") or 1.0))
+            want_badge = abs(speed - 1.0) > 0.005 and bool(clip.get("speedBadge", speed > 1.005))
+            if not want_badge:
+                continue
+            badge_png = generate_speed_badge_png(speed, badge_dir, video_height=target_h)
+            if badge_png is None:
+                continue
+            args.extend(["-i", str(badge_png)])
+            start_sec = max(0.0, float(clip.get("startTime") or 0.0) / 1000.0)
+            dur_sec = max(0.05, float(clip.get("duration") or 0.0) / 1000.0)
+            end_sec = start_sec + dur_sec
+            next_canvas = f"base_sb_{idx}"
+            filter_parts.append(
+                f"[{prev_canvas}][{next_badge_input_idx}:v]overlay=x=W-w-{badge_margin_x}:y={badge_margin_y}:eof_action=pass:enable='between(t,{start_sec:.3f},{end_sec:.3f})'[{next_canvas}]"
+            )
+            prev_canvas = next_canvas
+            next_badge_input_idx += 1
 
         filter_parts.append(f"[{prev_canvas}]format=yuv420p[outv]")
         filter_parts.append(
