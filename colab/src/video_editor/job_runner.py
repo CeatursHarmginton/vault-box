@@ -183,6 +183,7 @@ async def _execute_stream_copy_pipeline(
     work_dir: Path,
     out_path: Path,
     total_dur_sec: float,
+    runtime: RuntimeProfile | None = None,
 ) -> tuple[bool, str]:
     plan = build_stream_copy_plan(
         edit_spec,
@@ -190,6 +191,7 @@ async def _execute_stream_copy_pipeline(
         work_dir / "copy_segments",
         out_path,
         asset_offsets_ms=prepared.asset_offsets_ms,
+        runtime=runtime,
     )
     total_steps = len(plan.trim_steps) + 1
     for i, step in enumerate(plan.trim_steps):
@@ -443,7 +445,7 @@ async def run_video_edit_job(job: JobState) -> None:
 
             if strategy == "stream_copy":
                 ok, last_err = await _execute_stream_copy_pipeline(
-                    job, edit_spec, prepared, dirs["work"], temp_render_path, total_dur_sec
+                    job, edit_spec, prepared, dirs["work"], temp_render_path, total_dur_sec, runtime=runtime
                 )
                 if not ok:
                     job.log(f"[Fallback] Lossless Stream Copy could not be used ({last_err[:160]}). Switching to full hardware/CPU render...")

@@ -162,6 +162,29 @@ def generate_speed_badge_png(speed: float, badge_dir: Path, video_height: int = 
     return out_path
 
 
+def _probe_source_video_bitrate_kbps(src_path: Path) -> int | None:
+    """Probe source video bitrate in kbps via ffprobe so re-encoded segments never bloat file size."""
+    import subprocess
+    if not src_path.is_file():
+        return None
+    for entry in ("stream=bit_rate", "format=bit_rate"):
+        try:
+            cmd = [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", entry,
+                "-of", "default=nw=1:nk=1",
+                str(src_path),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+            val = (res.stdout or "").strip().splitlines()[0].strip() if res.stdout else ""
+            if val.isdigit() and int(val) > 0:
+                return max(150, int(round(int(val) / 1000.0)))
+        except Exception:
+            pass
+    return None
+
+
 def _build_atempo_chain(speed: float) -> list[str]:
     filters: list[str] = []
     rem = max(0.1, min(16.0, float(speed or 1.0)))
@@ -490,12 +513,25 @@ def build_stream_copy_plan(
                 )
 
             args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-map", "[aout]"])
+            src_kbps = int(round(float(clip.get("sourceBitrate") or 0) / 1000.0)) if clip.get("sourceBitrate") else None
+            if not src_kbps or src_kbps <= 0:
+                src_kbps = _probe_source_video_bitrate_kbps(src_path)
+            seg_output_cfg = dict(output_cfg)
+            if src_kbps and src_kbps > 0:
+                # Cap re-encoded segment bitrate near source bitrate so speeding up never bloats file size
+                cap_kbps = max(250, int(round(src_kbps * 1.15)))
+                seg_output_cfg["videoBitrate"] = f"{cap_kbps}k"
+                seg_output_cfg["quality"] = max(23, int(seg_output_cfg.get("quality") or 23))
             if runtime is not None:
-                args.extend(_build_video_encoder_args(output_cfg, target_w, target_h, runtime))
+                args.extend(_build_video_encoder_args(seg_output_cfg, target_w, target_h, runtime, max_bitrate_kbps=src_kbps))
             else:
-                args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+                enc_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(seg_output_cfg.get("quality") or 23)]
+                if src_kbps and src_kbps > 0:
+                    cap_kbps = max(250, int(round(src_kbps * 1.15)))
+                    enc_args.extend(["-maxrate", f"{cap_kbps}k", "-bufsize", f"{cap_kbps * 2}k"])
+                args.extend(enc_args)
             args.extend(["-r", str(clip_fps), "-pix_fmt", "yuv420p"])
-            args.extend(_build_audio_encoder_args(output_cfg, sample_rate))
+            args.extend(_build_audio_encoder_args(seg_output_cfg, sample_rate))
             args.extend(["-avoid_negative_ts", "make_zero", str(seg_path)])
             trim_steps.append(StreamCopyStep(description=f"Speed segment #{idx + 1} ({speed}x)", args=args, temp_file=seg_path))
             concat_entries.append(seg_path)
@@ -576,6 +612,7 @@ def _build_video_encoder_args(
     *,
     force_cpu: bool = False,
     gpu_index: int | None = None,
+    max_bitrate_kbps: int | None = None,
 ) -> list[str]:
     fmt = str(output_cfg.get("format") or "mp4").lower()
     quality = max(12, min(40, int(output_cfg.get("quality") or 21)))
@@ -665,13 +702,17 @@ def _build_video_encoder_args(
         return args
 
     if runtime.cpu_cores <= 2:
-        cpu_preset = "superfast" if (target_w * target_h >= 1920 * 1080) else "veryfast"
+        cpu_preset = "veryfast"
     elif runtime.cpu_cores <= 4:
         cpu_preset = "veryfast"
     else:
         cpu_preset = "fast"
 
-    return ["-c:v", "libx264", "-preset", cpu_preset, "-crf", str(quality), "-threads", "0"]
+    cpu_args = ["-c:v", "libx264", "-preset", cpu_preset, "-crf", str(quality), "-threads", "0"]
+    if max_bitrate_kbps and max_bitrate_kbps > 0:
+        cap_kbps = max(250, int(round(max_bitrate_kbps * 1.15)))
+        cpu_args.extend(["-maxrate", f"{cap_kbps}k", "-bufsize", f"{cap_kbps * 2}k"])
+    return cpu_args
 
 
 def _build_audio_encoder_args(output_cfg: dict[str, Any], sample_rate: int) -> list[str]:
@@ -1027,14 +1068,39 @@ def build_ffmpeg_render_args(
 
         args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]", "-map", "[outa]"])
 
+    effective_out_cfg = dict(output_cfg)
+    max_src_kbps: int | None = None
+    if str(output_cfg.get("preset") or "original").lower() in ("original", "auto"):
+        src_kbps_list: list[int] = []
+        for vc in visuals:
+            if str(vc.get("mediaType") or "video") != "video":
+                continue
+            sb = vc.get("sourceBitrate")
+            if sb and float(sb) > 0:
+                src_kbps_list.append(max(150, int(round(float(sb) / 1000.0))))
+            else:
+                try:
+                    p = Path(_resolve_clip_local_path(vc, asset_paths))
+                    pk = _probe_source_video_bitrate_kbps(p)
+                    if pk:
+                        src_kbps_list.append(pk)
+                except Exception:
+                    pass
+        if src_kbps_list:
+            max_src_kbps = max(src_kbps_list)
+            cap_kbps = max(250, int(round(max_src_kbps * 1.15)))
+            effective_out_cfg["videoBitrate"] = f"{cap_kbps}k"
+            effective_out_cfg["quality"] = max(23, int(effective_out_cfg.get("quality") or 23))
+
     args.extend(
         _build_video_encoder_args(
-            output_cfg,
+            effective_out_cfg,
             target_w,
             target_h,
             runtime,
             force_cpu=force_cpu,
             gpu_index=gpu_index,
+            max_bitrate_kbps=max_src_kbps,
         )
     )
     args.extend(["-r", str(fps), "-pix_fmt", "yuv420p"])
