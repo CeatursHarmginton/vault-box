@@ -1039,7 +1039,7 @@ async def colab_ai_setup(payload: ColabAISetupRequest) -> dict[str, Any]:
             if not shutil.which("ollama") and os.name != "nt":
                 if not shutil.which("zstd"):
                     prep_proc = await asyncio.create_subprocess_shell(
-                        "apt-get update -qq && apt-get install -y -qq zstd pciutils",
+                        'SUDO=$([ "$(id -u)" -eq 0 ] || echo sudo); $SUDO apt-get update -qq && $SUDO apt-get install -y -qq zstd pciutils',
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
@@ -1052,7 +1052,7 @@ async def colab_ai_setup(payload: ColabAISetupRequest) -> dict[str, Any]:
                 await install_proc.communicate()
                 if not shutil.which("ollama"):
                     fb_proc = await asyncio.create_subprocess_shell(
-                        "curl -fsSL https://ollama.com/download/ollama-linux-amd64.tar.zst | zstd -d | tar -xf - -C /usr/local",
+                        'SUDO=$([ "$(id -u)" -eq 0 ] || echo sudo); curl -fsSL https://ollama.com/download/ollama-linux-amd64.tar.zst | zstd -d | $SUDO tar -xf - -C /usr/local',
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )

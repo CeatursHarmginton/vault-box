@@ -177,7 +177,8 @@ class LinksProvider(BaseProvider):
             
         if not shutil.which("aria2c"):
             try:
-                subprocess.check_call(['apt-get', 'install', '-y', '-qq', 'aria2'])
+                _sudo = [] if (not hasattr(os, "geteuid") or os.geteuid() == 0) else ["sudo"]
+                subprocess.check_call([*_sudo, 'apt-get', 'install', '-y', '-qq', 'aria2'])
             except Exception:
                 pass
 
@@ -273,9 +274,10 @@ class LinksProvider(BaseProvider):
                     progress.log("[Proxy] Starting Tor SOCKS5 proxy for IP bypass (TCP-based)...")
 
                 def _setup() -> None:
+                    _sudo = [] if (not hasattr(os, "geteuid") or os.geteuid() == 0) else ["sudo"]
                     if not shutil.which("tor"):
-                        subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        subprocess.run(["apt-get", "install", "-y", "-qq", "tor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        subprocess.run([*_sudo, "apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        subprocess.run([*_sudo, "apt-get", "install", "-y", "-qq", "tor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     torrc = Path("/etc/tor/torrc")
                     high_speed_marker = "# vaultbox-high-speed-tor"
                     if torrc.exists():
@@ -308,12 +310,15 @@ class LinksProvider(BaseProvider):
                                 )
                                 needs_restart = True
                             if needs_restart:
-                                torrc.write_text(txt, encoding="utf-8")
-                                subprocess.run(["pkill", "-9", "tor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                if _sudo:
+                                    subprocess.run([*_sudo, "tee", str(torrc)], input=txt.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                                else:
+                                    torrc.write_text(txt, encoding="utf-8")
+                                subprocess.run([*_sudo, "pkill", "-9", "tor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         except Exception:
                             pass
                     if not _is_port_open(9050):
-                        subprocess.run(["service", "tor", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        subprocess.run([*_sudo, "service", "tor", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         time.sleep(1.5)
                     if not _is_port_open(9050):
                         subprocess.run(
