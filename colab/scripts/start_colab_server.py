@@ -137,9 +137,20 @@ if __name__ == "__main__":
     else:
         print(f"Connection Token: {SERVER_TOKEN}", flush=True)
 
-    print(f"[*] Starting server on {HOST}:{PORT}...", flush=True)
+    print(f"[*] Starting server on {HOST}:{PORT} (Python {sys.version.split()[0]})...", flush=True)
     try:
         uvicorn.run("src.server:app", host=HOST, port=PORT, reload=False)
+    except BaseException as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        if isinstance(exc, SystemExit) and exc.code in (0, None):
+            raise
+        import traceback
+        print(f"[!] Server fatal error: {exc!r}", flush=True)
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        raise
     finally:
         if is_local:
             _disconnect_vaultbox_worker()

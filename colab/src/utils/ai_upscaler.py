@@ -288,34 +288,18 @@ def detect_tpu_hardware() -> dict[str, Any]:
         acc_type
         or os.environ.get("COLAB_TPU_ADDR")
         or os.environ.get("TPU_NAME")
-        or os.environ.get("TPU_WORKER_ID")
+        or os.environ.get("KAGGLE_TPU_NAME")
     )
-    has_pci = False
     has_dev = False
     if os.name != "nt":
         try:
-            pci_root = Path("/sys/bus/pci/devices")
-            if pci_root.is_dir():
-                has_pci = any(
-                    p.is_file() and p.read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x1ae0"
-                    for p in pci_root.glob("*/vendor")
-                )
-        except Exception:
-            has_pci = False
-        try:
             dev_root = Path("/dev")
-            vfio_root = Path("/dev/vfio")
-            has_accel = dev_root.is_dir() and any(dev_root.glob("accel*"))
-            has_vfio_grp = (
-                has_pci
-                and vfio_root.is_dir()
-                and any(p.name.isdigit() for p in vfio_root.glob("*"))
-            )
-            has_dev = bool(has_accel or has_vfio_grp)
+            has_dev = bool(dev_root.is_dir() and any(dev_root.glob("accel*")))
         except Exception:
             has_dev = False
+    has_libtpu = importlib.util.find_spec("libtpu") is not None
 
-    has_tpu = bool(has_env or has_pci or has_dev)
+    has_tpu = bool(has_env or has_dev or has_libtpu)
     if not has_tpu:
         return {"hasTpu": False, "tpuName": "", "tpuHbmGb": 0.0, "acceleratorType": ""}
 

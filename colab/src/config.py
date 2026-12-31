@@ -75,6 +75,12 @@ else:
 
 BASE_DIR = Path(os.environ.get("VAULTBOX_COLAB_TMP", default_base_dir))
 JOBS_DIR = BASE_DIR / "jobs"
+try:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    BASE_DIR = Path("/tmp/vaultbox_tmp")
+    JOBS_DIR = BASE_DIR / "jobs"
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
 SERVER_TOKEN = "" if NO_AUTH else (os.environ.get("COLAB_SERVER_TOKEN") or secrets.token_urlsafe(32))
 PUBLIC_URL = os.environ.get("COLAB_PUBLIC_URL", "")
 HOST = os.environ.get("COLAB_HOST", "127.0.0.1" if (NO_AUTH or os.environ.get("COLAB_LOCAL") == "1") else "0.0.0.0")
@@ -109,5 +115,3 @@ AUTO_STOP_ENABLED = (
     or (os.environ.get("COLAB_AUTO_STOP", "").lower() in {"1", "true", "yes"})
 )
 AUTO_STOP_IDLE_MINUTES = KAGGLE_AUTO_STOP_MINUTES if IS_KAGGLE else int(os.environ.get("AUTO_STOP_IDLE_MINUTES", "5" if IS_GITHUB_ACTIONS else "10"))
-
-JOBS_DIR.mkdir(parents=True, exist_ok=True)

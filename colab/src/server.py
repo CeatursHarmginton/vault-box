@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 import time
@@ -31,7 +32,36 @@ from .ai_spatial_sharp import router as ai_spatial_router, get_spatial_3d_status
 from .ai_change_view import router as ai_change_view_router, get_change_view_status, is_change_view_installed
 from .ai_autotag import router as ai_autotag_router, get_autotag_status, is_autotag_installed
 
-app = FastAPI(title="VaultBox Colab Transfer Worker", version="2.0.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global relay_task, heartbeat_task, autostop_task
+    for existing_task in (relay_task, heartbeat_task, autostop_task):
+        if existing_task and not existing_task.done():
+            existing_task.cancel()
+    try:
+        relay_task = start_colab_relay(manager)
+        heartbeat_task = asyncio.create_task(_keep_alive_heartbeat())
+        if AUTO_STOP_ENABLED:
+            autostop_task = asyncio.create_task(_autostop_watchdog())
+        else:
+            print(f"[*] [{ENV_NAME}] Auto-stop watchdog is DISABLED (Server will run continuously).", flush=True)
+    except Exception as exc:
+        import traceback
+        print(f"[!] Server startup error: {exc!r}", flush=True)
+        traceback.print_exc()
+        raise
+    try:
+        yield
+    finally:
+        for task in (relay_task, heartbeat_task, autostop_task):
+            if task and not task.done():
+                task.cancel()
+        relay_task = None
+        heartbeat_task = None
+        autostop_task = None
+
+
+app = FastAPI(title="VaultBox Colab Transfer Worker", version="2.0.0", lifespan=_lifespan)
 app.include_router(ai_subtitles_router)
 app.include_router(ai_spatial_router)
 app.include_router(ai_change_view_router)
@@ -102,29 +132,7 @@ async def _autostop_watchdog() -> None:
         except Exception as exc:
             print(f"[!] Auto-stop watchdog error: {exc}", flush=True)
 
-@app.on_event("startup")
-async def startup() -> None:
-    global relay_task, heartbeat_task, autostop_task
-    for existing_task in (relay_task, heartbeat_task, autostop_task):
-        if existing_task and not existing_task.done():
-            existing_task.cancel()
-    relay_task = start_colab_relay(manager)
-    heartbeat_task = asyncio.create_task(_keep_alive_heartbeat())
-    if AUTO_STOP_ENABLED:
-        autostop_task = asyncio.create_task(_autostop_watchdog())
-    else:
-        print(f"[*] [{ENV_NAME}] Auto-stop watchdog is DISABLED (Server will run continuously).", flush=True)
-
-
-@app.on_event("shutdown")
-async def shutdown() -> None:
-    global relay_task, heartbeat_task, autostop_task
-    for task in (relay_task, heartbeat_task, autostop_task):
-        if task and not task.done():
-            task.cancel()
-    relay_task = None
-    heartbeat_task = None
-    autostop_task = None
+# Lifespan hooks registered on FastAPI(..., lifespan=_lifespan) above.
 
 def _drive_mounted() -> bool:
     return DRIVE_MOUNT_PATH.exists() and DRIVE_MOUNT_PATH.is_dir()

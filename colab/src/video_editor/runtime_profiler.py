@@ -194,6 +194,8 @@ def _detect_gpus() -> list[GpuDeviceInfo]:
 
 
 def _detect_tpu() -> tuple[bool, str]:
+    import importlib.util
+
     try:
         from ..utils.ai_upscaler import detect_tpu_hardware
         info = detect_tpu_hardware()
@@ -201,11 +203,13 @@ def _detect_tpu() -> tuple[bool, str]:
             return True, str(info.get("tpuName") or "Google Cloud TPU")
     except Exception:
         pass
-    for env_key in ("COLAB_TPU_ADDR", "TPU_NAME", "KAGGLE_TPU_NAME"):
+    for env_key in ("COLAB_TPU_ADDR", "TPU_NAME", "TPU_ACCELERATOR_TYPE", "KAGGLE_TPU_NAME"):
         val = os.environ.get(env_key, "").strip()
         if val:
             return True, f"TPU ({val[:32]})"
-    if Path("/dev/accel0").exists() or Path("/dev/vfio/0").exists():
+    if Path("/dev").is_dir() and any(Path("/dev").glob("accel*")):
+        return True, "Cloud TPU VM"
+    if importlib.util.find_spec("libtpu") is not None:
         return True, "Cloud TPU VM"
     return False, ""
 
