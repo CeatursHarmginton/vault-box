@@ -21,7 +21,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image

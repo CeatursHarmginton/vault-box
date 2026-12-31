@@ -22,7 +22,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from PIL import ExifTags, Image, ImageFilter, TiffTags
 from pydantic import BaseModel, Field
