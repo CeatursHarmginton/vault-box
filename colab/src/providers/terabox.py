@@ -752,6 +752,13 @@ class TeraBoxProvider(BaseProvider):
                 raise ProviderFailure("UPLOAD_FAILED", f"TeraBox precreate HTTP {resp.status_code}", {"body": resp.text[:300]})
             if payload.get("errno", payload.get("errcode")) not in (None, 0, "0"):
                 if code in {111, -62, 6, -6, 4000023}:
+                    if attempt == 0 and hasattr(s, "bootstrap_tokens"):
+                        try:
+                            await s.bootstrap_tokens(force=True)
+                            await asyncio.sleep(0.4)
+                            continue
+                        except Exception:
+                            pass
                     raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "TeraBox session invalid (precreate)", {"errno": code, "body": payload})
                 if code in {31034, -32}:
                     raise ProviderFailure("PROVIDER_RATE_LIMITED", "TeraBox rate limited (precreate)", {"errno": code, "body": payload})
@@ -854,8 +861,30 @@ class TeraBoxProvider(BaseProvider):
         for fb_h in fallback_hosts:
             if fb_h not in hosts_base:
                 hosts_base.append(fb_h)
+        async def _precreate_with_refresh() -> tuple[TeraBoxSession, dict[str, Any]]:
+            nonlocal s
+            for pre_attempt in range(2):
+                try:
+                    return s, await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
+                except ProviderFailure as exc:
+                    err_no = (exc.details or {}).get("errno")
+                    msg_low = exc.message.lower()
+                    recoverable_auth = (
+                        exc.code in {"INVALID_PROVIDER_CREDENTIALS", "PROVIDER_NEEDS_VERIFY", "PROVIDER_TOKEN_EXPIRED"}
+                        or err_no == 460030
+                        or "dragdrop" in msg_low
+                    )
+                    if pre_attempt == 0 and recoverable_auth:
+                        refreshed = await self._refresh_web_session(credentials)
+                        s = await self._session(credentials)
+                        if refreshed:
+                            s.apply_credentials(credentials)
+                            continue
+                    raise
+            raise ProviderFailure("UPLOAD_FAILED", f"TeraBox precreate failed: {remote_path}")
+
         for upload_round in range(2):
-            pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
+            s, pre = await _precreate_with_refresh()
             upload_id = pre.get("uploadid") or pre.get("upload_id")
             if not upload_id:
                 raise ProviderFailure("UPLOAD_FAILED", "TeraBox precreate did not return uploadid")
@@ -866,7 +895,7 @@ class TeraBoxProvider(BaseProvider):
                 progress.set(step="uploading", current_file=name)
                 if index:
                     # A different host will not accept the previous host's uploadid.
-                    pre = await self._precreate_upload(s, remote_path, parent, size, hashes, rtype=rtype)
+                    s, pre = await _precreate_with_refresh()
                     upload_id = pre.get("uploadid") or pre.get("upload_id") or upload_id
                 for concurrency in ladder:
                     try:

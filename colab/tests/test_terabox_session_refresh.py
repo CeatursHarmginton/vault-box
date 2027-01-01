@@ -334,3 +334,70 @@ def test_terabox_session_has_finite_timeouts_and_switches_host_on_read_timeout(t
         await sess.aclose()
 
     asyncio.run(run())
+
+
+def test_terabox_upload_file_refreshes_session_on_precreate_invalid_credentials(tmp_path: Path, monkeypatch):
+    from src.providers.terabox import TeraBoxProvider, TeraBoxSession
+
+    async def run() -> None:
+        local_file = tmp_path / "clip.mp4__autotag.json"
+        local_file.write_text('{"ok":true}', encoding="utf-8")
+        creds: dict[str, Any] = {
+            "account_id": "tb-acc-pre",
+            "cookies": {"ndus": "stale-ndus"},
+            "jstoken": "stale-js",
+            "bdstoken": "a" * 32,
+            "region_host": "https://www.terabox.com",
+        }
+        provider = TeraBoxProvider()
+        sess = TeraBoxSession(creds, track_clients=False)
+
+        async def fake_session(_creds: dict[str, Any]) -> TeraBoxSession:
+            return sess
+
+        async def fake_ensure_parent(_s: TeraBoxSession, parent: str, _rel: str) -> str:
+            return parent
+
+        async def fake_hosts(_s: TeraBoxSession) -> list[str]:
+            return ["https://dm1-cdata.terabox.com"]
+
+        async def fake_upload_parts(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        pre_tokens: list[str] = []
+
+        async def fake_precreate(_s: TeraBoxSession, _rp: str, _p: str, _sz: int, _h: dict[str, Any], rtype: str = "2") -> dict[str, Any]:
+            pre_tokens.append(sess.jstoken)
+            if len(pre_tokens) == 1:
+                raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", "TeraBox session invalid (precreate)", {"errno": -6})
+            return {"errno": 0, "uploadid": "up-pre-ok"}
+
+        refresh_calls = 0
+
+        async def fake_refresh_web_session(c: dict[str, Any]) -> bool:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            c["cookies"] = {"ndus": "fresh-ndus"}
+            c["jstoken"] = "fresh-js"
+            sess.apply_credentials(c)
+            return True
+
+        async def fake_request_json(method: str, url: str, *, context: str, **kw: Any) -> dict[str, Any]:
+            return {"errno": 0, "fs_id": 1234}
+
+        monkeypatch.setattr(provider, "_session", fake_session)
+        monkeypatch.setattr(provider, "_ensure_relative_parent", fake_ensure_parent)
+        monkeypatch.setattr(provider, "_precreate_upload", fake_precreate)
+        monkeypatch.setattr(provider, "_upload_hosts", fake_hosts)
+        monkeypatch.setattr(provider, "_upload_parts", fake_upload_parts)
+        monkeypatch.setattr(provider, "_refresh_web_session", fake_refresh_web_session)
+        monkeypatch.setattr(sess, "request_json", fake_request_json)
+
+        job = JobState("tb-precreate-refresh", {"source": {}, "target": {"provider": "terabox"}})
+        result = await provider.upload_file(creds, local_file, {"id": "/VAULTDATA"}, job)
+        assert result["errno"] == 0
+        assert refresh_calls == 1
+        assert pre_tokens == ["stale-js", "fresh-js"]
+        await sess.aclose()
+
+    asyncio.run(run())
