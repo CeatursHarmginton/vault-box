@@ -187,7 +187,12 @@ class TeraBoxSession:
         """Shared keep-alive client for API calls: saves a TCP+TLS handshake per request."""
         client = getattr(self, "_api_client", None)
         if client is None or getattr(client, "is_closed", False):
-            client = httpx.AsyncClient(cookies=self.cookies, timeout=httpx.Timeout(None, connect=30.0), follow_redirects=True, headers={"User-Agent": UA})
+            client = httpx.AsyncClient(
+                cookies=self.cookies,
+                timeout=httpx.Timeout(None, connect=20.0, read=60.0, write=60.0, pool=30.0),
+                follow_redirects=True,
+                headers={"User-Agent": UA},
+            )
             self._api_client = track_client(client) if self._track_clients else client
         return client
 
@@ -195,7 +200,12 @@ class TeraBoxSession:
         """Separate pool for superfile2 parts: no redirect following, wider connection budget."""
         client = getattr(self, "_upload_client", None)
         if client is None or getattr(client, "is_closed", False):
-            client = httpx.AsyncClient(cookies=self.cookies, timeout=httpx.Timeout(None, connect=30.0), headers={"User-Agent": UA}, limits=httpx.Limits(max_connections=64, max_keepalive_connections=32))
+            client = httpx.AsyncClient(
+                cookies=self.cookies,
+                timeout=httpx.Timeout(None, connect=20.0, read=60.0, write=60.0, pool=30.0),
+                headers={"User-Agent": UA},
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            )
             self._upload_client = track_client(client) if self._track_clients else client
         return client
 
@@ -254,7 +264,18 @@ class TeraBoxSession:
         return out
 
     async def request_json(self, method: str, url: str, *, context: str, _verified: bool = False, **kw: Any) -> dict[str, Any]:
-        resp = await self.client().request(method, url, **kw)
+        resp = None
+        for net_attempt in range(3):
+            try:
+                resp = await self.client().request(method, url, **kw)
+                break
+            except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                if net_attempt < 2:
+                    await asyncio.sleep(0.5 * (net_attempt + 1))
+                    continue
+                failure_code = "UPLOAD_FAILED" if any(token in context for token in ("upload", "precreate", "create folder", "rename", "filemanager")) else "DOWNLOAD_FAILED"
+                raise ProviderFailure(failure_code, f"TeraBox network error during {context}: {exc}", {"network_error": True}) from exc
+        assert resp is not None
         self.cookies.update({k: v for k, v in resp.cookies.items() if v})
         if resp.status_code in (401, 403):
             raise ProviderFailure("INVALID_PROVIDER_CREDENTIALS", f"TeraBox rejected credentials during {context}")
@@ -754,12 +775,15 @@ class TeraBoxProvider(BaseProvider):
         data = await asyncio.to_thread(_read_part, local_path, idx, part_size)
         base_host = urlparse(s.base)
         origin = f"{base_host.scheme}://{base_host.netloc}" if base_host.netloc else s.base
-        resp = await client.post(
-            f"{host}/rest/2.0/pcs/superfile2",
-            params={**CONST, "method": "upload", "path": remote_path, "uploadid": upload_id, "partseq": str(idx)},
-            files={"file": ("blob", data, mime)},
-            headers={"Origin": origin, "Referer": f"{origin}/", "Accept": "*/*"},
-        )
+        try:
+            resp = await client.post(
+                f"{host}/rest/2.0/pcs/superfile2",
+                params={**CONST, "method": "upload", "path": remote_path, "uploadid": upload_id, "partseq": str(idx)},
+                files={"file": ("blob", data, mime)},
+                headers={"Origin": origin, "Referer": f"{origin}/", "Accept": "*/*"},
+            )
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload part {idx} network error on {host}: {exc}", {"network_error": True}) from exc
         s.cookies.update({k: v for k, v in resp.cookies.items() if v})
         if resp.status_code >= 400:
             raise ProviderFailure("UPLOAD_FAILED", f"TeraBox upload part {idx} failed HTTP {resp.status_code}", {"status": resp.status_code, "body": resp.text[:200]})
@@ -855,8 +879,8 @@ class TeraBoxProvider(BaseProvider):
                         last = exc.message
                         if exc.code in ("INVALID_PROVIDER_CREDENTIALS", "PROVIDER_RATE_LIMITED"):
                             raise
-                        if exc.details.get("status") in (401, 403):
-                            # Host rejected this upload (401/403); switch host immediately instead of retrying all concurrency levels
+                        if exc.details.get("status") in (401, 403) or exc.details.get("network_error"):
+                            # Host rejected or timed out/dropped this upload; switch host immediately instead of retrying all concurrency levels
                             break
                     except Exception as exc:
                         last = str(exc)

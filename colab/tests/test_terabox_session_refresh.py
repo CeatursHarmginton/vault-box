@@ -258,3 +258,79 @@ def test_terabox_upload_file_recovers_from_errno10_superfile_failed(tmp_path: Pa
         await sess.aclose()
 
     asyncio.run(run())
+
+
+def test_terabox_session_has_finite_timeouts_and_switches_host_on_read_timeout(tmp_path: Path, monkeypatch):
+    import httpx
+    from src.providers.terabox import TeraBoxProvider, TeraBoxSession
+
+    async def run():
+        creds = {"cookies": {"ndus": "ndus-ok"}, "jstoken": "js-1", "bdstoken": "bds-1"}
+        sess = TeraBoxSession(creds, track_clients=False)
+        api_to = sess.client().timeout
+        up_to = sess.upload_client().timeout
+        assert api_to.connect is not None and api_to.read is not None and api_to.write is not None and api_to.pool is not None
+        assert up_to.connect is not None and up_to.read is not None and up_to.write is not None and up_to.pool is not None
+
+        provider = TeraBoxProvider()
+        local_file = tmp_path / "video.mp4__autotag.json"
+        local_file.write_text('{"ok":true}', encoding="utf-8")
+
+        async def fake_session(c):
+            return sess
+
+        async def fake_ensure_parent(s, parent, rel):
+            return "/VAULTDATA"
+
+        async def fake_hosts(s):
+            return ["https://dm1-cdata.terabox.com", "https://dm2-cdata.terabox.com"]
+
+        pre_idx = 0
+
+        async def fake_precreate(s, remote_path, parent, size, hashes, rtype="2"):
+            nonlocal pre_idx
+            pre_idx += 1
+            return {"errno": 0, "uploadid": f"up-{pre_idx}"}
+
+        part_hosts: list[str] = []
+
+        # Keep retry sleep fast
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(_sec):
+            await orig_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+        async def fake_request_json(method: str, url: str, *, context: str, **kw: Any) -> dict[str, Any]:
+            return {"errno": 0, "fs_id": 888}
+
+        # Wrap real _upload_part exception handling by calling original _upload_part with mocked upload_client().post
+        class _FakeResp:
+            status_code = 200
+            cookies: dict[str, str] = {}
+
+            def json(self):
+                return {"errno": 0}
+
+        async def fake_post(url, **kw):
+            part_hosts.append(url)
+            if "dm1-cdata.terabox.com" in url:
+                raise httpx.ReadTimeout("timed out")
+            return _FakeResp()
+
+        monkeypatch.setattr(sess.upload_client(), "post", fake_post)
+        monkeypatch.setattr(provider, "_session", fake_session)
+        monkeypatch.setattr(provider, "_ensure_relative_parent", fake_ensure_parent)
+        monkeypatch.setattr(provider, "_precreate_upload", fake_precreate)
+        monkeypatch.setattr(provider, "_upload_hosts", fake_hosts)
+        monkeypatch.setattr(sess, "request_json", fake_request_json)
+
+        job = JobState("tb-upload-timeout-switch", {"source": {}, "target": {"provider": "terabox"}})
+        result = await provider.upload_file(creds, local_file, {"id": "/VAULTDATA"}, job)
+        assert result["errno"] == 0
+        assert any("dm1-cdata.terabox.com" in h for h in part_hosts)
+        assert any("dm2-cdata.terabox.com" in h for h in part_hosts)
+        await sess.aclose()
+
+    asyncio.run(run())

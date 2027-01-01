@@ -273,12 +273,15 @@ async def _job_sync_and_heartbeat_loop(
                 and relay_state is not None
                 and (time.monotonic() - relay_state.last_activity_sent_at) >= ACTIVE_JOB_KEEPALIVE_SECONDS
             ):
-                await ws.send(json.dumps({"type": "heartbeat"}))
+                await asyncio.wait_for(ws.send(json.dumps({"type": "heartbeat"})), timeout=10.0)
                 relay_state.last_activity_sent_at = time.monotonic()
         except asyncio.CancelledError:
             break
-        except Exception:
-            break
+        except Exception as exc:
+            if getattr(ws, "closed", False) or getattr(ws, "close_code", None) is not None:
+                break
+            # Keep the heartbeat loop alive on transient snapshot/send glitches while WS is still open.
+            await asyncio.sleep(1.0)
 
 async def _handle_colab_control_message(
     ws,
