@@ -1856,7 +1856,7 @@ def _build_preview_clip(
             for idx, (t0, seg_len) in enumerate(cuts):
                 cmd.extend(["-ss", f"{t0:.3f}", "-t", f"{seg_len:.3f}", "-i", video_path])
                 filter_parts.append(
-                    f"[{idx}:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[v{idx}]"
+                    f"[{idx}:v]scale={clip_w}:{clip_h}:flags=bicubic,fps={target_fps},setsar=1[v{idx}]"
                 )
                 if has_audio:
                     filter_parts.append(
@@ -1873,7 +1873,7 @@ def _build_preview_clip(
                     )
                 else:
                     filter_parts = [
-                        f"[0:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[outv]",
+                        f"[0:v]scale={clip_w}:{clip_h}:flags=bicubic,fps={target_fps},setsar=1[outv]",
                         "[0:a]aresample=async=1:first_pts=0,aformat=sample_rates=44100:channel_layouts=stereo[outa]",
                     ]
                 cmd.extend([
@@ -1883,7 +1883,7 @@ def _build_preview_clip(
                     "-c:a", "aac",
                     "-b:a", "64k",
                     "-c:v", "libx264",
-                    "-preset", "fast",
+                    "-preset", "veryfast",
                     "-crf", "24",
                     "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart",
@@ -1896,14 +1896,14 @@ def _build_preview_clip(
                     )
                 else:
                     filter_parts[0] = (
-                        f"[0:v]scale={clip_w}:{clip_h}:flags=lanczos,fps={target_fps},setsar=1[outv]"
+                        f"[0:v]scale={clip_w}:{clip_h}:flags=bicubic,fps={target_fps},setsar=1[outv]"
                     )
                 cmd.extend([
                     "-filter_complex", ";".join(filter_parts),
                     "-map", "[outv]",
                     "-an",
                     "-c:v", "libx264",
-                    "-preset", "fast",
+                    "-preset", "veryfast",
                     "-crf", "24",
                     "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart",
@@ -1932,6 +1932,102 @@ def _build_preview_clip(
         return None, ""
 
 
+def _extract_fast_media_frames_ffmpeg(
+    video_path: str,
+    width: int,
+    height: int,
+    sample_fps: float,
+    max_frames: int,
+    *,
+    skip_mode: str = "noref",
+    use_cuda: bool = False,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    t_start: float | None = None,
+) -> list[tuple[int, np.ndarray]]:
+    """Single-pass FFmpeg frame sampler for fast preview/storyboard extraction without random-seek decoding."""
+    ffmpeg = _find_ffmpeg_bin("ffmpeg")
+    frame_bytes = width * height * 3
+    if frame_bytes <= 0 or max_frames <= 0:
+        return []
+
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-threads", "0"]
+    if use_cuda:
+        _ensure_cuda_lib_paths()
+        cmd.extend(["-hwaccel", "cuda"])
+    elif skip_mode in ("nokey", "noref"):
+        cmd.extend(["-skip_frame", skip_mode])
+    cmd.extend([
+        "-i", video_path,
+        "-vf", f"fps={sample_fps:.5f},scale={width}:{height}:flags=fast_bilinear",
+        "-pix_fmt", "bgr24",
+        "-f", "rawvideo",
+        "pipe:1",
+    ])
+
+    t0 = t_start if t_start is not None else time.time()
+    out: list[tuple[int, np.ndarray]] = []
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=max(frame_bytes * 4, 65536),
+            env=os.environ.copy() if use_cuda else None,
+        )
+        assert proc.stdout is not None
+        idx = 0
+        while len(out) < max_frames:
+            buf = proc.stdout.read(frame_bytes)
+            if not buf or len(buf) < frame_bytes:
+                break
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3)).copy()
+            t_ms = int(round(((idx + 0.5) / sample_fps) * 1000.0))
+            out.append((t_ms, arr))
+            idx += 1
+            if progress_cb and (idx % 10 == 0 or idx >= max_frames):
+                pct = min(88.0, 10.0 + (idx / max(1, max_frames)) * 76.0)
+                progress_cb({
+                    "stage": "analyzing",
+                    "percent": round(pct, 1),
+                    "framesDone": idx,
+                    "expectedFrames": max_frames,
+                    "fps": round(idx / max(0.1, time.time() - t0), 1),
+                    "message": f"Đang trích khung hình siêu tốc {idx}/{max_frames}...",
+                })
+    except Exception:
+        return []
+    finally:
+        if proc is not None:
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    return out
+
+
+def _pick_evenly_spaced_items(items: list[Any], count: int) -> list[Any]:
+    """Pick up to `count` evenly spaced elements from `items` preserving order."""
+    if count <= 0 or not items:
+        return []
+    n = len(items)
+    if n <= count:
+        return list(items)
+    if count == 1:
+        return [items[n // 2]]
+    return [items[min(n - 1, int((i + 0.5) * n / count))] for i in range(count)]
+
+
 def _fast_extract_preview_and_storyboard_only(
     video_path: str,
     *,
@@ -1950,97 +2046,91 @@ def _fast_extract_preview_and_storyboard_only(
     src_h = max(16, int(meta.get("height") or 360))
     dur_s = max(1.0, float(duration_ms) / 1000.0) if duration_ms > 0 else 60.0
 
-    # Collect sparse candidate frames for preview keyframe selection (if needed)
+    # Unify sampling across preview candidates and storyboard tiles to avoid redundant seeks/decodes.
+    n_pv = min(36, max(12, int(math.ceil(dur_s / 18.0)))) if include_preview else 0
+    n_sb = _target_storyboard_count(duration_ms) if include_storyboard else 0
+    target_count = max(n_pv, n_sb)
+
     preview_cands: list[tuple[int, np.ndarray]] = []
     sb_samples: list[tuple[int, Image.Image]] = []
     sb_w, sb_h = _compute_storyboard_dims(src_w, src_h)
 
-    want_preview_ts: list[int] = []
-    if include_preview:
-        n_cands = min(36, max(12, int(math.ceil(dur_s / 18.0))))
-        want_preview_ts = [
-            int(round(((i + 0.5) / n_cands) * dur_s * 1000.0))
-            for i in range(n_cands)
-        ]
+    if target_count > 0:
+        ext_w, ext_h = _compute_scaled_dims(src_w, src_h, 320) if include_preview else (sb_w, sb_h)
+        sample_fps = max(0.01, float(target_count) / dur_s)
+        sampled_frames: list[tuple[int, np.ndarray]] = []
 
-    want_sb_ts: list[int] = []
-    if include_storyboard:
-        sb_target = _target_storyboard_count(duration_ms)
-        want_sb_ts = [
-            int(round(((i + 0.5) / sb_target) * dur_s * 1000.0))
-            for i in range(sb_target)
-        ]
+        # 1) Fast single-pass FFmpeg (CUDA -> nokey for long videos -> noref)
+        if _has_nvidia_gpu():
+            sampled_frames = _extract_fast_media_frames_ffmpeg(
+                video_path, ext_w, ext_h, sample_fps, target_count,
+                skip_mode="none", use_cuda=True, progress_cb=progress_cb, t_start=t_start,
+            )
+        if len(sampled_frames) < max(2, target_count // 2) and dur_s >= 300.0 and sample_fps <= 0.25:
+            nokey_frames = _extract_fast_media_frames_ffmpeg(
+                video_path, ext_w, ext_h, sample_fps, target_count,
+                skip_mode="nokey", use_cuda=False, progress_cb=progress_cb, t_start=t_start,
+            )
+            if len(nokey_frames) > len(sampled_frames):
+                sampled_frames = nokey_frames
+        if len(sampled_frames) < max(2, target_count // 2):
+            noref_frames = _extract_fast_media_frames_ffmpeg(
+                video_path, ext_w, ext_h, sample_fps, target_count,
+                skip_mode="noref", use_cuda=False, progress_cb=progress_cb, t_start=t_start,
+            )
+            if len(noref_frames) > len(sampled_frames):
+                sampled_frames = noref_frames
 
-    # Single sequential OpenCV seek pass covering sorted unique timestamps
-    all_tasks: list[tuple[int, str]] = (
-        [(t, "pv") for t in want_preview_ts]
-        + [(t, "sb") for t in want_sb_ts]
-    )
-    all_tasks.sort(key=lambda x: x[0])
-    total_seeks = max(1, len(all_tasks))
-    pv_missed: list[int] = []
-    sb_missed: list[int] = []
-
-    try:
-        import cv2  # type: ignore
-        cap = cv2.VideoCapture(video_path)
-        if cap.isOpened():
+        # 2) OpenCV unified-seek fallback only if FFmpeg produced no frames (e.g. broken container or unit test mocks)
+        if not sampled_frames:
+            want_ts = [
+                int(round(((i + 0.5) / target_count) * dur_s * 1000.0))
+                for i in range(target_count)
+            ]
+            total_seeks = max(1, len(want_ts))
+            missed_ts: list[int] = []
             try:
-                last_t = -1
-                last_frame = None
-                for idx_seek, (t_ms, kind) in enumerate(all_tasks):
-                    if last_t == t_ms and last_frame is not None:
-                        ok, frame = True, last_frame
-                    else:
-                        cap.set(cv2.CAP_PROP_POS_MSEC, float(max(0, t_ms)))
-                        ok, frame = cap.read()
-                        if ok and frame is not None and frame.size > 0:
-                            last_t, last_frame = t_ms, frame
-                    if ok and frame is not None and frame.size > 0:
-                        if kind == "pv":
-                            preview_cands.append((t_ms, cv2.resize(frame, _compute_scaled_dims(src_w, src_h, 320), interpolation=cv2.INTER_LINEAR)))
-                        else:
-                            sb_samples.append((t_ms, _letterbox_bgr_to_pil(frame, sb_w, sb_h)))
-                    else:
-                        if kind == "pv":
-                            pv_missed.append(t_ms)
-                        else:
-                            sb_missed.append(t_ms)
-                    if progress_cb and (idx_seek % 10 == 0 or idx_seek + 1 >= total_seeks):
-                        pct = min(88.0, 10.0 + ((idx_seek + 1) / total_seeks) * 76.0)
-                        progress_cb({
-                            "stage": "analyzing",
-                            "percent": round(pct, 1),
-                            "framesDone": idx_seek + 1,
-                            "expectedFrames": total_seeks,
-                            "fps": round((idx_seek + 1) / max(0.1, time.time() - t_start), 1),
-                            "message": f"Đang trích khung hình siêu tốc {idx_seek + 1}/{total_seeks}...",
-                        })
-            finally:
-                cap.release()
-        else:
-            pv_missed = list(want_preview_ts)
-            sb_missed = list(want_sb_ts)
-    except Exception:
-        pv_missed = list(want_preview_ts)
-        sb_missed = list(want_sb_ts)
+                import cv2  # type: ignore
+                cap = cv2.VideoCapture(video_path)
+                if cap.isOpened():
+                    try:
+                        for idx_seek, t_ms in enumerate(want_ts):
+                            cap.set(cv2.CAP_PROP_POS_MSEC, float(max(0, t_ms)))
+                            ok, frame = cap.read()
+                            if ok and frame is not None and frame.size > 0:
+                                sampled_frames.append((t_ms, cv2.resize(frame, (ext_w, ext_h), interpolation=cv2.INTER_LINEAR)))
+                            else:
+                                missed_ts.append(t_ms)
+                            if progress_cb and (idx_seek % 10 == 0 or idx_seek + 1 >= total_seeks):
+                                pct = min(88.0, 10.0 + ((idx_seek + 1) / total_seeks) * 76.0)
+                                progress_cb({
+                                    "stage": "analyzing",
+                                    "percent": round(pct, 1),
+                                    "framesDone": idx_seek + 1,
+                                    "expectedFrames": total_seeks,
+                                    "fps": round((idx_seek + 1) / max(0.1, time.time() - t_start), 1),
+                                    "message": f"Đang trích khung hình siêu tốc {idx_seek + 1}/{total_seeks}...",
+                                })
+                    finally:
+                        cap.release()
+                else:
+                    missed_ts = list(want_ts)
+            except Exception:
+                missed_ts = list(want_ts)
 
-    # Sparse ffmpeg fallback only if OpenCV missed frames
-    if pv_missed and len(preview_cands) < 6:
-        sample_fps_fb = min(0.5, max(0.05, len(want_preview_ts) / dur_s))
-        sw, sh = _compute_scaled_dims(src_w, src_h, 320)
-        for _i, t_ms, bgr in _iter_ffmpeg_frames(video_path, sw, sh, sample_fps_fb, pix_fmt="bgr24"):
-            preview_cands.append((t_ms, bgr.copy()))
-            if len(preview_cands) >= 36:
-                break
+            if missed_ts and len(sampled_frames) < max(2, target_count // 2):
+                sampled_frames.clear()
+                for _i, t_ms, bgr in _iter_ffmpeg_frames(video_path, ext_w, ext_h, min(1.0, sample_fps), pix_fmt="bgr24"):
+                    sampled_frames.append((t_ms, bgr.copy()))
+                    if len(sampled_frames) >= target_count:
+                        break
 
-    if sb_missed and len(sb_samples) < max(2, len(want_sb_ts) // 2):
-        sb_samples.clear()
-        sb_fps = max(0.02, min(1.0, len(want_sb_ts) / dur_s))
-        for _i, t_ms, bgr in _iter_ffmpeg_frames(video_path, sb_w, sb_h, sb_fps, pix_fmt="bgr24"):
-            sb_samples.append((t_ms, _letterbox_bgr_to_pil(bgr, sb_w, sb_h)))
-            if len(sb_samples) >= 144:
-                break
+        if include_preview and sampled_frames:
+            preview_cands = _pick_evenly_spaced_items(sampled_frames, n_pv)
+        if include_storyboard and sampled_frames:
+            for t_ms, bgr in _pick_evenly_spaced_items(sampled_frames, n_sb):
+                sb_samples.append((t_ms, _letterbox_bgr_to_pil(bgr, sb_w, sb_h)))
+        sampled_frames.clear()
 
     frame_records: list[dict[str, Any]] = []
     frame_aux: list[dict[str, Any]] = []

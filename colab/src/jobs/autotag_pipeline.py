@@ -400,28 +400,44 @@ async def run_autotag_batch_job(
     vd_dir_ready: set[str] = set()
     loop = asyncio.get_running_loop()
 
-    ready_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=1)
+    PREFETCH_MAX_IN_FLIGHT = 3
+    ready_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    prefetch_sem = asyncio.Semaphore(PREFETCH_MAX_IN_FLIGHT)
+    checker_init_lock = asyncio.Lock()
+    item_q: asyncio.Queue[tuple[int, dict[str, Any]] | None] = asyncio.Queue()
+    for _c_idx, _c_item in enumerate(candidates, 1):
+        item_q.put_nowait((_c_idx, _c_item))
+    num_dl_workers = min(PREFETCH_MAX_IN_FLIGHT, max(1, len(candidates)))
+    for _ in range(num_dl_workers):
+        item_q.put_nowait(None)
 
-    async def _prefetch_downloader() -> None:
+    async def _prefetch_worker() -> None:
         nonlocal done_count
-        try:
-            for idx, item in enumerate(candidates, 1):
+        while True:
+            entry = await item_q.get()
+            if entry is None:
+                return
+            idx, item = entry
+            await prefetch_sem.acquire()
+            released_sem = False
+            handed_off = False
+            try:
                 job.check_cancelled()
                 vid_name = safe_name(_item_name(item))
                 bf_entry = batch_files_state[idx - 1]
                 item_tmp = work_root / f"item_{idx}_{int(time.time() * 1000)}"
                 item_tmp.mkdir(parents=True, exist_ok=True)
-                handed_off = False
                 try:
                     await _ensure_item_parent_resolved(job, source, target, live_opts, src, item)
                     eff_target, eff_dst = _item_upload_target(source, target, dst, item, live_opts)
                     target_folder_obj = dict(eff_target.get("folder") or {})
                     target_root_id = str(target_folder_obj.get("id") or target_folder_obj.get("path") or "/").strip()
                     scope_key = f"{eff_target.get('provider')}:{eff_target.get('accountId') or eff_target.get('account_id')}:{target_root_id}"
-                    checker = checkers_by_scope.get(scope_key)
-                    if checker is None:
-                        checker = _TargetFileChecker(eff_dst, eff_target, live_opts, job=job)
-                        checkers_by_scope[scope_key] = checker
+                    async with checker_init_lock:
+                        checker = checkers_by_scope.get(scope_key)
+                        if checker is None:
+                            checker = _TargetFileChecker(eff_dst, eff_target, live_opts, job=job)
+                            checkers_by_scope[scope_key] = checker
 
                     exp_folder_name = str(item.get("_upscale_expanded_folder_name") or "").strip("/")
                     raw_rel = str(item.get("_relative_path") or "").replace("\\", "/").strip("/")
@@ -821,7 +837,24 @@ async def run_autotag_batch_job(
                 finally:
                     if not handed_off:
                         shutil.rmtree(item_tmp, ignore_errors=True)
+            finally:
+                if not handed_off and not released_sem:
+                    prefetch_sem.release()
+                    released_sem = True
+
+    async def _prefetch_downloader() -> None:
+        workers = [asyncio.create_task(_prefetch_worker()) for _ in range(num_dl_workers)]
+        try:
+            await asyncio.gather(*workers)
+        except Exception as exc:
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            await ready_q.put({"fatal": exc})
         finally:
+            for w in workers:
+                if not w.done():
+                    w.cancel()
             await ready_q.put(None)
 
     dl_task = asyncio.create_task(_prefetch_downloader())
@@ -832,6 +865,7 @@ async def run_autotag_batch_job(
                 break
             if "fatal" in pkt:
                 raise pkt["fatal"]
+            prefetch_sem.release()
 
             idx = pkt["idx"]
             item = pkt["item"]
